@@ -55,6 +55,8 @@ const COLLECT_TIMEOUT: Duration = Duration::from_secs(120);
 /// passed to the process that needs it.
 pub struct Handover {
     name: String,
+    /// Where the channel lives, so the socket can be removed afterwards.
+    endpoint: String,
     listener: interprocess::local_socket::tokio::Listener,
 }
 
@@ -70,19 +72,18 @@ impl std::fmt::Debug for Handover {
 impl Handover {
     /// Open a channel with a name nobody can guess.
     pub fn open() -> Result<Handover> {
-        use interprocess::local_socket::{ListenerOptions, ToNsName};
+        use interprocess::local_socket::{GenericFilePath, ListenerOptions, ToFsName};
 
-        let name = format!("superbackup-handover-{}", uuid::Uuid::new_v4().simple());
-        let ns = endpoint_name(&name);
-        let listener = crate::ipc::security::create_listener(
-            ListenerOptions::new().name(
-                ns.clone()
-                    .to_ns_name::<interprocess::local_socket::GenericNamespaced>()
-                    .map_err(|e| Error::Platform(format!("handover name: {e}")))?,
-            ),
-            &ns,
-        )?;
-        Ok(Handover { name, listener })
+        let name = format!("{NAME_PREFIX}{}", uuid::Uuid::new_v4().simple());
+        let endpoint = endpoint_for(&name)?;
+        crate::ipc::security::prepare_endpoint(&endpoint)?;
+        let fs_name = endpoint
+            .as_str()
+            .to_fs_name::<GenericFilePath>()
+            .map_err(|e| Error::Platform(format!("handover endpoint: {e}")))?;
+        let listener =
+            crate::ipc::security::create_listener(ListenerOptions::new().name(fs_name), &endpoint)?;
+        Ok(Handover { name, endpoint, listener })
     }
 
     /// The name to give the other process. Not a secret.
@@ -125,14 +126,14 @@ impl Handover {
 /// Called by the elevated copy, with the name it was given on the command line.
 pub async fn collect(name: &str) -> Result<Secret> {
     use interprocess::local_socket::traits::tokio::Stream as _;
-    use interprocess::local_socket::ToNsName;
+    use interprocess::local_socket::{GenericFilePath, ToFsName};
     use tokio::io::AsyncReadExt;
 
-    let ns = endpoint_name(name);
-    let target = ns
-        .clone()
-        .to_ns_name::<interprocess::local_socket::GenericNamespaced>()
-        .map_err(|e| Error::Platform(format!("handover name: {e}")))?;
+    let endpoint = endpoint_for(name)?;
+    let target = endpoint
+        .as_str()
+        .to_fs_name::<GenericFilePath>()
+        .map_err(|e| Error::Platform(format!("handover endpoint: {e}")))?;
     let mut stream = interprocess::local_socket::tokio::Stream::connect(target)
         .await
         .map_err(|e| Error::io("connecting to the process that has the password", e))?;
@@ -160,14 +161,61 @@ pub async fn collect(name: &str) -> Result<Secret> {
     Ok(Secret::from_string(text))
 }
 
-/// The channel's address.
+/// The prefix every channel name carries.
+const NAME_PREFIX: &str = "superbackup-handover-";
+
+/// The channel's address, in the same shape the daemon's own endpoint has.
 ///
-/// `interprocess` maps a namespaced name onto a named pipe on Windows and an
-/// abstract or filesystem socket on Unix, so one spelling covers both. The
-/// `.sock` suffix is what its Unix mapping expects and is harmless on the pipe
-/// name Windows gets.
-fn endpoint_name(name: &str) -> String {
-    format!("{name}.sock")
+/// A named pipe on Windows. Elsewhere a socket file in a directory of its own
+/// under the temporary directory — its own, because
+/// [`crate::ipc::security::prepare_endpoint`] restricts the socket's *parent*
+/// to `0700`, and doing that to the shared temporary directory itself would
+/// lock every other program on the machine out of it.
+///
+/// The first version asked `interprocess` for a "namespaced" name and handed
+/// that to `create_listener`, which on Unix verifies the endpoint as a path on
+/// disk. A namespaced name is not one, so the listener was created and then
+/// reported missing — on Linux and macOS only, where it was never run.
+///
+/// # The name is checked
+///
+/// It arrives on a command line and becomes part of a path, so it is held to
+/// exactly what [`Handover::open`] generates: the prefix and hexadecimal
+/// digits. Anything else is refused before a path is built from it.
+fn endpoint_for(name: &str) -> Result<String> {
+    let token = name
+        .strip_prefix(NAME_PREFIX)
+        .filter(|t| !t.is_empty() && t.len() <= 64 && t.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| Error::Platform("that is not a handover channel name".into()))?;
+
+    if cfg!(windows) {
+        Ok(format!(r"\\.\pipe\{NAME_PREFIX}{token}"))
+    } else {
+        // Short on purpose. A Unix socket path has to fit in `sun_path`, which
+        // is 104 bytes on macOS, and macOS's per-user temporary directory uses
+        // about half of that before this adds anything.
+        Ok(std::env::temp_dir().join(format!("sb-ho-{token}")).join("s").display().to_string())
+    }
+}
+
+impl Drop for Handover {
+    /// Take the socket and its directory away again.
+    ///
+    /// A named pipe disappears with its last handle. A socket file does not,
+    /// and one left behind per install attempt is litter in the temporary
+    /// directory with a predictable shape.
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            let path = std::path::Path::new(&self.endpoint);
+            let _ = std::fs::remove_file(path);
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::remove_dir(dir);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = &self.endpoint;
+    }
 }
 
 #[cfg(test)]
@@ -191,6 +239,45 @@ mod tests {
             Some("hunter2 with a space"),
             "the password must arrive exactly as it was typed, spaces and all"
         );
+    }
+
+    /// A name that is not one of ours never becomes a path.
+    ///
+    /// The name arrives on a command line that runs elevated, and on Unix it
+    /// is turned into a location on disk. Held to exactly what `open`
+    /// generates, there is nothing in it that could climb out of the
+    /// temporary directory or name somebody else's pipe.
+    #[tokio::test]
+    async fn a_name_that_is_not_ours_is_refused_before_it_is_a_path() {
+        for bad in [
+            "",
+            "superbackup-handover-",
+            "superbackup-handover-../../etc/passwd",
+            "superbackup-handover-abc/def",
+            "superbackup-handover-abc\\def",
+            "superbackup-handover-xyz",
+            "something-else-0123abcd",
+            "../superbackup-handover-0123abcd",
+        ] {
+            assert!(endpoint_for(bad).is_err(), "{bad:?} must not become an endpoint");
+            assert!(collect(bad).await.is_err(), "{bad:?} must not be connected to");
+        }
+        // And what `open` generates is accepted.
+        let ours = format!("{NAME_PREFIX}{}", uuid::Uuid::new_v4().simple());
+        assert!(endpoint_for(&ours).is_ok());
+    }
+
+    /// The Unix socket path fits where a socket path has to fit.
+    ///
+    /// `sun_path` is 104 bytes on macOS, and a path that does not fit fails to
+    /// bind with an error that says nothing about length.
+    #[test]
+    fn the_socket_path_is_short_enough_to_bind() {
+        let name = format!("{NAME_PREFIX}{}", uuid::Uuid::new_v4().simple());
+        let endpoint = endpoint_for(&name).expect("endpoint");
+        if !cfg!(windows) {
+            assert!(endpoint.len() < 104, "{} bytes: {endpoint}", endpoint.len());
+        }
     }
 
     /// The name is not the secret, and it is never the same twice.
