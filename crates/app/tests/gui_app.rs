@@ -3479,7 +3479,8 @@ mod choosers_and_the_job_editor {
             folder_id: String::new(),
             folder_path: String::new(),
         };
-        assert_ne!(name_placeholder(&google), copy::dest::NAME_PLACEHOLDER);
+        assert_eq!(name_placeholder(&google), dest_words::NAME_GOOGLE);
+        assert_ne!(name_placeholder(&google), dest_words::NAME_LOCAL);
         drop(app);
     }
 

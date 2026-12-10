@@ -702,7 +702,7 @@ impl Modal {
             Modal::ChangePassphrase(ChangePassphraseState::default()),
             Modal::Unsaved(UnsavedState {
                 what: job.map(|j| j.name.clone()).unwrap_or_else(|| "this job".into()),
-                tabs: copy::job::TAB_SOURCES.to_string(),
+                tabs: crate::gui::copy_choosers::job::SOURCES.to_string(),
                 then: Box::new(super::nav::Route::Jobs),
             }),
             Modal::NewProject(NewProjectState::default()),
