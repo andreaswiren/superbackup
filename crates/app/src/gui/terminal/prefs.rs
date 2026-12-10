@@ -187,6 +187,34 @@ mod tests {
         assert_eq!(load(dir.path()), prefs);
     }
 
+    /// What a restart can bring back is what is in this file, and there is
+    /// no terminal in it: not a tab, not a command line, not whether one was
+    /// an administrator's. If a key is added here, it is added to this list
+    /// by somebody who has thought about what restoring it would start.
+    #[test]
+    fn no_terminal_is_remembered_so_none_can_be_restored() {
+        let dir = Scratch::new();
+        save(dir.path(), &Prefs::default()).expect("saved");
+        let whole: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path_in(dir.path())).expect("the file"))
+                .expect("JSON");
+        let mut keys: Vec<&str> =
+            whole[KEY].as_object().expect("an object").keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "close_elevated_on_lock",
+                "confirm_multiline_paste",
+                "copy_on_select",
+                "font_size",
+                "height",
+                "last_profile",
+                "open",
+            ]
+        );
+    }
+
     #[test]
     fn a_missing_file_is_the_defaults() {
         let dir = Scratch::new();

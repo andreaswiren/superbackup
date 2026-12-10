@@ -45,6 +45,33 @@
 //! timer. The exception is administrator shells, which are ended when the
 //! vault locks unless the user has said otherwise: a locked window is one
 //! its owner has walked away from.
+//!
+//! # Administrator terminals
+//!
+//! On Windows the `+` menu has a second section, under a rule and a heading
+//! of its own, that opens a shell with administrator rights. The window does
+//! not become an administrator's: Windows is asked to start a second,
+//! elevated process, and that process runs the shell and relays it here.
+//! How that works, what each side checks about the other, and — most of all
+//! — what it does *not* protect against, is in
+//! `superbackup_core::terminal::elevation`. Read that before changing
+//! anything below.
+//!
+//! What this file owes that design:
+//!
+//! * The dock asks for a shell by an id from a list that module made
+//!   ([`Panel::elevatable`]), never by a command line, and the answer comes
+//!   back later ([`Panel::poll_elevations`]) — a declined prompt is an
+//!   answer, and is reported as quietly as it was given.
+//! * A pane is an administrator's because of how it was started and for no
+//!   other reason, and it is one for its whole life. Splitting it opens an
+//!   ordinary shell. Nothing restores one. Nothing but the keyboard and a
+//!   confirmed paste reaches one ([`Panel::insert_into_focused`] refuses).
+//! * When the vault locks they are closed, and a request Windows has not
+//!   answered yet is abandoned.
+//! * A window that is *itself* running as an administrator (`gui
+//!   --service` is) offers no such section, because every shell it starts
+//!   is already one — and marks every pane accordingly.
 
 // The dock's API is called by parts of the window that are not written yet
 // (the Git rows' "open a terminal here", the cheatsheet's "insert") and by
@@ -62,11 +89,12 @@ pub mod pane;
 pub mod prefs;
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 
 use egui::{Align2, Color32, Context, CursorIcon, Id, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 
+use superbackup_core::terminal::elevation::{self, Elevation};
 use superbackup_core::terminal::profile::{self, Discovered};
 use superbackup_core::terminal::session::Script;
 use superbackup_core::terminal::{Group, Profile, ProfileKind, Session, Size, Wake};
@@ -158,6 +186,16 @@ enum Open {
     Restart { pane: PaneId },
 }
 
+/// An administrator terminal Windows has been asked for.
+#[derive(Debug)]
+struct Elevating {
+    profile: Profile,
+    answer: Receiver<Elevation>,
+    /// Keeps a request that will never be answered waiting, for a
+    /// screenshot of the wait.
+    hold: Option<Sender<Elevation>>,
+}
+
 /// Whether terminals are real. See the module documentation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Shells {
@@ -202,6 +240,15 @@ pub struct Panel {
     notices: Vec<String>,
     /// Offer administrator shells in a scripted dock, for screenshots.
     demo_elevation: bool,
+    /// The shells that can be opened as administrator. Not the ordinary
+    /// list filtered: a list of its own, found in its own way.
+    elevatable: Vec<Profile>,
+    /// Administrator terminals Windows has not answered about yet.
+    elevating: Vec<Elevating>,
+    /// This whole window is an administrator's, so every shell it starts is.
+    process_elevated: bool,
+    /// Draw the `+` menu as if it had been clicked, here, for a screenshot.
+    demo_menu: Option<Pos2>,
 }
 
 impl Default for Panel {
@@ -225,6 +272,10 @@ impl Default for Panel {
             area: Rect::NOTHING,
             notices: Vec::new(),
             demo_elevation: false,
+            elevatable: Vec::new(),
+            elevating: Vec::new(),
+            process_elevated: false,
+            demo_menu: None,
         }
     }
 }
@@ -253,6 +304,10 @@ impl Panel {
         self.saved = self.prefs.clone();
         self.state_dir = Some(data_dir.to_path_buf());
         self.shells = Shells::Real;
+        // Windows only. Elsewhere nothing is ever marked: a shell becomes
+        // root with `sudo`, inside itself, where the dock cannot see it,
+        // and marking some of them would be a promise about the others.
+        self.process_elevated = cfg!(windows) && superbackup_core::platform::service::is_elevated();
     }
 
     pub fn is_open(&self) -> bool {
@@ -348,6 +403,12 @@ impl Panel {
     /// administrator shells are ended, unless the user turned that off.
     pub fn vault_locked(&mut self) {
         self.keyboard = false;
+        if self.prefs.close_elevated_on_lock {
+            // A request Windows has not answered yet is abandoned. If it is
+            // granted after all, there is nobody left to hand the terminal
+            // to, and its host goes away with the connection.
+            self.elevating.clear();
+        }
         if !self.prefs.close_elevated_on_lock || !self.any_elevated() {
             return;
         }
@@ -371,6 +432,11 @@ impl Panel {
 
     pub fn any_elevated(&self) -> bool {
         self.tabs.iter().any(Tab::is_elevated)
+    }
+
+    /// How many panes, in every tab, are an administrator's.
+    pub fn elevated_panes(&self) -> usize {
+        self.tabs.iter().flat_map(|tab| tab.panes.iter()).filter(|pane| pane.elevated).count()
     }
 
     /// How many shells are running.
@@ -445,7 +511,8 @@ impl Panel {
     /// Ask for a tab of the shell with this id, as the `+` menu would.
     pub fn open_profile(&mut self, id: &str, elevated: bool) {
         self.discover(None);
-        if let Some(profile) = self.profiles.iter().find(|profile| profile.id == id).cloned() {
+        let offered = if elevated { &self.elevatable } else { &self.profiles };
+        if let Some(profile) = offered.iter().find(|profile| profile.id == id).cloned() {
             self.queue.push(Open::Profile { profile, cwd: None, elevated });
             self.set_open(true);
         }
@@ -454,6 +521,49 @@ impl Panel {
     /// Offer administrator shells in a scripted dock.
     pub fn demo_elevation(&mut self) {
         self.demo_elevation = true;
+    }
+
+    /// Show the dock waiting for an answer that will not come, in a
+    /// scripted dock.
+    pub fn demo_elevation_pending(&mut self) {
+        self.discover(None);
+        if let Some(profile) = self.elevatable.first().cloned() {
+            let (hold, answer) = std::sync::mpsc::channel();
+            self.elevating.push(Elevating { profile, answer, hold: Some(hold) });
+        }
+    }
+
+    /// Show the `+` menu as if it had been clicked. A screenshot cannot
+    /// click, and the menu is where an administrator shell is chosen.
+    pub fn demo_menu(&mut self) {
+        self.demo_menu = Some(Pos2::ZERO);
+    }
+
+    /// Answer the oldest request made by [`Panel::demo_elevation_pending`]
+    /// as Windows would have, or with `None`, lose it.
+    pub fn demo_elevation_answer(&mut self, answer: Option<Elevation>) {
+        let Some(hold) = self.elevating.iter_mut().find_map(|pending| pending.hold.take()) else {
+            return;
+        };
+        if let Some(answer) = answer {
+            let _ = hold.send(answer);
+        }
+    }
+
+    /// Whether a paste of several lines into an ordinary pane asks first.
+    /// Into an administrator's it always does.
+    pub fn set_confirm_multiline_paste(&mut self, confirm: bool) {
+        self.prefs.confirm_multiline_paste = confirm;
+    }
+
+    /// Whether administrator terminals are closed when the vault locks.
+    pub fn set_close_elevated_on_lock(&mut self, close: bool) {
+        self.prefs.close_elevated_on_lock = close;
+    }
+
+    /// How many administrator terminals Windows has yet to answer about.
+    pub fn elevations_pending(&self) -> usize {
+        self.elevating.len()
     }
 
     pub fn set_height(&mut self, height: f32) {
@@ -474,7 +584,9 @@ impl Panel {
     fn offers_elevation(&self) -> bool {
         match self.shells {
             Shells::Scripted => self.demo_elevation,
-            Shells::Real => cfg!(windows),
+            // A window that is itself an administrator's has nothing to ask
+            // Windows for: every shell it starts already is one.
+            Shells::Real => !self.elevatable.is_empty() && !self.process_elevated,
         }
     }
 
@@ -495,6 +607,10 @@ impl Panel {
         match self.shells {
             Shells::Scripted => {
                 self.profiles = demo::profiles();
+                self.elevatable = demo::profiles()
+                    .into_iter()
+                    .filter(|profile| profile.group == Group::Shells)
+                    .collect();
                 self.discovery_complete = true;
                 self.discovered = true;
             }
@@ -506,6 +622,7 @@ impl Panel {
                     return;
                 };
                 self.profiles = profile::local_profiles();
+                self.elevatable = elevation::profiles();
                 let ctx = ctx.clone();
                 self.discovery =
                     Some(profile::discover_in_background(move || ctx.request_repaint()));
@@ -538,16 +655,26 @@ impl Panel {
         match self.shells {
             Shells::Scripted => {
                 let (session, script) = Session::scripted(Size::DEFAULT, wake);
+                if elevated {
+                    session.feed(&pane::banner());
+                }
                 session.feed(&demo::transcript(profile, elevated));
                 Some((session, Some(script)))
             }
-            Shells::Real if elevated => {
-                // Administrator shells are a later change.
-                self.notices.push(copy::ELEVATION_DECLINED.to_string());
-                None
-            }
+            // An administrator's shell in a window that is not one never
+            // comes this way: see `request_elevation`.
             Shells::Real => match Session::spawn(profile, Size::DEFAULT, cwd, &[], wake) {
-                Ok(session) => Some((session, None)),
+                Ok(session) => {
+                    if elevated {
+                        // Only in a window that is itself an administrator's.
+                        // The shell is already starting, so this is a race
+                        // — one the shell loses by tens of milliseconds, but
+                        // a race. The header and the frame are the marking;
+                        // this line is the courtesy.
+                        session.feed(&pane::banner());
+                    }
+                    Some((session, None))
+                }
                 Err(error) => {
                     tracing::warn!(%error, shell = %profile.id, "a terminal could not be started");
                     self.notices.push(copy::could_not_start(&profile.name, &error.to_string()));
@@ -557,7 +684,75 @@ impl Panel {
         }
     }
 
+    /// Whether a pane started now is an administrator's.
+    fn marked(&self, asked: bool) -> bool {
+        asked || (self.shells == Shells::Real && self.process_elevated)
+    }
+
+    /// Ask Windows for an administrator terminal. Nothing is shown for it
+    /// until Windows answers, which is after the person has.
+    fn request_elevation(&mut self, ctx: &Context, profile: Profile) {
+        // Only what this dock offered. The far side checks again, against
+        // a list it makes for itself.
+        if !self.elevatable.iter().any(|offered| offered.id == profile.id) {
+            return;
+        }
+        let wake: Wake = {
+            let ctx = ctx.clone();
+            Arc::new(move || ctx.request_repaint())
+        };
+        let answer = elevation::open(&profile.id, Size::DEFAULT, &pane::banner(), wake);
+        self.elevating.push(Elevating { profile, answer, hold: None });
+    }
+
+    /// Collect whatever Windows has answered since the last frame.
+    fn poll_elevations(&mut self) {
+        if self.elevating.is_empty() {
+            return;
+        }
+        let mut waiting = Vec::new();
+        for pending in std::mem::take(&mut self.elevating) {
+            match pending.answer.try_recv() {
+                Ok(Elevation::Opened(session)) => self.adopt(session, pending.profile),
+                // Somebody clicking No has given an answer, and gets a quiet
+                // one back.
+                Ok(Elevation::Declined) => {
+                    self.notices.push(copy::ELEVATION_DECLINED.to_string());
+                }
+                Ok(Elevation::Failed(why)) => {
+                    self.notices.push(copy::could_not_start(&pending.profile.name, &why));
+                }
+                Err(TryRecvError::Empty) => waiting.push(pending),
+                Err(TryRecvError::Disconnected) => self
+                    .notices
+                    .push(copy::could_not_start(&pending.profile.name, copy::ELEVATION_LOST)),
+            }
+        }
+        self.elevating = waiting;
+    }
+
+    /// Give an administrator terminal that has just opened a tab of its own.
+    fn adopt(&mut self, session: Session, profile: Profile) {
+        let pane_id = self.fresh_id();
+        let tab_id = self.fresh_id();
+        let pane = Pane::new(pane_id, session, None, profile, None, true);
+        self.tabs.push(Tab {
+            id: tab_id,
+            layout: Node::Leaf(pane_id),
+            panes: vec![pane],
+            focused: pane_id,
+            bells_seen: 0,
+        });
+        self.active = self.tabs.len() - 1;
+        self.set_open(true);
+    }
+
     fn open_tab(&mut self, ctx: &Context, profile: Profile, cwd: Option<PathBuf>, elevated: bool) {
+        if elevated && self.shells == Shells::Real && !self.process_elevated {
+            self.request_elevation(ctx, profile);
+            return;
+        }
+        let elevated = self.marked(elevated);
         let Some((session, script)) = self.start(ctx, &profile, cwd.as_deref(), elevated) else {
             return;
         };
@@ -599,7 +794,7 @@ impl Panel {
             return;
         };
         let id = self.fresh_id();
-        let pane = Pane::new(id, session, script, profile, cwd, false);
+        let pane = Pane::new(id, session, script, profile, cwd, self.marked(false));
         if let Some(tab) = self.tabs.get_mut(self.active) {
             if tab.layout.split(target, axis, id) {
                 tab.panes.push(pane);
@@ -816,6 +1011,7 @@ impl Panel {
     /// `interactive` is false while a modal is open: the dock is drawn and
     /// its shells keep running, but it takes no input.
     pub fn show(&mut self, ctx: &Context, interactive: bool) -> bool {
+        self.poll_elevations();
         self.serve_queue(ctx);
         if !self.prefs.open {
             self.keyboard = false;
@@ -843,6 +1039,19 @@ impl Panel {
             });
         for action in actions {
             self.act(action);
+        }
+        // See `demo_menu`: the same contents, from the same function, in
+        // the same frame a real menu is given.
+        if let Some(at) = self.demo_menu.filter(|at| *at != Pos2::ZERO) {
+            egui::Area::new(Id::new("sb-terminal-demo-menu"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(at + Vec2::new(0.0, 4.0))
+                // A picture is one frame, and a menu that is still fading
+                // in on that frame is a picture of a translucent menu.
+                .fade_in(false)
+                .show(ctx, |ui| {
+                    egui::Frame::menu(ui.style()).show(ui, |ui| self.profile_menu(ui, &t));
+                });
         }
         // Anything the frame asked for is served now rather than a frame
         // late, so a click on `+` shows its terminal on the next paint.
@@ -1194,11 +1403,31 @@ impl Panel {
             }
         }
 
-        self.tab_strip(
-            ui,
-            t,
-            Rect::from_min_max(bar.min, Pos2::new(tools_left - 6.0, bar.bottom())),
-        );
+        // Windows has been asked for an administrator terminal and the
+        // person has not answered yet. Said here, because until they do
+        // there is no tab to say it in.
+        let mut strip_right = tools_left - 6.0;
+        if !self.elevating.is_empty() {
+            let text = widgets::galley(ui, copy::ELEVATION_WAITING, Type::Small, t.text_muted);
+            let needed = text.size().x + 14.0 + 6.0 + 12.0;
+            if strip_right - needed > bar.left() + TAB_MIN + TOOL + 24.0 {
+                strip_right -= text.size().x;
+                ui.painter().galley(
+                    Pos2::new(strip_right, mid - text.size().y / 2.0),
+                    text,
+                    t.text_muted,
+                );
+                strip_right -= 6.0 + 14.0;
+                // TODO(icons): ShieldAlert
+                Icon::Shield.paint(
+                    ui.painter(),
+                    Rect::from_center_size(Pos2::new(strip_right + 7.0, mid), Vec2::splat(14.0)),
+                    t.danger.mark,
+                );
+                strip_right -= 12.0;
+            }
+        }
+        self.tab_strip(ui, t, Rect::from_min_max(bar.min, Pos2::new(strip_right, bar.bottom())));
     }
 
     fn tab_strip(&mut self, ui: &mut Ui, t: &Tokens, strip: Rect) {
@@ -1349,6 +1578,9 @@ impl Panel {
 
         // `+`, directly after the last tab.
         let plus = Rect::from_center_size(Pos2::new(x + TOOL / 2.0, mid), Vec2::splat(TOOL));
+        if self.demo_menu.is_some() {
+            self.demo_menu = Some(plus.left_bottom());
+        }
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(plus));
         let menu = egui::menu::menu_custom_button(&mut child, blank_button(), |ui| {
             self.profile_menu(ui, t);
@@ -1388,7 +1620,7 @@ impl Panel {
     /// apart, under a rule and a heading that says what it is — the same
     /// shells as administrator.
     fn profile_menu(&mut self, ui: &mut Ui, t: &Tokens) {
-        ui.set_min_width(MENU_W);
+        ui.set_width(MENU_W);
         ui.spacing_mut().item_spacing.y = 0.0;
         let default = self.default_profile().map(|profile| profile.id);
         let profiles = self.profiles.clone();
@@ -1428,7 +1660,7 @@ impl Panel {
             menu_rule(ui, t);
             menu_header(ui, t, copy::GROUP_ELEVATED, t.danger.tint_text);
             // WSL has no administrator variant: `sudo` is inside it.
-            for profile in profiles.iter().filter(|p| p.group == Group::Shells) {
+            for profile in &self.elevatable.clone() {
                 let label = format!("{}{}", profile.name, copy::ELEVATED_SUFFIX);
                 // TODO(icons): ShieldAlert
                 if menu_row(ui, t, Icon::Shield, t.danger.mark, &label, None) {

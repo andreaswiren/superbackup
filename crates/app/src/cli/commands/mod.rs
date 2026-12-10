@@ -69,6 +69,12 @@ pub fn dispatch(ctx: &mut Ctx, command: Command) -> CliResult<Outcome> {
             superbackup_core::error::ErrorCode::Internal,
             "this command is handled before the thin client and should not have reached it",
         )),
+        // -- terminal dock: as above; `main` answers it before anything else.
+        #[cfg(windows)]
+        Command::PtyHost(_) => Err(super::output::CliError::new(
+            superbackup_core::error::ErrorCode::Internal,
+            "this command is handled before the thin client and should not have reached it",
+        )),
     }
 }
 

@@ -48,6 +48,7 @@ pub const ELEVATED_TOOLTIP: &str =
 pub const ELEVATED_BANNER: &str =
     "Administrator terminal — commands here run with administrator rights.";
 pub const ELEVATION_DECLINED: &str = "Administrator terminal was not opened.";
+pub const ELEVATION_LOST: &str = "the request was lost before Windows answered it";
 pub const ELEVATION_WAITING: &str = "Waiting for Windows to grant administrator rights…";
 pub const ELEVATED_CLOSED_ON_LOCK: &str =
     "Administrator terminals were closed because the vault locked.";
@@ -103,6 +104,8 @@ pub fn killed(signal: &str) -> String {
 }
 
 pub const RESTART_HINT: &str = "Press Enter to start it again.";
+/// An administrator shell is not started again with a key.
+pub const ELEVATED_RESTART_HINT: &str = "Open another from the + menu.";
 
 pub fn could_not_start(name: &str, reason: &str) -> String {
     format!("{name} could not be started: {reason}")

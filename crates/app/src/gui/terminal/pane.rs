@@ -47,6 +47,17 @@ const SEARCH_W: f32 = 280.0;
 /// Lines scrolled for one notch of a wheel that reports notches.
 const WHEEL_LINES: f32 = 3.0;
 
+/// The first line of an administrator's terminal: superbackup's own words,
+/// before the shell's first.
+///
+/// Whoever starts the shell puts this on the screen *before* the shell can
+/// print — not this module, afterwards. On Windows the pseudoconsole asks
+/// where the cursor is as it starts and draws from there; a line that is
+/// already on the screen stays, and one added a moment later is drawn over.
+pub fn banner() -> Vec<u8> {
+    format!("\x1b[91m{}\x1b[0m\r\n", copy::ELEVATED_BANNER).into_bytes()
+}
+
 /// How many lines a paste is, if it is more than one and so must be asked
 /// about. `None` means paste it.
 ///
@@ -201,10 +212,6 @@ impl Pane {
         cwd: Option<PathBuf>,
         elevated: bool,
     ) -> Pane {
-        if elevated {
-            // superbackup's own words, before the shell's first.
-            session.feed(format!("\x1b[91m{}\x1b[0m\r\n", copy::ELEVATED_BANNER).as_bytes());
-        }
         let snapshot = session.snapshot();
         Pane {
             id,
@@ -397,7 +404,7 @@ impl Pane {
                 Some(signal) => copy::killed(signal),
                 None => copy::exited(status.code),
             };
-            let hint = if self.elevated { "" } else { copy::RESTART_HINT };
+            let hint = if self.elevated { copy::ELEVATED_RESTART_HINT } else { copy::RESTART_HINT };
             self.session.feed(format!("\r\n\x1b[0;90m{line} {hint}\x1b[0m").as_bytes());
         }
 

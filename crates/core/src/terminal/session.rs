@@ -156,17 +156,28 @@ struct Shared {
     dirty: AtomicBool,
     wake: Wake,
     threads: Threads,
+    /// Where output goes *instead of* the emulator, for a session that is
+    /// the far end of a relay. See [`Session::spawn_piped`].
+    tap: Option<Tap>,
 }
+
+/// Somewhere to hand a shell's output on to, uninterpreted.
+type Tap = Box<dyn Fn(&[u8]) + Send + Sync>;
 
 impl Shared {
     /// Dirty from the start: a new terminal has never been drawn.
     fn new(size: Size, wake: Wake) -> Arc<Shared> {
+        Shared::build(size, wake, None)
+    }
+
+    fn build(size: Size, wake: Wake, tap: Option<Tap>) -> Arc<Shared> {
         Arc::new(Shared {
             emulator: Mutex::new(Emulator::new(size.clamped())),
             exit: Mutex::new(None),
             dirty: AtomicBool::new(true),
             wake,
             threads: Threads::default(),
+            tap,
         })
     }
 
@@ -195,6 +206,12 @@ impl Sink {
     /// Feed output to the emulator. Returns what must be written back to the
     /// shell — the answers to anything it asked.
     pub fn output(&self, bytes: &[u8]) -> Vec<u8> {
+        if let Some(tap) = &self.0.tap {
+            // Somebody else is drawing this terminal, and they will answer
+            // whatever it asks. Two interpreters would give two answers.
+            tap(bytes);
+            return Vec::new();
+        }
         let replies = lock(&self.0.emulator).process(bytes);
         self.0.touch();
         replies
@@ -265,6 +282,32 @@ impl Session {
         })?;
         session.pid = pid;
         Ok(session)
+    }
+
+    /// Start `profile`'s shell and hand its output on instead of
+    /// interpreting it.
+    ///
+    /// For the far end of a relay ([`super::relay`]): the window that draws
+    /// the terminal is in another process, so every byte the shell prints is
+    /// passed to `output` untouched, this session's own screen stays blank,
+    /// and nothing is answered here. `wake` is called when the shell ends and
+    /// for nothing else.
+    ///
+    /// `output` is called on the thread that reads the pseudo-terminal. If
+    /// it blocks, the shell is slowed, which is the point: that is how a
+    /// reader that cannot keep up tells a writer.
+    pub fn spawn_piped(
+        profile: &Profile,
+        size: Size,
+        cwd: Option<&Path>,
+        env: &[(String, String)],
+        output: impl Fn(&[u8]) + Send + Sync + 'static,
+        wake: Wake,
+    ) -> Result<Session> {
+        let size = size.clamped();
+        let shared = Shared::build(size, wake, Some(Box::new(output)));
+        let (backend, pid) = PtyBackend::start(profile, size, cwd, env, Sink(shared.clone()))?;
+        Ok(Session { shared, backend: Mutex::new(Box::new(backend)), pid })
     }
 
     /// A session around any backend. `make` is handed the [`Sink`] its
@@ -673,6 +716,54 @@ mod tests {
     use super::*;
     use crate::terminal::profile::{Group, ProfileKind};
     use std::sync::atomic::AtomicUsize;
+
+    /// The far end of a relay keeps no screen and answers no questions: the
+    /// window in the other process does both.
+    #[test]
+    fn a_piped_shell_hands_its_output_on_and_interprets_none_of_it() {
+        let (profile, env) = plain_shell();
+        let heard = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let session = {
+            let heard = heard.clone();
+            let wakes = wakes.clone();
+            Session::spawn_piped(
+                &profile,
+                Size::DEFAULT,
+                None,
+                &env,
+                move |bytes| lock(&heard).extend_from_slice(bytes),
+                Arc::new(move || {
+                    wakes.fetch_add(1, Ordering::SeqCst);
+                }),
+            )
+            .expect("a shell")
+        };
+        session.write(b"echo piped-ok\r");
+        // A pseudoconsole asks where the cursor is before it passes anything
+        // on, and waits to be told. Nobody is drawing here, so the test
+        // answers as the far window would — which is the arrangement under
+        // test: the question comes out of the tap and the answer goes in as
+        // ordinary input.
+        let mut answered = 0;
+        wait_until("the echo to be handed on", || {
+            let text = String::from_utf8_lossy(&lock(&heard)).into_owned();
+            let asked = text.matches("\x1b[6n").count();
+            while answered < asked {
+                session.write(b"\x1b[1;1R");
+                answered += 1;
+            }
+            // Once as it was typed, once as the answer.
+            text.matches("piped-ok").count() >= 2
+        });
+        assert_eq!(session.snapshot().text().trim(), "", "the far end drew a screen of its own");
+        assert_eq!(wakes.load(Ordering::SeqCst), 0, "output woke somebody who is not drawing");
+
+        session.write(b"exit\r");
+        wait_until("the exit", || session.exit_status().is_some());
+        assert!(wakes.load(Ordering::SeqCst) >= 1, "nobody was told the shell had ended");
+        assert!(session.close_and_wait(PATIENCE));
+    }
 
     /// Generous, because a CI runner starting a console host from cold can
     /// take seconds; bounded, because a test that can hang is a test that

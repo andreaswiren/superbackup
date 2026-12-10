@@ -12,7 +12,13 @@
 //!  session   one running shell: the PTY, its threads, a clean ending
 //!  emulator  the screen the shell thinks it is drawing on
 //!  keys      keys, pastes and the mouse, as the bytes a shell expects
+//!  relay     a session whose shell is in another process: the frames
+//!  elevation an administrator's shell on Windows, and what guards it
 //! ```
+//!
+//! The last two are how a window that is not an administrator's shows a
+//! shell that is. [`elevation`] is the one to read first: it says what is
+//! checked, what is not, and what a reader should not assume.
 //!
 //! # Why `portable-pty`
 //!
@@ -22,7 +28,10 @@
 //! WezTerm ships on all three, MIT-licensed, and it is the one place in this
 //! feature where writing our own would mean writing `unsafe` process-creation
 //! code three times and testing it on one machine. This crate contains no
-//! `unsafe` for terminals at all as a result.
+//! `unsafe` for pseudo-terminals at all as a result. (What `unsafe` there is
+//! for terminals is in `platform::pty`, and is the handful of Windows calls
+//! an administrator terminal needs: asking for elevation, and finding out
+//! which program is at the other end of a pipe.)
 //!
 //! Two things about it are worth knowing, and both are handled rather than
 //! hoped about:
@@ -71,10 +80,12 @@
 //! background"; what that looks like is the window's theme's business, so a
 //! terminal re-themes with the rest of the application for free.
 
+pub mod elevation;
 pub mod emulator;
 pub mod env;
 pub mod keys;
 pub mod profile;
+pub mod relay;
 pub mod session;
 
 pub use emulator::{

@@ -243,6 +243,31 @@ pub enum Command {
     /// that every process on the machine can read.
     #[command(hide = true)]
     Askpass,
+
+    // -- terminal dock ------------------------------------------------------
+    /// Host one administrator terminal for the window that asked for it.
+    ///
+    /// Not for people. The terminal dock asks Windows to start this behind
+    /// the elevation prompt. It takes the name of the channel that window is
+    /// listening on and the id of a shell from a fixed list, which it looks
+    /// up for itself — there is deliberately no way to hand it a command
+    /// line. See `cli::pty_host`.
+    #[cfg(windows)]
+    #[command(hide = true, name = "pty-host")]
+    PtyHost(PtyHostArgs),
+}
+
+/// See [`Command::PtyHost`].
+#[cfg(windows)]
+#[derive(Debug, Args)]
+pub struct PtyHostArgs {
+    /// The channel the window is listening on. A name, not a secret.
+    #[arg(long, value_name = "CHANNEL")]
+    pub handover: String,
+
+    /// Which shell to run: one of a fixed set of ids.
+    #[arg(long, value_name = "ID")]
+    pub profile: String,
 }
 
 // ---------------------------------------------------------------------------

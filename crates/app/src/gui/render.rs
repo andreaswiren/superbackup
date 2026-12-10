@@ -661,6 +661,51 @@ pub fn gallery() -> Vec<Shot> {
                 app.terminal.split(crate::gui::terminal::layout::Axis::SideBySide);
             }),
         },
+        // An administrator pane, and beside it what splitting one gives:
+        // an ordinary shell.
+        Shot {
+            name: "44-terminal-administrator-dark",
+            size: [1100.0, 720.0],
+            dark: true,
+            setup: |app| {
+                app.go(Route::Dashboard);
+                app.terminal.demo_elevation();
+                app.terminal.set_height(480.0);
+                app.terminal.open_profile("pwsh", false);
+                app.terminal.open_profile("pwsh", true);
+            },
+            refine: Some(|app| {
+                app.terminal.split(crate::gui::terminal::layout::Axis::Stacked);
+            }),
+        },
+        Shot {
+            name: "45-terminal-administrator-light",
+            size: [1100.0, 720.0],
+            dark: false,
+            refine: None,
+            setup: |app| {
+                app.go(Route::Jobs);
+                app.terminal.demo_elevation();
+                app.terminal.open_profile("cmd", false);
+                app.terminal.open_profile("powershell", true);
+            },
+        },
+        // The menu an administrator shell is chosen from, and the dock
+        // waiting for Windows to answer about one.
+        Shot {
+            name: "46-terminal-new-menu-dark",
+            size: [1100.0, 720.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                app.go(Route::Dashboard);
+                app.terminal.demo_elevation();
+                app.terminal.set_height(460.0);
+                app.terminal.open_profile("pwsh", false);
+                app.terminal.demo_elevation_pending();
+                app.terminal.demo_menu();
+            },
+        },
     ]
 }
 

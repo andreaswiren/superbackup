@@ -11,6 +11,9 @@ pub mod context;
 pub mod format;
 pub mod output;
 pub mod prompt;
+// -- terminal dock: the elevated half of an administrator terminal.
+#[cfg(windows)]
+pub mod pty_host;
 pub mod resolve;
 pub mod schedule;
 #[cfg(test)]
