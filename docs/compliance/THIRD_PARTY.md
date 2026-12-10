@@ -200,7 +200,7 @@ files are in the repository and are compiled into every binary with
 | Licence | ISC; MIT for the icons derived from Feather |
 | Copyright | Copyright (c) 2026 Lucide Icons and Contributors; Copyright (c) 2013-present Cole Bemis (Feather) |
 | Version | 1.89.0, commit `e284334dbe0a2d4ec1d6656f829b9c86355b9d8a` |
-| What is used | 135 files from `icons/`, unmodified, in [`assets/icons/lucide/`](../../assets/icons/lucide/) |
+| What is used | 144 files from `icons/`, unmodified, in [`assets/icons/lucide/`](../../assets/icons/lucide/) |
 | Relationship | Data, embedded in the binary. No Lucide code is used or built |
 
 Both licences are permissive and compatible with distributing superbackup
