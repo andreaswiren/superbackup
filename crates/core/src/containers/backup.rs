@@ -1131,6 +1131,10 @@ pub struct Recovered {
     /// The journal's `job_id` and `job` tags, when the run wrote them.
     pub job_id: Option<String>,
     pub job_name: Option<String>,
+    /// What started the run, from its `trigger` tag.
+    pub trigger: Option<crate::state::Trigger>,
+    /// When the entry was written: when this was stopped.
+    pub at: Option<chrono::DateTime<chrono::Utc>>,
     /// `None` when it is running again (or was already, or is gone).
     pub error: Option<String>,
     /// False when there was nothing to do: it was already running, or no
@@ -1180,6 +1184,13 @@ fn recovered(entry: &Entry, error: Option<String>, acted: bool) -> Recovered {
         run_id: entry.run_id.clone(),
         job_id: tag("job_id"),
         job_name: tag("job"),
+        trigger: entry
+            .extra
+            .get("trigger")
+            .and_then(|value| serde_json::from_value(value.clone()).ok()),
+        at: chrono::DateTime::parse_from_rfc3339(&entry.at)
+            .ok()
+            .map(|at| at.with_timezone(&chrono::Utc)),
         error,
         acted,
     }
@@ -1203,7 +1214,28 @@ pub async fn recover(
     host: &dyn Host,
     limits: &Limits,
 ) -> crate::error::Result<RecoveryReport> {
-    let found = journal.recover()?;
+    recover_except(journal, engines, host, limits, &|_| false).await
+}
+
+/// [`recover`], leaving alone every entry whose run `is_live` says is still
+/// going.
+///
+/// At start nothing is going and every entry is a leftover. Later — when an
+/// engine that was not there at start has appeared, or before another backup
+/// begins — the journal also holds the entries of runs that are working
+/// *now*, and starting their containers would be recovery breaking the very
+/// backup that stopped them.
+pub async fn recover_except(
+    journal: &Journal,
+    engines: &dyn Engines,
+    host: &dyn Host,
+    limits: &Limits,
+    is_live: &(dyn Fn(&str) -> bool + Sync),
+) -> crate::error::Result<RecoveryReport> {
+    let mut found = journal.recover()?;
+    found.resume.retain(|entry| !is_live(&entry.run_id));
+    found.helpers.retain(|entry| !is_live(&entry.run_id));
+    found.distros.retain(|entry| !is_live(&entry.run_id));
     let mut report = RecoveryReport {
         unknown: found.unknown,
         damage: found.damage.clone(),

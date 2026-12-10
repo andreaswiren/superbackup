@@ -719,6 +719,28 @@ fn validate_container_content(config: &Config, job: &Job, report: &mut Validatio
     }
 }
 
+/// Whether a containers selection could be stored in a job, and the first
+/// reason it could not. For planning one that is not stored yet: a plan is
+/// never shown for something that could not be saved.
+pub fn check_container_source(source: &model::ContainerSource) -> std::result::Result<(), String> {
+    let mut report = ValidationReport::default();
+    validate_container_source("new", source, &mut report);
+    match report.errors.into_iter().next() {
+        Some(issue) => Err(issue.message),
+        None => Ok(()),
+    }
+}
+
+/// [`check_container_source`], for a WSL distribution.
+pub fn check_wsl_source(source: &model::WslSource) -> std::result::Result<(), String> {
+    let mut report = ValidationReport::default();
+    validate_wsl_source("new", source, &mut report);
+    match report.errors.into_iter().next() {
+        Some(issue) => Err(issue.message),
+        None => Ok(()),
+    }
+}
+
 fn validate_container_source(
     name: &str,
     source: &model::ContainerSource,

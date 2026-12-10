@@ -37,8 +37,8 @@ use crate::containers::view::{
 };
 use crate::error::{Error, ErrorCode, Result};
 use crate::model::{
-    BandwidthSettings, Destination, EncryptionSettings, Job, PauseState, SecretRef, Settings,
-    StorageProvider,
+    BandwidthSettings, ContainerSource, Destination, EncryptionSettings, Job, PauseState,
+    SecretRef, Settings, StorageProvider, WslSource,
 };
 use crate::state::{Health, StatusSnapshot};
 
@@ -1860,6 +1860,103 @@ impl Handler for MockHandler {
         argv.push("--cd".into());
         argv.push("~".into());
         Ok(TerminalReply { title: name, argv, cwd: None })
+    }
+
+    async fn container_backup_plan(
+        &self,
+        _ctx: &RequestContext,
+        job: Option<String>,
+        source: Option<Box<ContainerSource>>,
+    ) -> Result<ContainerBackupPlanReply> {
+        let _guard = self.enter("containers.backup_plan").await?;
+        if job.is_some() == source.is_some() {
+            return Err(Error::Validation("give a job or a source, and not both".into()));
+        }
+        Ok(ContainerBackupPlanReply {
+            engine: "npipe:////./pipe/docker_engine".into(),
+            engine_label: "Docker Desktop".into(),
+            steps: vec![
+                PlanStepRow {
+                    kind: "stop".into(),
+                    target: "shop-db-1".into(),
+                    text: "Stop shop-db-1, giving it up to 30 seconds".into(),
+                },
+                PlanStepRow {
+                    kind: "copy_volume".into(),
+                    target: "shop_db".into(),
+                    text: "Copy the volume shop_db (48.0 MB)".into(),
+                },
+                PlanStepRow {
+                    kind: "start".into(),
+                    target: "shop-db-1".into(),
+                    text: "Start shop-db-1 again".into(),
+                },
+            ],
+            containers: vec![PlanContainerRow {
+                name: "shop-db-1".into(),
+                id: "111111111111".into(),
+                action: "stop".into(),
+                order: Some(1),
+                stop_timeout_secs: Some(30),
+            }],
+            volumes: vec![PlanVolumeRow {
+                name: "shop_db".into(),
+                bytes: Some(50_331_648),
+                consistency: crate::containers::manifest::VolumeConsistency::Stopped,
+                used_by: vec!["shop-db-1".into()],
+            }],
+            images: vec![PlanImageRow {
+                reference: "postgres:16".into(),
+                archived: false,
+                bytes: Some(430_000_000),
+            }],
+            staging_bytes: 117_942_026,
+            staging_free_bytes: Some(200_000_000_000),
+            staging_dir: "/var/lib/superbackup/staging/containers-1".into(),
+            unknown_sizes: 0,
+            repository_bytes_estimate: 50_331_648,
+            downtime_low_secs: 5,
+            downtime_high_secs: 36,
+            warnings: Vec::new(),
+            notes: vec!["shop-db-1 is a PostgreSQL database, so it is stopped for the copy \
+                         instead of being copied while it runs."
+                .into()],
+            refusal: None,
+        })
+    }
+
+    async fn wsl_backup_plan(
+        &self,
+        _ctx: &RequestContext,
+        job: Option<String>,
+        source: Option<Box<WslSource>>,
+    ) -> Result<WslBackupPlanReply> {
+        let _guard = self.enter("wsl.backup_plan").await?;
+        if job.is_some() == source.is_some() {
+            return Err(Error::Validation("give a job or a source, and not both".into()));
+        }
+        Ok(WslBackupPlanReply {
+            distro: source.map(|s| s.distro).unwrap_or_else(|| "Ubuntu".into()),
+            state: "running".into(),
+            would_stop: true,
+            starts_again: true,
+            when_running: crate::model::WhenRunning::WaitThenSkip,
+            wait_minutes: 30,
+            scheduled: "A scheduled run waits up to 30 minutes for Ubuntu to stop, and skips \
+                        the backup if it is still running."
+                .into(),
+            by_hand: "A run you start yourself exports it now, which stops it and everything \
+                      running in it."
+                .into(),
+            disk_bytes: Some(8 * 1024 * 1024 * 1024),
+            staging_bytes: Some(8 * 1024 * 1024 * 1024 + 150_000_000),
+            staging_free_bytes: Some(200_000_000_000),
+            staging_dir: "/var/lib/superbackup/staging/wsl-1".into(),
+            downtime_low_secs: Some(55),
+            downtime_high_secs: Some(137),
+            warnings: Vec::new(),
+            refusal: None,
+        })
     }
 
     fn event_stream(

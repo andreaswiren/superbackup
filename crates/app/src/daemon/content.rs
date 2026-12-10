@@ -22,7 +22,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use superbackup_core::engine::clock::BoxFuture;
-use superbackup_core::engine::protected::{self, ContentProvider, StagedContent, Staging};
+use superbackup_core::engine::protected::{
+    self, ContentProvider, StageRequest, Staged, StagedContent, Staging,
+};
 use superbackup_core::error::{Error, Result};
 use superbackup_core::model::{JobContent, Source};
 use uuid::Uuid;
@@ -60,6 +62,24 @@ impl DaemonContent {
 }
 
 impl ContentProvider for DaemonContent {
+    /// A containers or WSL job is prepared in `container_backup`, which
+    /// needs the whole request: the job's own selection, the run's cancel
+    /// token, and somewhere to say what it is stopping. Everything else is
+    /// [`Self::stage`].
+    fn stage_job<'a>(&'a self, request: StageRequest) -> BoxFuture<'a, Result<Staged>> {
+        Box::pin(async move {
+            match request.job.content {
+                JobContent::Containers | JobContent::Wsl => {
+                    super::container_backup::stage(&self.runtime, request).await
+                }
+                content => {
+                    let staged = self.stage(content, request.run_id).await?;
+                    Ok(Staged::Ready(Box::new(staged.into())))
+                }
+            }
+        })
+    }
+
     fn stage<'a>(
         &'a self,
         content: JobContent,
@@ -86,11 +106,13 @@ impl ContentProvider for DaemonContent {
                     JobContent::Vault => protected::stage_vault(staging.dir(), &vault_file)?,
                     JobContent::Files | JobContent::Containers | JobContent::Wsl => {
                         // Unreachable: the runner only calls this for a
-                        // prepared content. Refused rather than defaulted,
-                        // because the default would be to back up the staging
-                        // folder, which is empty.
+                        // prepared content, and `stage_job` takes the
+                        // containers and WSL jobs before they get here.
+                        // Refused rather than defaulted, because the default
+                        // would be to back up the staging folder, which is
+                        // empty.
                         return Err(Error::Internal(
-                            "a files job asked for a prepared payload".into(),
+                            "a job with no sealed payload asked for one".into(),
                         ));
                     }
                 };
