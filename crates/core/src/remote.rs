@@ -741,7 +741,7 @@ pub fn verify_pull_with(
              {local_time}). Accepting it would undo everything changed since, which \
              may include a credential that was rotated away or a destination that was \
              deleted. Confirm a rollback explicitly if that is really what you want.",
-            humantime::format_duration((-age_delta).to_std().unwrap_or(std::time::Duration::ZERO))
+            older_by((-age_delta).to_std().unwrap_or(Duration::ZERO))
         )));
     }
 
@@ -811,6 +811,40 @@ pub fn verify_pull_with(
         secrets_added,
         secrets_removed,
     })
+}
+
+/// How much older the remote's copy is, for the sentence that refuses it:
+/// `3 days 4 hours`, `5 minutes 12 seconds`, `less than a second`.
+///
+/// The largest unit that applies and the one below it, which is as much as
+/// the reader of that sentence can use — they are deciding whether the gap is
+/// two clocks disagreeing or a month-old copy being replayed. A day is 24
+/// hours and nothing is larger than a day: a "month" worked out from a count
+/// of seconds is a guess about a calendar.
+///
+/// This was `humantime::format_duration`, the only thing in the program that
+/// crate was used for. RustSec declared it unmaintained (RUSTSEC-2026-0542),
+/// and one call site is not a reason to argue for an exception. It was also
+/// the wrong tool while it was maintained: both timestamps carry fractions
+/// of a second, so it answered `3days 4h 12m 7s 123ms 456us 789ns`.
+fn older_by(gap: Duration) -> String {
+    const UNITS: [(u64, &str); 4] =
+        [(86_400, "day"), (3_600, "hour"), (60, "minute"), (1, "second")];
+    let total = gap.as_secs();
+    let Some(first) = UNITS.iter().position(|(size, _)| total >= *size) else {
+        return "less than a second".to_string();
+    };
+    let counted = |n: u64, unit: &str| format!("{n} {unit}{}", if n == 1 { "" } else { "s" });
+    let (size, unit) = UNITS[first];
+    let mut out = counted(total / size, unit);
+    if let Some((smaller, smaller_unit)) = UNITS.get(first + 1) {
+        let n = (total % size) / smaller;
+        if n > 0 {
+            out.push(' ');
+            out.push_str(&counted(n, smaller_unit));
+        }
+    }
+    out
 }
 
 /// Check a vault's detached signature against a pinned signer list.
@@ -986,6 +1020,27 @@ mod tests {
             last_known_commit: None,
             trusted_signers: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_rollback_is_described_in_units_a_person_can_weigh() {
+        let secs = Duration::from_secs;
+        assert_eq!(older_by(Duration::ZERO), "less than a second");
+        assert_eq!(older_by(Duration::from_millis(999)), "less than a second");
+        assert_eq!(older_by(secs(1)), "1 second");
+        assert_eq!(older_by(secs(59)), "59 seconds");
+        assert_eq!(older_by(secs(60)), "1 minute");
+        assert_eq!(older_by(secs(5 * 60 + 12)), "5 minutes 12 seconds");
+        assert_eq!(older_by(secs(3_600 + 1)), "1 hour", "the seconds are noise beside an hour");
+        assert_eq!(older_by(secs(2 * 3_600 + 60)), "2 hours 1 minute");
+        assert_eq!(older_by(secs(86_400)), "1 day");
+        assert_eq!(older_by(secs(3 * 86_400 + 4 * 3_600 + 12 * 60 + 7)), "3 days 4 hours");
+        assert_eq!(older_by(secs(45 * 86_400)), "45 days", "never a guessed month");
+        // Fractions of a second are what the two timestamps actually carry,
+        // and what the previous formatter printed all nine digits of.
+        assert_eq!(older_by(Duration::new(7, 123_456_789)), "7 seconds");
+        // No input may panic: this runs while refusing a hostile remote.
+        assert!(older_by(Duration::MAX).ends_with("hours"), "{}", older_by(Duration::MAX));
     }
 
     #[test]

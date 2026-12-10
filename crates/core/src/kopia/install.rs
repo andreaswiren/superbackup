@@ -1268,7 +1268,14 @@ fn extract_from_zip(archive: &[u8], member: &str) -> InstallResult<Option<Vec<u8
     for i in 0..zip.len() {
         let mut entry =
             zip.by_index(i).map_err(|e| InstallError::Api(format!("unreadable zip entry: {e}")))?;
-        let raw = entry.name().to_string();
+        // Fallible since zip 9, which decodes a name when it is asked for one
+        // rather than when the archive is opened. A member whose name cannot
+        // be read cannot be checked, so the archive is refused — the same
+        // answer the tar reader below gives.
+        let raw = entry
+            .name()
+            .map_err(|e| InstallError::Api(format!("unreadable zip entry name: {e}")))?
+            .into_owned();
         if raw.ends_with('/') || raw.ends_with('\\') {
             // A directory entry still has to be safe, but has no contents.
             safe_member_name(raw.trim_end_matches(['/', '\\']))?;
