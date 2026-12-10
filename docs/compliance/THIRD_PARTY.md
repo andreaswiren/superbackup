@@ -76,6 +76,22 @@ updated first.
 [rclone-ui/rclone-ui](https://github.com/rclone-ui/rclone-ui) is cited as a
 **reference for feature scope only**. No code or assets are used.
 
+## Docker, and compatible engines
+
+superbackup talks to a container engine over the Docker Engine API, as a
+client. It includes no Docker code and no code from any engine, links against
+none, and does not ship or install one. "Docker", "Docker Desktop", "Podman",
+"Rancher Desktop", "Colima", "OrbStack" and "Kiri" are used nominatively, to
+say which product an engine on the user's machine reports itself to be.
+
+The engine this was developed against is **Kiri**. Its source was read to
+learn how that engine behaves where it differs from Docker's documentation;
+no code was copied from it. The one idea taken — letting `sh` choose bash when
+the image has it — is a one-line shell idiom, so there is nothing to
+attribute.
+
+`wsl.exe` is part of Windows and is run as a separate program.
+
 ## StorJ
 
 StorJ is a supported storage provider reached through its S3-compatible
@@ -167,6 +183,7 @@ being acceptable that day.
 | `zeroize` | MIT / Apache-2.0 | Erasing secret material on drop |
 | `tokio` | MIT | Async runtime |
 | `interprocess` | MIT / Apache-2.0 | Named pipes and Unix sockets for IPC |
+| `hyper`, `hyper-util` | MIT | HTTP/1.1 to a container engine over a named pipe or a Unix socket, which `reqwest` cannot reach. Already in the tree beneath `reqwest`; no TLS is involved because nothing but this machine is spoken to |
 | `reqwest` + `rustls` | MIT / Apache-2.0 / ISC | HTTPS for remote config. `rustls` is required by policy so the TLS stack is identical on every platform and no C TLS library enters the binary |
 | `windows`, `windows-service` | MIT / Apache-2.0 | Win32 integration, service host |
 | `notify-rust` | MIT / Apache-2.0 | Desktop notifications |

@@ -266,6 +266,38 @@ every frame. Removing the copy entirely would require adjacent tagging
 hand — which for a protocol whose debuggability is a stated design goal was
 judged the worse trade.
 
+#### Containers: what a client of the endpoint can now do
+
+Since 0.12.0 the daemon talks to the Docker engine, and three requests change
+something outside superbackup: `containers.start`, `containers.stop` and
+`containers.restart`. A process that can reach the endpoint can stop the
+user's containers through them.
+
+That grants nothing the same process did not have. The endpoint admits the
+daemon's own user (and, on Windows, SYSTEM and Administrators); the engine's
+pipe or socket admits that same user, and is root-equivalent on the engine's
+host. Anything that can ask superbackup to stop a container can ask the engine
+directly, and for a great deal more.
+
+What the daemon does not do is make the engine's whole surface reachable
+through itself, which matters in the one case where the daemon holds more
+than its caller — a daemon running elevated or as a service:
+
+| Bound | Where |
+|---|---|
+| The three requests are flagged `mutating` and `operational`: the tier of `job.run`, not of a read. They work with the vault locked, as running a job does, because stopping a container needs no secret; the full list of `operational` commands is pinned in a test so that adding to it is a visible change | `crates/core/src/ipc/protocol.rs`, `crates/core/tests/ipc_protocol.rs` |
+| **One container, named by id.** 12 to 64 hex digits and nothing else: not a name, not a pattern, not a list, not "all". The engine's answer is checked to be a container whose id begins with what was asked — an engine resolves names too, and twelve hex digits can be somebody's container name — and the full id is what is acted on | `daemon::containers::{container_id, same_container}` |
+| **An engine is one the daemon found**, by reading this machine's Docker configuration. What a client sends as `engine` is matched against that list and is never dialled as an address, so the endpoint cannot be used to make an elevated daemon connect to a socket of the caller's choosing | `daemon::containers::pick` |
+| Nothing removes, creates, executes in, pulls or prunes. Those requests do not exist | the protocol table |
+| Each start, stop or restart that changed something is an activity-log line | `DaemonHandler::container_action` |
+| The grace period before a kill is capped at 60 s, and the whole request at 100 s | `MAX_STOP_TIMEOUT`, `LIFECYCLE_WAIT` |
+
+`containers.terminal` and `wsl.terminal` run nothing. They return an argument
+list for whoever owns a terminal to run directly, with no shell in between;
+the builder accepts a container only by hex id and a distribution only by a
+name that cannot be read as an option, and puts nothing a client sent
+anywhere but in a single argument.
+
 ### A8 — A malicious `kopia` binary
 
 **This was out of scope until superbackup started installing Kopia itself.**
@@ -305,6 +337,49 @@ point `Settings::kopia_path` at it. Auto-install can be turned off entirely.
 resolves. A substituted Kopia has those keys by construction. `doctor` reports
 the resolved path, version, and whether the binary is the managed one, so a
 substitution is at least visible.
+
+### A9 — What runs in a container, and the engine itself
+
+Everything a container engine says is third-party text: a container's name,
+its labels, its command line, and above all its log, which is whatever the
+program inside chose to print. A container the user started from somebody
+else's image is, for this purpose, somebody else. So is an "engine" that is
+really another program listening on the pipe an engine would use.
+
+**What it could try.** Put a secret where superbackup will repeat it; send a
+megabyte-long name or an endless log to exhaust the daemon or overrun the IPC
+frame limit; print terminal escape sequences to rewrite what the user sees;
+have a container named so that it is acted on in place of another.
+
+**Defence.**
+
+- *Nothing crosses by default.* The types that travel over IPC are built
+  field by field in one file from the engine's documents; they are not the
+  engine's documents with fields removed. A field an engine adds tomorrow is
+  not passed on until somebody writes the line that passes it. Environment
+  values and label values have no field to travel in, which a test checks by
+  planting one secret in every place an engine keeps one and searching every
+  reply, every stream item, the activity log and the daemon's log for it
+  (`crates/core/src/containers/view.rs`, `crates/app/tests/daemon_containers.rs`).
+- *Everything is bounded.* A listing is cut to fit half the IPC frame and
+  says that it was; a log tail is at most 2000 lines and 512 KiB, with each
+  line cut at 8 KiB; an engine that does not answer is given up on in seconds.
+- *Log text is treated as hostile on the way out.* It passes through
+  `redact::scrub` like every other reply (A6), it is never written to a log
+  or an event, and the command line replaces control characters before
+  printing so that a container cannot drive the user's terminal. A graphical
+  client must do the same and must not interpret escapes in it.
+- *Names do not select.* See the bounds under A7: a container is acted on by
+  id, and the engine's answer is checked against the question.
+- *Only this machine.* A remote engine address is refused when it is parsed.
+
+**Residual risk.** Redaction is pattern matching. A secret a container prints
+in a shape the scrubber does not know — a bare password on a line of its own —
+reaches whoever asked for that container's log, which is the person who could
+have run `docker logs`. It does not reach a file. A command line is passed
+through the same scrubber, with the word after a secret-looking flag masked;
+a secret given positionally with nothing to mark it would be shown in the
+first 96 characters of the command, exactly as `docker ps` shows it.
 
 ---
 
@@ -504,4 +579,5 @@ request that returns sensitive data, and at each minor release.
 |---|---|---|
 | 1 | 2026-08-30 | Initial model for 0.1.0. |
 | 2 | 2026-08-31 | Added A8 (Kopia binary integrity) after auto-install moved that verification from the user to this application. Recorded the Windows pid-only peer identity and the transient passphrase copy in serde's buffer under A7. |
+| 4 | 2026-12-10 | Containers and WSL (0.12.0). Under A7: what an IPC client can do to the user's containers, and the bounds on it. Added A9: text from a container and from the engine is hostile input. |
 | 3 | 2026-08-31 | Recorded the `vault.export_keys` exception to "no plaintext secret over IPC" under A7, with its bounds and residual risk. The rule was previously stated as absolute and would have stopped being true silently. |

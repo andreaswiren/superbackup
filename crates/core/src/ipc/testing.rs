@@ -28,6 +28,13 @@ use chrono::Utc;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+use crate::containers::docker::{DatabaseKind, EngineProduct, Source};
+use crate::containers::view::{
+    ContainerDetail, ContainerRow, ContainerSize, DistroKind, DistroRow, DistroRunState,
+    EngineStatus, EngineSummary, EnvName, ImageRow, LogLine, LogStreamKind, MountRow,
+    NetworkAttachment, NetworkRow, PortRow, ProjectRow, SizesView, VolumeRow, VolumeSize,
+    WslAvailability, WslCapabilityView,
+};
 use crate::error::{Error, ErrorCode, Result};
 use crate::model::{
     BandwidthSettings, Destination, EncryptionSettings, Job, PauseState, SecretRef, Settings,
@@ -1443,6 +1450,418 @@ impl Handler for MockHandler {
         Ok(ServiceReply { in_applications_menu: enabled, ..Self::service() })
     }
 
+    async fn container_engines(&self, _ctx: &RequestContext) -> Result<ContainerEnginesReply> {
+        let _guard = self.enter("containers.engines").await?;
+        Ok(ContainerEnginesReply {
+            engines: vec![
+                EngineSummary {
+                    endpoint: MOCK_ENGINE.into(),
+                    context: Some("mock".into()),
+                    label: "mock".into(),
+                    description: Some("An engine that is not there".into()),
+                    product: EngineProduct::DockerEngine,
+                    product_label: EngineProduct::DockerEngine.label().into(),
+                    source: Source::CurrentContext,
+                    current: true,
+                    status: EngineStatus::Ok,
+                    reason: None,
+                    version: Some("27.0.0-mock".into()),
+                    api_version: Some("1.47".into()),
+                    os: Some("linux".into()),
+                    arch: Some("amd64".into()),
+                    same_as: None,
+                },
+                EngineSummary {
+                    endpoint: "unix:///run/user/1000/podman/podman.sock".into(),
+                    context: None,
+                    label: "Podman".into(),
+                    description: None,
+                    product: EngineProduct::Podman,
+                    product_label: EngineProduct::Podman.label().into(),
+                    source: Source::WellKnown,
+                    current: false,
+                    status: EngineStatus::NotRunning,
+                    reason: Some("The engine is not running.".into()),
+                    version: None,
+                    api_version: None,
+                    os: None,
+                    arch: None,
+                    same_as: None,
+                },
+            ],
+            notes: Vec::new(),
+            docker_cli: true,
+            service_account: false,
+        })
+    }
+
+    async fn list_containers(
+        &self,
+        _ctx: &RequestContext,
+        engine: Option<String>,
+    ) -> Result<ContainersReply> {
+        let _guard = self.enter("containers.list").await?;
+        Ok(ContainersReply {
+            engine: mock_engine(engine),
+            containers: mock_containers(),
+            projects: vec![ProjectRow {
+                name: "shop".into(),
+                working_dir: Some("/work/shop".into()),
+                config_files: vec!["/work/shop/compose.yaml".into()],
+                services: vec!["db".into()],
+                container_ids: vec![MOCK_CONTAINER.into()],
+                running: 1,
+            }],
+            truncated: false,
+        })
+    }
+
+    async fn inspect_container(
+        &self,
+        _ctx: &RequestContext,
+        engine: Option<String>,
+        id: String,
+    ) -> Result<ContainerReply> {
+        let _guard = self.enter("containers.inspect").await?;
+        let row = mock_container(&id)?;
+        Ok(ContainerReply {
+            engine: mock_engine(engine),
+            container: ContainerDetail {
+                id: row.id,
+                name: row.name,
+                image: row.image,
+                image_id: row.image_id,
+                platform: Some("linux".into()),
+                command: row.command,
+                created: Some("2026-12-01T08:00:00Z".into()),
+                running: row.state == "running",
+                state: row.state,
+                paused: false,
+                started_at: Some("2026-12-10T07:00:00Z".into()),
+                restart_policy: Some("unless-stopped".into()),
+                auto_remove: false,
+                tty: false,
+                stop_timeout_secs: None,
+                project: row.project,
+                service: row.service,
+                ports: row.ports,
+                mounts: row.mounts,
+                networks: vec![NetworkAttachment {
+                    name: "shop_default".into(),
+                    ip_address: Some("172.20.0.2".into()),
+                    aliases: vec!["db".into()],
+                }],
+                network_mode: Some("shop_default".into()),
+                label_keys: vec![
+                    "com.docker.compose.project".into(),
+                    "com.docker.compose.service".into(),
+                ],
+                env: vec![
+                    EnvName { name: "POSTGRES_PASSWORD".into(), secret_like: true },
+                    EnvName { name: "PATH".into(), secret_like: false },
+                ],
+                database: row.database,
+                size_rw: None,
+            },
+        })
+    }
+
+    async fn list_container_volumes(
+        &self,
+        _ctx: &RequestContext,
+        engine: Option<String>,
+    ) -> Result<ContainerVolumesReply> {
+        let _guard = self.enter("containers.volumes").await?;
+        Ok(ContainerVolumesReply {
+            engine: mock_engine(engine),
+            volumes: vec![VolumeRow {
+                name: "shop_db".into(),
+                driver: "local".into(),
+                anonymous: false,
+                project: Some("shop".into()),
+                label_keys: vec!["com.docker.compose.project".into()],
+                created_at: Some("2026-11-30T10:00:00Z".into()),
+                size: Some(48 * 1024 * 1024),
+                used_by: vec!["shop-db-1".into()],
+            }],
+            sizes_measured_at: Some(Utc::now()),
+            truncated: false,
+        })
+    }
+
+    async fn list_container_images(
+        &self,
+        _ctx: &RequestContext,
+        engine: Option<String>,
+    ) -> Result<ContainerImagesReply> {
+        let _guard = self.enter("containers.images").await?;
+        Ok(ContainerImagesReply {
+            engine: mock_engine(engine),
+            images: vec![
+                ImageRow {
+                    id: format!("sha256:{}", "a".repeat(64)),
+                    refs: vec!["postgres:16".into()],
+                    size: 430 * 1024 * 1024,
+                    shared_size: None,
+                    pullable: true,
+                    used_by: vec!["shop-db-1".into()],
+                },
+                ImageRow {
+                    id: format!("sha256:{}", "b".repeat(64)),
+                    refs: vec!["scratchpad:dev".into()],
+                    size: 7 * 1024 * 1024,
+                    shared_size: None,
+                    pullable: false,
+                    used_by: vec!["scratch".into()],
+                },
+            ],
+            truncated: false,
+        })
+    }
+
+    async fn list_container_networks(
+        &self,
+        _ctx: &RequestContext,
+        engine: Option<String>,
+    ) -> Result<ContainerNetworksReply> {
+        let _guard = self.enter("containers.networks").await?;
+        Ok(ContainerNetworksReply {
+            engine: mock_engine(engine),
+            networks: vec![
+                NetworkRow {
+                    id: "c".repeat(64),
+                    name: "bridge".into(),
+                    driver: "bridge".into(),
+                    scope: Some("local".into()),
+                    builtin: true,
+                    subnets: vec!["172.17.0.0/16".into()],
+                    project: None,
+                    containers: vec!["scratch".into()],
+                },
+                NetworkRow {
+                    id: "d".repeat(64),
+                    name: "shop_default".into(),
+                    driver: "bridge".into(),
+                    scope: Some("local".into()),
+                    builtin: false,
+                    subnets: vec!["172.20.0.0/16".into()],
+                    project: Some("shop".into()),
+                    containers: vec!["shop-db-1".into()],
+                },
+            ],
+            truncated: false,
+        })
+    }
+
+    async fn container_sizes(
+        &self,
+        _ctx: &RequestContext,
+        engine: Option<String>,
+        refresh: Option<bool>,
+    ) -> Result<ContainerSizesReply> {
+        let _guard = self.enter("containers.sizes").await?;
+        Ok(ContainerSizesReply {
+            engine: mock_engine(engine),
+            measuring: refresh.unwrap_or(false),
+            measured_at: Some(Utc::now()),
+            sizes: Some(SizesView {
+                layers_size: Some(437 * 1024 * 1024),
+                volumes: vec![VolumeSize { name: "shop_db".into(), size: Some(48 * 1024 * 1024) }],
+                containers: vec![ContainerSize {
+                    id: MOCK_CONTAINER.into(),
+                    size_rw: Some(4096),
+                    size_root_fs: Some(430 * 1024 * 1024),
+                }],
+            }),
+            error: None,
+            truncated: false,
+        })
+    }
+
+    async fn start_container(
+        &self,
+        _ctx: &RequestContext,
+        engine: Option<String>,
+        id: String,
+    ) -> Result<ContainerActionReply> {
+        let _guard = self.enter("containers.start").await?;
+        let row = mock_container(&id)?;
+        Ok(ContainerActionReply {
+            engine: mock_engine(engine),
+            id: row.id,
+            name: row.name,
+            action: ContainerVerb::Start,
+            changed: row.state != "running",
+            state: "running".into(),
+        })
+    }
+
+    async fn stop_container(
+        &self,
+        _ctx: &RequestContext,
+        engine: Option<String>,
+        id: String,
+        _timeout_secs: Option<u32>,
+    ) -> Result<ContainerActionReply> {
+        let _guard = self.enter("containers.stop").await?;
+        let row = mock_container(&id)?;
+        Ok(ContainerActionReply {
+            engine: mock_engine(engine),
+            id: row.id,
+            name: row.name,
+            action: ContainerVerb::Stop,
+            changed: row.state == "running",
+            state: "exited".into(),
+        })
+    }
+
+    async fn restart_container(
+        &self,
+        _ctx: &RequestContext,
+        engine: Option<String>,
+        id: String,
+        _timeout_secs: Option<u32>,
+    ) -> Result<ContainerActionReply> {
+        let _guard = self.enter("containers.restart").await?;
+        let row = mock_container(&id)?;
+        Ok(ContainerActionReply {
+            engine: mock_engine(engine),
+            id: row.id,
+            name: row.name,
+            action: ContainerVerb::Restart,
+            changed: true,
+            state: "running".into(),
+        })
+    }
+
+    async fn container_logs(
+        &self,
+        _ctx: &RequestContext,
+        engine: Option<String>,
+        id: String,
+        tail: Option<u32>,
+        timestamps: Option<bool>,
+    ) -> Result<ContainerLogsReply> {
+        let _guard = self.enter("containers.logs").await?;
+        let row = mock_container(&id)?;
+        let time =
+            timestamps.unwrap_or(false).then(|| "2026-12-10T09:15:02.000000000Z".to_string());
+        let mut lines = vec![
+            LogLine {
+                stream: LogStreamKind::Stdout,
+                time: time.clone(),
+                text: "database system is ready to accept connections".into(),
+            },
+            LogLine {
+                stream: LogStreamKind::Stderr,
+                time,
+                // A terminal escape, as a container may well print one: what
+                // shows a log has to cope.
+                text: "\u{1b}[31mwarning\u{1b}[0m: slow checkpoint".into(),
+            },
+        ];
+        let keep = usize::try_from(tail.unwrap_or(200)).unwrap_or(usize::MAX);
+        let truncated = lines.len() > keep;
+        if truncated {
+            lines.drain(..lines.len() - keep);
+        }
+        Ok(ContainerLogsReply {
+            engine: mock_engine(engine),
+            id: row.id,
+            name: row.name,
+            lines,
+            truncated,
+        })
+    }
+
+    async fn container_terminal(
+        &self,
+        _ctx: &RequestContext,
+        _engine: Option<String>,
+        id: String,
+    ) -> Result<TerminalReply> {
+        let _guard = self.enter("containers.terminal").await?;
+        let row = mock_container(&id)?;
+        Ok(TerminalReply {
+            title: row.name,
+            argv: vec![
+                "docker".into(),
+                "--context".into(),
+                "mock".into(),
+                "exec".into(),
+                "-it".into(),
+                row.id,
+                "sh".into(),
+            ],
+            cwd: None,
+        })
+    }
+
+    async fn list_wsl(&self, _ctx: &RequestContext) -> Result<WslDistrosReply> {
+        let _guard = self.enter("wsl.list").await?;
+        Ok(WslDistrosReply {
+            availability: WslAvailability::Ok,
+            reason: None,
+            version: Some("2.6.2".into()),
+            kernel: Some("6.6.87.2-1".into()),
+            capabilities: Some(WslCapabilityView {
+                export_formats: vec!["tar".into(), "tar.gz".into(), "tar.xz".into(), "vhd".into()],
+                set_default_user: true,
+                utf8: true,
+            }),
+            distros: vec![
+                DistroRow {
+                    name: "Ubuntu".into(),
+                    state: DistroRunState::Running,
+                    state_text: None,
+                    version: Some(2),
+                    default: true,
+                    kind: DistroKind::User,
+                    managed_by: None,
+                    flavor: Some("ubuntu".into()),
+                    os_version: Some("24.04".into()),
+                    disk_path: Some(r"C:\Users\mock\AppData\Local\wsl\{1}\ext4.vhdx".into()),
+                    disk_bytes: Some(9 * 1024 * 1024 * 1024),
+                    default_uid: Some(1000),
+                    name_usable: true,
+                },
+                DistroRow {
+                    name: "docker-desktop".into(),
+                    state: DistroRunState::Stopped,
+                    state_text: None,
+                    version: Some(2),
+                    default: false,
+                    kind: DistroKind::Engine,
+                    managed_by: Some("Docker Desktop".into()),
+                    flavor: None,
+                    os_version: None,
+                    disk_path: None,
+                    disk_bytes: None,
+                    default_uid: None,
+                    name_usable: true,
+                },
+            ],
+            truncated: false,
+        })
+    }
+
+    async fn wsl_terminal(
+        &self,
+        _ctx: &RequestContext,
+        name: String,
+        user: Option<String>,
+    ) -> Result<TerminalReply> {
+        let _guard = self.enter("wsl.terminal").await?;
+        let mut argv = vec!["wsl.exe".to_string(), "-d".into(), name.clone()];
+        if let Some(user) = user {
+            argv.push("-u".into());
+            argv.push(user);
+        }
+        argv.push("--cd".into());
+        argv.push("~".into());
+        Ok(TerminalReply { title: name, argv, cwd: None })
+    }
+
     fn event_stream(
         &self,
         _ctx: &RequestContext,
@@ -1456,6 +1875,77 @@ impl Handler for MockHandler {
         }
         Ok(self.events.subscribe())
     }
+}
+
+/// The address of the engine the mock pretends to have.
+pub const MOCK_ENGINE: &str = "unix:///var/run/mock-docker.sock";
+
+/// The id of the mock's running container, `shop-db-1`.
+pub const MOCK_CONTAINER: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+
+/// The id of the mock's stopped container, `scratch`.
+pub const MOCK_STOPPED_CONTAINER: &str =
+    "2222222222222222222222222222222222222222222222222222222222222222";
+
+fn mock_engine(asked: Option<String>) -> String {
+    asked.unwrap_or_else(|| MOCK_ENGINE.to_string())
+}
+
+fn mock_containers() -> Vec<ContainerRow> {
+    vec![
+        ContainerRow {
+            id: MOCK_CONTAINER.into(),
+            name: "shop-db-1".into(),
+            image: "postgres:16".into(),
+            image_id: format!("sha256:{}", "a".repeat(64)),
+            command: "docker-entrypoint.sh postgres".into(),
+            state: "running".into(),
+            status: "Up 2 hours".into(),
+            created: 1_796_860_000,
+            ports: vec![PortRow {
+                ip: "127.0.0.1".into(),
+                container_port: 5432,
+                host_port: Some(5432),
+                protocol: "tcp".into(),
+            }],
+            project: Some("shop".into()),
+            service: Some("db".into()),
+            mounts: vec![MountRow {
+                kind: "volume".into(),
+                name: Some("shop_db".into()),
+                source: None,
+                destination: "/var/lib/postgresql/data".into(),
+                rw: true,
+            }],
+            networks: vec!["shop_default".into()],
+            database: Some(DatabaseKind::Postgres),
+        },
+        ContainerRow {
+            id: MOCK_STOPPED_CONTAINER.into(),
+            name: "scratch".into(),
+            image: "scratchpad:dev".into(),
+            image_id: format!("sha256:{}", "b".repeat(64)),
+            command: "sleep infinity".into(),
+            state: "exited".into(),
+            status: "Exited (0) 6 hours ago".into(),
+            created: 1_796_850_000,
+            ports: Vec::new(),
+            project: None,
+            service: None,
+            mounts: Vec::new(),
+            networks: vec!["bridge".into()],
+            database: None,
+        },
+    ]
+}
+
+/// The mock container an id names, by the same rule an engine applies: the
+/// id, or an unambiguous beginning of it.
+fn mock_container(id: &str) -> Result<ContainerRow> {
+    mock_containers()
+        .into_iter()
+        .find(|c| !id.is_empty() && c.id.starts_with(id))
+        .ok_or_else(|| Error::Validation(format!("There is no container with the id {id}.")))
 }
 
 /// Decrements the in-flight count for one command however the handler leaves.

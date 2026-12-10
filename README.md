@@ -68,6 +68,10 @@ in S3. It knows what a build cache is and skips it.
   [Restoring the vault](#restoring-the-vault).
 - **Encrypted config sync** — share job definitions across machines via Git.
   Only the sealed vault is pushed.
+- **Docker containers and WSL distributions, in view** — every engine on the
+  machine and what is in it: containers, Compose projects, volumes, images,
+  networks, the end of a log; and start, stop and restart for one container
+  at a time. Backing them up comes next and is not in this release.
 - **A CLI built for automation** — `--json` everywhere, meaningful exit codes,
   and a self-describing command schema.
 
@@ -126,7 +130,16 @@ superbackup snapshots dev-code
 superbackup restore dev-code --at 2026-08-29T14:00 --to ~/restored
 superbackup watch               # live events as NDJSON
 superbackup doctor              # diagnose; non-zero if broken
+superbackup containers list     # Docker containers, with the id the next command takes
+superbackup containers stop ID  # also start, restart, logs, inspect; one container, by id
+superbackup wsl list            # WSL distributions
 ```
+
+`containers` and `wsl` look and, for a container, start and stop. They remove
+nothing, they never show the value of an environment variable, and there is no
+way to name more than one container at a time. `superbackup containers --help`
+lists the rest: `engines`, `projects`, `volumes`, `images`, `networks`,
+`sizes`, `terminal`.
 
 **For agents:** every command takes `--json` and returns a stable envelope with
 a machine-readable `error.code`. `superbackup schema --json` emits the entire

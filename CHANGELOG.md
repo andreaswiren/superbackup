@@ -107,6 +107,54 @@ Nothing yet.
   its own, and the terminal's preferences — default shell, font size, copy
   on select, confirm multi-line paste — have a page for the first time.
 
+- **Docker containers and WSL distributions can be seen, and a container
+  started and stopped.** superbackup now finds the Docker engines on the
+  machine the way the `docker` command does — the environment, the current
+  context, then the usual pipes and sockets — and lists what is in each:
+  containers, Compose projects, volumes, images and networks, with sizes
+  measured on request. It lists WSL distributions with their state, WSL
+  version and disk size, and tells an engine's own distribution from one of
+  yours. One container at a time can be started, stopped or restarted, and
+  the end of its log read.
+
+  This is the part below the window: the running instance, `doctor` and the
+  command line. The containers page itself follows.
+
+  ```
+  superbackup containers engines | list | projects | inspect ID
+  superbackup containers volumes | images | networks | sizes
+  superbackup containers start ID | stop ID | restart ID | logs ID
+  superbackup containers terminal ID
+  superbackup wsl list | terminal NAME
+  ```
+
+  **Nothing is backed up yet, and nothing can be removed.** There is no
+  delete, no prune, no pull and no exec. `terminal` prints the command that
+  opens a shell and does not run it.
+
+  **A container is named by its id and never by its name**, one at a time. A
+  name can pass to a different container between looking at a list and
+  pressing stop; an id cannot. There is no "all". The id is checked again
+  against what the engine answers before anything is done.
+
+  **The values of environment variables and labels are never read out.** An
+  engine will hand over every password in a container's environment to
+  whoever asks; superbackup takes the variables' *names* and the labels'
+  *keys* and leaves the rest where it is. A log tail is bounded and passes
+  through the credential scrubber, and is never written to superbackup's own
+  logs.
+
+  **An idle machine stays idle.** superbackup does not talk to an engine
+  until something asks about containers, and follows an engine's events only
+  while a window is showing them.
+
+  `doctor` reports each engine found and whether it answers, whether the
+  `docker` command is installed, and WSL's version. None of these can fail a
+  check: not having Docker is not a fault. When superbackup runs as a Windows
+  service under the system account it says that it cannot see that user's
+  Docker contexts or WSL distributions from there, instead of reporting that
+  there are none.
+
 ### Changed
 
 - **The window is redrawn.** One dark shell with the content as a panel
@@ -177,11 +225,11 @@ Nothing yet.
   tested against a stand-in for Google, and the first real sign-in is the
   owner's.
 
-- The core of container and WSL backup is in the source tree — an engine
-  client, the plan for stopping and copying, the journal that restarts
-  whatever a crash left stopped — and is tested, but nothing in the window
-  or the command line reaches it yet. It is not a feature of this version
-  until something does.
+- **Backing up a container or a WSL distribution is not in this version
+  yet.** They can be listed, and a container started and stopped, from the
+  command line. The part that copies them — the plan for stopping and
+  copying, the journal that restarts whatever a crash left stopped — is in
+  the source tree and tested, and nothing reaches it yet.
 
 ## [0.11.1] - 2026-12-10
 

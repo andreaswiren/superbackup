@@ -1309,6 +1309,11 @@ impl Handler for DaemonHandler {
             checks.push(c);
         }
 
+        // Container engines and WSL: what was found, what answers, and —
+        // when this is a service account that cannot see the user's — that.
+        // None of these can fail the run.
+        checks.extend(self.runtime.containers.doctor_checks().await);
+
         // Warnings do not clear `ok`; only failures do.
         let ok = !checks.iter().any(|c| c.status == CheckStatus::Fail);
         Ok(DoctorReply { ok, checks, fixed })
@@ -4420,6 +4425,126 @@ impl Handler for DaemonHandler {
     }
 
     // -- streaming --------------------------------------------------------
+
+    // ------------------------------------------------------------------
+    // Containers and WSL. See `daemon::containers`.
+    // ------------------------------------------------------------------
+
+    async fn container_engines(&self, _ctx: &RequestContext) -> Result<ContainerEnginesReply> {
+        Ok(self.runtime.containers.engines().await)
+    }
+
+    async fn list_containers(
+        &self,
+        _ctx: &RequestContext,
+        engine: Option<String>,
+    ) -> Result<ContainersReply> {
+        self.runtime.containers.list(engine).await
+    }
+
+    async fn inspect_container(
+        &self,
+        _ctx: &RequestContext,
+        engine: Option<String>,
+        id: String,
+    ) -> Result<ContainerReply> {
+        self.runtime.containers.inspect(engine, id).await
+    }
+
+    async fn list_container_volumes(
+        &self,
+        _ctx: &RequestContext,
+        engine: Option<String>,
+    ) -> Result<ContainerVolumesReply> {
+        self.runtime.containers.volumes(engine).await
+    }
+
+    async fn list_container_images(
+        &self,
+        _ctx: &RequestContext,
+        engine: Option<String>,
+    ) -> Result<ContainerImagesReply> {
+        self.runtime.containers.images(engine).await
+    }
+
+    async fn list_container_networks(
+        &self,
+        _ctx: &RequestContext,
+        engine: Option<String>,
+    ) -> Result<ContainerNetworksReply> {
+        self.runtime.containers.networks(engine).await
+    }
+
+    async fn container_sizes(
+        &self,
+        _ctx: &RequestContext,
+        engine: Option<String>,
+        refresh: Option<bool>,
+    ) -> Result<ContainerSizesReply> {
+        self.runtime.containers.sizes(engine, refresh.unwrap_or(false)).await
+    }
+
+    async fn start_container(
+        &self,
+        _ctx: &RequestContext,
+        engine: Option<String>,
+        id: String,
+    ) -> Result<ContainerActionReply> {
+        self.container_action(engine, id, ContainerVerb::Start, None).await
+    }
+
+    async fn stop_container(
+        &self,
+        _ctx: &RequestContext,
+        engine: Option<String>,
+        id: String,
+        timeout_secs: Option<u32>,
+    ) -> Result<ContainerActionReply> {
+        self.container_action(engine, id, ContainerVerb::Stop, timeout_secs).await
+    }
+
+    async fn restart_container(
+        &self,
+        _ctx: &RequestContext,
+        engine: Option<String>,
+        id: String,
+        timeout_secs: Option<u32>,
+    ) -> Result<ContainerActionReply> {
+        self.container_action(engine, id, ContainerVerb::Restart, timeout_secs).await
+    }
+
+    async fn container_logs(
+        &self,
+        _ctx: &RequestContext,
+        engine: Option<String>,
+        id: String,
+        tail: Option<u32>,
+        timestamps: Option<bool>,
+    ) -> Result<ContainerLogsReply> {
+        self.runtime.containers.logs(engine, id, tail, timestamps).await
+    }
+
+    async fn container_terminal(
+        &self,
+        _ctx: &RequestContext,
+        engine: Option<String>,
+        id: String,
+    ) -> Result<TerminalReply> {
+        self.runtime.containers.terminal(engine, id).await
+    }
+
+    async fn list_wsl(&self, _ctx: &RequestContext) -> Result<WslDistrosReply> {
+        Ok(self.runtime.containers.wsl().await)
+    }
+
+    async fn wsl_terminal(
+        &self,
+        _ctx: &RequestContext,
+        name: String,
+        user: Option<String>,
+    ) -> Result<TerminalReply> {
+        self.runtime.containers.wsl_terminal(&name, user.as_deref())
+    }
 
     fn event_stream(
         &self,

@@ -1,8 +1,11 @@
 # Containers and WSL distributions: engineering design
 
 Status: design for review, plus the core module it describes
-(`crates/core/src/containers/`). Nothing here is wired into jobs, IPC or the
-GUI yet; section 8 says how that should happen and in what order.
+(`crates/core/src/containers/`). Milestone 2 of [8.8](#88-milestones) is
+built: the daemon, the IPC protocol, `doctor` and the command line list
+containers and WSL distributions and start, stop and restart a container.
+[8.9](#89-milestone-2-as-built) says what was built and where it departs
+from 8.3 to 8.5. Nothing is wired into jobs or the window yet.
 
 Written 2026-12-10 against: Windows 11 (26300), Docker CLI 28.5.2, the **Kiri**
 engine 0.3.2 (reports itself as Docker 27.5.1, API 1.47, on WSL2), WSL 2.6.2,
@@ -1201,6 +1204,9 @@ Start/stop from the GUI are the user's own action on their own container and
 go straight through; they are **not** journalled (the journal is only for
 stops the *backup* made).
 
+The table above is the design. What the protocol carries today is in
+[8.9](#89-milestone-2-as-built).
+
 ### 8.4 Events
 
 - `containers.changed { engine }` — coalesced from the engine's `/events`
@@ -1296,7 +1302,8 @@ tier as starting a job, not the read-only tier.
 
 1. **Core module** — this branch. Discovery, client, planner, manifest,
    journal, WSL parsing and argv builders, terminal argv. No wiring.
-2. **Read-only wiring.** `containers.engines/list/inspect/volumes/images`,
+2. **Read-only wiring.** *Built, except the two list screens — see
+   [8.9](#89-milestone-2-as-built).* `containers.engines/list/inspect/volumes/images`,
    `wsl.list`, the events subscription, doctor checks, the two list screens,
    and start/stop/restart/logs. "Open terminal" once the terminal panel has
    its open-with-argv entry point. Nothing here can lose data.
@@ -1313,6 +1320,168 @@ tier as starting a job, not the read-only tier.
 6. **Refinements.** Compose restore through the CLI; database dump hooks;
    health-aware start ordering; writable-layer capture; an exact (GNU tar)
    volume mode; TLS contexts.
+
+### 8.9 Milestone 2 as built
+
+Everything below the window. Run against the pretend engine in
+`crates/core/tests/containers_support/`, and — reading only, plus one
+throwaway container — against Kiri 27.5.1 and WSL 2.6.2 on this machine
+(`crates/app/tests/daemon_containers.rs`, the ignored tests under
+`on_the_real_machine`).
+
+**Requests.** `PROTOCOL_VERSION` is unchanged: every one is an addition.
+
+| Request | Params | Reply |
+|---|---|---|
+| `containers.engines` | — | `{ engines: [{ endpoint, context?, label, description?, product, product_label, source, current, status, reason?, version?, api_version?, os?, arch?, same_as? }], notes: [..], docker_cli, service_account }` |
+| `containers.list` | `engine?` | `{ engine, containers: [{ id, name, image, image_id, command, state, status, created, ports, project?, service?, mounts, networks, database? }], projects: [{ name, working_dir?, config_files, services, container_ids, running }], truncated }` |
+| `containers.inspect` | `engine?`, `id` | `{ engine, container: { ..the row.., platform?, running, paused, started_at?, restart_policy?, auto_remove, tty, stop_timeout_secs?, networks: [{ name, ip_address?, aliases }], network_mode?, label_keys, env: [{ name, secret_like }], size_rw? } }` |
+| `containers.volumes` | `engine?` | `{ engine, volumes: [{ name, driver, anonymous, project?, label_keys, created_at?, size?, used_by }], sizes_measured_at?, truncated }` |
+| `containers.images` | `engine?` | `{ engine, images: [{ id, refs, size, shared_size?, pullable, used_by }], truncated }` |
+| `containers.networks` | `engine?` | `{ engine, networks: [{ id, name, driver, scope?, builtin, subnets, project?, containers }], truncated }` |
+| `containers.sizes` | `engine?`, `refresh?` | `{ engine, measuring, measured_at?, sizes?: { layers_size?, volumes: [{ name, size? }], containers: [{ id, size_rw?, size_root_fs? }] }, error?, truncated }` |
+| `containers.start` | `engine?`, `id` | `{ engine, id, name, action, changed, state }` |
+| `containers.stop`, `containers.restart` | `engine?`, `id`, `timeout_secs?` | the same |
+| `containers.logs` | `engine?`, `id`, `tail?`, `timestamps?` | `{ engine, id, name, lines: [{ stream: stdout\|stderr\|terminal, time?, text }], truncated }` |
+| `containers.terminal` | `engine?`, `id` | `{ title, argv: [..], cwd? }` |
+| `wsl.list` | — | `{ availability: ok\|not_installed\|service_account\|not_windows\|failed, reason?, version?, kernel?, capabilities?: { export_formats, set_default_user, utf8 }, distros: [{ name, state, state_text?, version?, default, kind: user\|engine, managed_by?, flavor?, os_version?, disk_path?, disk_bytes?, default_uid?, name_usable }], truncated }` |
+| `wsl.terminal` | `name`, `user?` | `{ title, argv: [..], cwd? }` |
+
+**Where this departs from 8.3, and why.**
+
+- *`engine` is optional and is never an address.* Omitted, it is the engine
+  the `docker` command would use. Given, it is matched against the endpoint,
+  context and label of the engines discovery found; a string that matches none
+  is refused. A daemon that may be running elevated must not be something a
+  client can point at a socket.
+- *An engine's status has five values*, `ok | not_running |
+  permission_denied | unsupported | error`, not three. "Not running" and
+  "refused you" need different words on screen, and the second is what a
+  service account sees.
+- *`same_as`.* Kiri serves both its own pipe and `docker_engine`
+  (**Measured**); Docker Desktop and Rancher Desktop are believed to do the
+  like (**UNVERIFIED**). Discovery lists each address, so one engine appeared
+  twice. Each engine is asked for the `ID` in `/info`, and a later entry with
+  the same id carries the earlier one's endpoint. A window should fold them.
+- *`containers.networks` is new.* 8.3 has no request for them and section 2.6
+  needs them shown.
+- *`containers.volumes` has `label_keys` and `project`, not `labels`.* A
+  volume's label values are as much the user's as a container's.
+- *`containers.sizes` answers at once.* It returns the last measurement and
+  `measuring: true` while the engine walks its volumes, and announces the
+  result with `containers.changed`. `/system/df` can take minutes on a
+  machine with large volumes (**UNVERIFIED** here: it was quick on this one);
+  no request should be held that long.
+- *There is no `.pause` or `.unpause`.* Milestone 2's own list in 8.8 is
+  start, stop, restart and logs. Pausing is what the backup does (3.1), and
+  comes with it.
+- *`containers.logs` is a tail, with no `follow`.* The protocol's streaming is
+  one subscription per connection, carrying events; a second kind of stream
+  on it could not be added cleanly. A window that wants a live log asks for
+  the tail again when `containers.changed` arrives or on a timer of its own
+  while the log is on screen.
+- *`containers.terminal` returns `{ title, argv, cwd? }`*, the three
+  arguments of the terminal panel's `open_with_argv`, not `{ program, args,
+  title }`.
+- *`wsl.capabilities` is part of `wsl.list`.* Both come from the same two
+  `wsl.exe` calls; a second request would run them again.
+- *Start, stop and restart are recorded.* 8.3 says they are not journalled,
+  and they are not: the journal is the backup's. They do add one line to the
+  activity log each time something changed — `containers.started`,
+  `.stopped`, `.restarted`, with the container's name and short id — because
+  a request that can take something of the user's down, sent by any process
+  that can reach the endpoint, should leave a trace the user can read.
+- *A stop reports `state: removed`* for a container created with `--rm`,
+  which its engine deletes when it stops.
+- *`containers.backup_plan` and `containers.restore_plan`* belong to
+  milestones 3 and 4.
+
+**What crosses.** The wire types are built field by field in
+`crates/core/src/containers/view.rs`; nothing is forwarded. Environment
+variables cross as names with a `secret_like` flag, labels as keys. The
+command line is cut to 96 characters after the redaction pass, with the word
+after a secret-looking flag masked. A volume's path on the engine's disk does
+not cross. Log text crosses only in `containers.logs`, redacted, and is never
+logged or put in an event.
+
+This is at odds with `design/redesign/sections/SECTIONS_SPEC.md` §5.2, which
+draws an "eye" that reveals an environment variable's value. There is no
+request that would serve it. If it is wanted it needs a request of its own,
+with the treatment `vault.export_keys` gets, and not a field on
+`containers.inspect`.
+
+**Events (8.4).** `containers.changed` is delivered as an ordinary event of
+that kind, with the engine's endpoint in `fields.engine`, on a topic of its
+own, `containers`, which a client must ask for: it is not among the default
+topics, it is never written to `events.ndjson`, and it is not in the recent
+events a new subscriber is sent. It was not made a new variant of the stream
+item because every client matches that type exhaustively.
+
+Cadence, and what an idle machine costs:
+
+- With no subscriber to `containers`, nothing: no connection to an engine and
+  no timer. The watcher sleeps on a notification.
+- With one, the daemon holds one `/events` connection per engine found. An
+  engine with nothing happening sends nothing down it.
+- Changes are announced at the leading edge and then at most once per 500 ms
+  per engine.
+- An engine that goes away is announced once and tried again every 5 s;
+  coming back is announced too. Where the engines are is looked up again
+  every 30 s, so that one installed or switched to meanwhile is found.
+- When the last subscriber leaves, the connections are closed.
+
+The 30 s safety re-list of 8.4 is left to the window, which knows whether the
+list is on screen. An engine reachable at two addresses is followed at each,
+and announces twice; the window keys its refresh on `same_as`.
+
+`job.phase`, `containers.resumed` and `containers.left_stopped` belong to
+milestone 3.
+
+**Doctor (8.5).** None of these can fail a run.
+
+| Check | States |
+|---|---|
+| `containers.account` | Present only for a service account, as a warning: what cannot be seen from there, and how to run as the user |
+| `containers.engine` | Skipped, when no engine was found at all |
+| `containers.engine.N` | One per engine found. Pass with product, version, API version, address, whether it is the one `docker` uses, and `same_as`. Skipped when it is not running. Warning with the reason when it refuses or is unsupported |
+| `containers.discovery` | Warning, only when Docker's configuration could not be read cleanly |
+| `containers.docker_cli` | Pass; a warning when an engine answers and there is no `docker` to open a terminal with; skipped when none answers |
+| `wsl.present` | Windows only. Pass with version, kernel and count; skipped when not installed; warning for a service account or a `wsl.exe` that failed |
+| `wsl.version` | Pass when compressed export and `--set-default-user` exist; otherwise a warning that names `wsl --update` |
+
+The journal and splitter checks of 8.5 belong to milestone 3.
+
+**Command line.** `superbackup containers engines | list | projects |
+inspect | volumes | images | networks | sizes | start | stop | restart | logs
+| terminal` and `superbackup wsl list | terminal`. `start`, `stop` and
+`restart` raise the client's own wait to cover the daemon's 100 s, because a
+stop with a 60 s grace period outlasts the 30 s a request is given by default.
+**A window sending these requests must do the same.**
+
+**Compliance documents (8.6).** PRIVACY.md and THREAT_MODEL.md have what
+8.6 asks for as far as milestone 2 reaches. THIRD_PARTY.md lists `hyper` and
+`hyper-util`, not the four crates 8.6 names: those two are what
+`crates/core/Cargo.toml` declares, and `http-body-util` and `bytes` stayed
+transitive. This milestone added no dependency, so the SBOM is unchanged.
+
+**For milestone 3.**
+
+- The daemon's engine access is `daemon::containers::Containers`. It owns
+  discovery, the client per engine, the id rule and the watcher; a backup
+  should take its engine from there and not discover again.
+- The `Host` trait (`containers/host.rs`) is the seam every test uses. A
+  test daemon gets `NoHost` unless it installs one, so no test reaches this
+  machine's engine by accident.
+- `run_read_only` refuses a `WslCommand` not marked read-only. Export and
+  import need a second, separately named entry point; they should not be made
+  to pass through this one.
+- The stop the backup makes must go through the journal (3.6). The stop a
+  user asks for does not, and the two must stay distinguishable in the
+  activity log.
+- The mirror-destination refusal and the "readable at your destination"
+  entries of 8.6 are not written yet: nothing is backed up, so there is
+  nothing at a destination. PRIVACY.md says so in as many words and must be
+  changed when that stops being true.
 
 ---
 

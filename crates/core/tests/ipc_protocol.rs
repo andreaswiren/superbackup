@@ -30,8 +30,11 @@ use superbackup_core::ipc::protocol::{
     SettingsReply, SnapshotsReply, StartedReply, StatusReply, StoppedReply, StorageStatsReply,
     SubscribedReply, UnlockedReply, UsedByReply, VersionReply,
 };
+use superbackup_core::ipc::testing::{
+    MockHandler, MOCK_CONTAINER, MOCK_ENGINE, MOCK_STOPPED_CONTAINER,
+};
 use superbackup_core::ipc::{
-    ClientFrame, ServerFrame, Topic, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
+    ClientFrame, RequestContext, ServerFrame, Topic, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
 };
 use superbackup_core::model::{
     BandwidthSettings, Destination, DestinationKind, EncryptionSettings, ExclusionSet, Job,
@@ -340,10 +343,61 @@ fn sample_requests() -> Vec<Request> {
         Request::ServiceInstall {},
         Request::ServiceUninstall {},
         Request::ServiceSetAutostart { enabled: true },
+        // containers and wsl
+        Request::ContainersEngines {},
+        Request::ContainersList { engine: None },
+        Request::ContainersInspect { engine: Some("kiri".into()), id: MOCK_CONTAINER.into() },
+        Request::ContainersVolumes { engine: None },
+        Request::ContainersImages { engine: None },
+        Request::ContainersNetworks { engine: None },
+        Request::ContainersSizes { engine: None, refresh: Some(true) },
+        Request::ContainersStart { engine: None, id: MOCK_STOPPED_CONTAINER.into() },
+        Request::ContainersStop { engine: None, id: MOCK_CONTAINER.into(), timeout_secs: Some(10) },
+        Request::ContainersRestart { engine: None, id: MOCK_CONTAINER.into(), timeout_secs: None },
+        Request::ContainersLogs {
+            engine: None,
+            id: MOCK_CONTAINER.into(),
+            tail: Some(50),
+            timestamps: Some(true),
+        },
+        Request::ContainersTerminal { engine: None, id: MOCK_CONTAINER.into() },
+        Request::WslList {},
+        Request::WslTerminal { name: "Ubuntu".into(), user: Some("me".into()) },
         // transport-answered
         Request::Schema {},
         Request::Subscribe { topics: vec![Topic::Progress] },
     ]
+}
+
+/// The requests of [`sample_requests`] that are about containers or WSL.
+fn container_requests() -> Vec<Request> {
+    sample_requests()
+        .into_iter()
+        .filter(|r| r.command().starts_with("containers.") || r.command().starts_with("wsl."))
+        .collect()
+}
+
+/// What the mock handler answers to each of [`container_requests`].
+///
+/// Asked through the real dispatcher rather than written out a second time:
+/// the rows have thirty fields between them, and a fixture that restated
+/// them would be a third copy to keep in step.
+fn container_replies() -> Vec<Reply> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime for the mock handler");
+    let handler = MockHandler::new();
+    let ctx = RequestContext::local();
+    container_requests()
+        .into_iter()
+        .map(|request| {
+            let command = request.command();
+            runtime
+                .block_on(protocol::dispatch(&handler, &ctx, request))
+                .unwrap_or_else(|e| panic!("the mock refused `{command}`: {e}"))
+        })
+        .collect()
 }
 
 /// One value of every [`Reply`] variant.
@@ -488,6 +542,9 @@ fn sample_replies() -> Vec<Reply> {
         }),
         Reply::Subscribed(SubscribedReply { subscription: RequestId(7), topics: Topic::all() }),
     ]
+    .into_iter()
+    .chain(container_replies())
+    .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -695,7 +752,14 @@ fn schema_describes_replies_error_codes_topics_and_limits() {
     assert_eq!(schema.protocol, PROTOCOL_VERSION);
     assert_eq!(schema.min_protocol, MIN_PROTOCOL_VERSION);
     assert!(schema.limits.max_line_bytes > 0);
-    assert_eq!(schema.topics.len(), Topic::all().len());
+    assert_eq!(schema.topics.len(), Topic::every().len());
+    for topic in Topic::every() {
+        let name = serde_json::to_value(topic).expect("a topic serialises");
+        assert!(
+            schema.topics.iter().any(|t| Some(t.name.as_str()) == name.as_str()),
+            "the schema does not describe the topic {name}"
+        );
+    }
 }
 
 #[test]
@@ -1082,6 +1146,18 @@ fn only_these_commands_may_be_used_without_a_person_present() {
         // Locking needs no proof; unlocking *is* the proof.
         "vault.lock",
         "vault.unlock",
+        // Operate one container, named by id. On the same footing as
+        // `job.run` and `job.stop`: it acts on what is already there, it is
+        // what the user could do with the `docker` command from the same
+        // account, and it gives no way to read a backup, redirect one or
+        // reach a credential. It is on this list — rather than needing the
+        // passphrase — because the window promises that a locked vault still
+        // lets a person start and stop their containers. What is *not* here
+        // matters as much: nothing that removes, creates, pulls, executes or
+        // prunes exists on this surface at all.
+        "containers.start",
+        "containers.stop",
+        "containers.restart",
     ]
     .into_iter()
     .collect();
@@ -1138,4 +1214,221 @@ fn changing_things_needs_a_person_and_operating_them_does_not() {
     assert!(Request::DestinationDelete { destination: "offsite".into(), force: false }
         .needs_confirmation());
     assert!(Request::MachineRename { label: "elsewhere".into() }.needs_confirmation());
+}
+
+// ---------------------------------------------------------------------------
+// Containers and WSL
+// ---------------------------------------------------------------------------
+
+/// The read commands read, the three that act are marked as acting, and none
+/// of them waits on the vault.
+#[test]
+fn container_commands_are_flagged_for_what_they_do() {
+    let acting: BTreeSet<&str> =
+        ["containers.start", "containers.stop", "containers.restart"].into_iter().collect();
+    let mut seen = 0;
+    for command in protocol::commands() {
+        let name = command.name.as_str();
+        if !(name.starts_with("containers.") || name.starts_with("wsl.")) {
+            continue;
+        }
+        seen += 1;
+        let has = |flag: &str| command.flags.iter().any(|f| f == flag);
+        assert_eq!(
+            has("mutating"),
+            acting.contains(name),
+            "{name}: only starting, stopping and restarting change anything"
+        );
+        assert!(!has("needs_unlock"), "{name}: nothing about a container is in the vault");
+        assert!(!has("kdf") && !has("streaming"), "{name}");
+        assert!(
+            !command.params.iter().any(|p| p.secret),
+            "{name}: no container command takes a secret"
+        );
+    }
+    assert_eq!(seen, container_requests().len());
+
+    for request in container_requests() {
+        assert!(
+            !request.needs_confirmation(),
+            "`{}` must work on a machine whose vault is locked",
+            request.command()
+        );
+    }
+}
+
+/// The rule the lifecycle commands exist under: one container, by id.
+///
+/// Expressed on the schema, because that is what a client is written
+/// against: there is no parameter that could hold a list, a pattern or a
+/// flag meaning "all of them", and nothing on this surface that removes,
+/// creates or runs anything.
+#[test]
+fn a_container_is_acted_on_one_at_a_time_and_by_id() {
+    let commands = protocol::commands();
+    for name in ["containers.start", "containers.stop", "containers.restart"] {
+        let command = commands.iter().find(|c| c.name == name).expect(name);
+        let params: Vec<(&str, &str, bool)> =
+            command.params.iter().map(|p| (p.name.as_str(), p.ty.as_str(), p.optional)).collect();
+        assert_eq!(params[0], ("engine", "Option<String>", true), "{name}");
+        assert_eq!(params[1], ("id", "String", false), "{name}");
+        for (param, ty, _) in &params[2..] {
+            assert_eq!((*param, *ty), ("timeout_secs", "Option<u32>"), "{name}");
+        }
+    }
+
+    let surface: Vec<&str> = commands
+        .iter()
+        .map(|c| c.name.as_str())
+        .filter(|n| n.starts_with("containers.") || n.starts_with("wsl."))
+        .collect();
+    for forbidden in
+        ["remove", "delete", "prune", "kill", "exec", "pull", "create", "unregister", "import"]
+    {
+        assert!(
+            !surface.iter().any(|name| name.contains(forbidden)),
+            "there is a container command that can `{forbidden}`: {surface:?}"
+        );
+    }
+}
+
+/// A log is the one reply made of somebody else's text, so it is the one
+/// that most needs the last line of defence.
+#[test]
+fn a_log_tail_is_scrubbed_on_the_way_out() {
+    use superbackup_core::containers::view::{LogLine, LogStreamKind};
+    use superbackup_core::ipc::protocol::ContainerLogsReply;
+
+    let frame = ServerFrame::Ok {
+        id: RequestId(3),
+        body: Box::new(Reply::ContainerLogs(ContainerLogsReply {
+            engine: MOCK_ENGINE.into(),
+            id: MOCK_CONTAINER.into(),
+            name: "shop-db-1".into(),
+            lines: vec![
+                LogLine {
+                    stream: LogStreamKind::Stderr,
+                    time: None,
+                    text: "connecting with AWS_SECRET_ACCESS_KEY=abc/def+123".into(),
+                },
+                LogLine {
+                    stream: LogStreamKind::Stdout,
+                    time: None,
+                    text: "clone https://ghp_AbC123DeadBeef@github.com/me/app.git".into(),
+                },
+                LogLine {
+                    stream: LogStreamKind::Stdout,
+                    time: None,
+                    text: "listening on 0.0.0.0:8080".into(),
+                },
+            ],
+            truncated: false,
+        })),
+    }
+    .sanitise();
+    let json = serde_json::to_string(&frame).expect("serialise");
+    assert!(!json.contains("abc/def+123"), "a key survived: {json}");
+    assert!(!json.contains("ghp_AbC123DeadBeef"), "a token survived: {json}");
+    assert!(json.contains("listening on 0.0.0.0:8080"), "an ordinary line was damaged: {json}");
+}
+
+/// Scrubbing must not make an engine's address, or the sentence that says
+/// why it did not answer, unreadable: those are what a person acts on.
+#[test]
+fn engine_addresses_and_reasons_survive_scrubbing() {
+    let runtime =
+        tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
+    let handler = MockHandler::new();
+    let reply = runtime
+        .block_on(protocol::dispatch(
+            &handler,
+            &RequestContext::local(),
+            Request::ContainersEngines {},
+        ))
+        .expect("engines");
+    let before = serde_json::to_value(&reply).expect("serialise");
+    let frame = ServerFrame::Ok { id: RequestId(4), body: Box::new(reply) }.sanitise();
+    let ServerFrame::Ok { body, .. } = frame else { panic!("still an ok frame") };
+    assert_eq!(serde_json::to_value(&*body).expect("serialise"), before);
+
+    for sentence in [
+        "The Docker engine at npipe:////./pipe/docker_engine is not running.",
+        "The Docker engine at unix:///var/run/docker.sock refused this account.",
+        "tcp://127.0.0.1:2375",
+    ] {
+        assert_eq!(superbackup_core::redact::scrub(sentence), sentence);
+    }
+}
+
+/// `containers_changed` on the wire, and who gets it.
+#[test]
+fn a_container_change_reaches_only_those_who_asked_for_it() {
+    use superbackup_core::ipc::StreamItem;
+
+    let item = StreamItem::containers_changed(MOCK_ENGINE);
+    let json = serde_json::to_value(&item).expect("serialise");
+    // It is an event, so that every client there already is can parse it...
+    assert_eq!(json["kind"], "event");
+    assert_eq!(json["event"]["kind"], "containers.changed");
+    assert_eq!(json["event"]["fields"]["engine"], MOCK_ENGINE);
+    assert_eq!(json["event"]["severity"], "debug");
+    let back: StreamItem = serde_json::from_value(json).expect("deserialise");
+    // ...and it is not an activity-log line, so it is not on that topic.
+    assert_eq!(back.topic(), Some(Topic::Containers));
+    assert_eq!(back.changed_engine(), Some(MOCK_ENGINE));
+    assert!(!back.matches(&[Topic::Events]));
+
+    // Scrubbing on the way out leaves the address readable.
+    let frame = ServerFrame::Stream { id: RequestId(9), body: Box::new(item.clone()) }.sanitise();
+    let ServerFrame::Stream { body, .. } = frame else { panic!("still a stream frame") };
+    assert_eq!(body.changed_engine(), Some(MOCK_ENGINE));
+
+    // An ordinary event is not one, and stays where it was.
+    let ordinary = StreamItem::Event {
+        event: Box::new(superbackup_core::state::Event::info("job.started", "started")),
+    };
+    assert_eq!(ordinary.changed_engine(), None);
+    assert_eq!(ordinary.topic(), Some(Topic::Events));
+
+    assert!(item.matches(&[Topic::Containers]));
+    assert!(item.matches(&Topic::every()));
+    // The point of the topic being opt-in: a client that asked for
+    // "everything", as the tray does, is not sent these — and so does not
+    // make the daemon watch an engine.
+    assert!(!item.matches(&Topic::all()));
+    assert!(!Topic::all().contains(&Topic::Containers));
+    assert_eq!(
+        serde_json::to_value(Topic::Containers).expect("serialise"),
+        serde_json::json!("containers")
+    );
+}
+
+/// No reply about a container has a field that could hold an environment
+/// value, a label value or the whole of a command line. Checked on the JSON
+/// keys, so adding such a field later fails here by name.
+#[test]
+fn no_container_reply_has_a_place_for_a_secret() {
+    fn keys(value: &serde_json::Value, into: &mut BTreeSet<String>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, inner) in map {
+                    into.insert(key.clone());
+                    keys(inner, into);
+                }
+            }
+            serde_json::Value::Array(items) => items.iter().for_each(|v| keys(v, into)),
+            _ => {}
+        }
+    }
+    let mut seen = BTreeSet::new();
+    for reply in container_replies() {
+        keys(&serde_json::to_value(&reply).expect("serialise"), &mut seen);
+    }
+    for forbidden in ["labels", "environment", "value", "values", "args", "cmd", "entrypoint"] {
+        assert!(!seen.contains(forbidden), "a container reply has a `{forbidden}` field");
+    }
+    // What is there instead.
+    for expected in ["env", "label_keys", "secret_like", "command"] {
+        assert!(seen.contains(expected), "{expected} is gone: {seen:?}");
+    }
 }

@@ -1047,3 +1047,258 @@ fn human_output_carries_no_escape_sequences_when_colour_is_off() {
     let result = run(&harness, &["status"]);
     assert!(!result.stdout.contains('\u{1b}'), "a pipe must get plain text");
 }
+
+// ---------------------------------------------------------------------------
+// containers and wsl
+// ---------------------------------------------------------------------------
+
+use superbackup_core::ipc::testing::{MOCK_CONTAINER, MOCK_ENGINE, MOCK_STOPPED_CONTAINER};
+
+#[test]
+fn containers_are_listed_with_the_id_a_later_command_needs() {
+    let harness = Harness::start("ct-list");
+
+    let result = run(&harness, &["containers", "list"]);
+    assert_eq!(result.code, exit::OK, "{}", result.stderr);
+    // The short id is the first thing on the row, because it is what `stop`
+    // and `logs` take.
+    assert!(result.stdout.contains(&MOCK_CONTAINER[..12]), "{}", result.stdout);
+    assert!(!result.stdout.contains(MOCK_CONTAINER), "the table shows the short id");
+    for expected in ["shop-db-1", "postgres:16", "running", "shop", "127.0.0.1:5432"] {
+        assert!(result.stdout.contains(expected), "missing {expected}:\n{}", result.stdout);
+    }
+    assert!(result.stdout.contains("scratch"), "stopped containers are listed too");
+
+    let running = run(&harness, &["containers", "ls", "--running"]);
+    assert!(running.stdout.contains("shop-db-1"));
+    assert!(!running.stdout.contains("scratch"), "{}", running.stdout);
+
+    let none = run(&harness, &["containers", "list", "--project", "nothing-is-called-this"]);
+    assert_eq!(none.code, exit::OK);
+    assert!(none.stdout.contains("No container matches"), "{}", none.stdout);
+
+    let json = run(&harness, &["containers", "list", "--json"]);
+    assert_clean_json(&json);
+    let data = json.data();
+    assert_eq!(data["engine"], MOCK_ENGINE);
+    assert_eq!(data["containers"][0]["id"], MOCK_CONTAINER, "JSON carries the whole id");
+    assert_eq!(data["projects"][0]["name"], "shop");
+}
+
+#[test]
+fn every_container_listing_has_a_table_and_a_document() {
+    let harness = Harness::start("ct-all");
+    for (argv, in_the_table, in_the_document) in [
+        (vec!["containers", "engines"], "mock", "engines"),
+        (vec!["containers", "projects"], "shop", "projects"),
+        (vec!["containers", "volumes"], "shop_db", "volumes"),
+        (vec!["containers", "images"], "postgres:16", "images"),
+        (vec!["containers", "networks"], "shop_default", "networks"),
+        (vec!["containers", "sizes"], "shop_db", "sizes"),
+        (vec!["wsl", "list"], "Ubuntu", "distros"),
+    ] {
+        let human = run(&harness, &argv);
+        assert_eq!(human.code, exit::OK, "{argv:?}: {}", human.stderr);
+        assert!(human.stdout.contains(in_the_table), "{argv:?}:\n{}", human.stdout);
+        assert!(!human.stdout.contains('\u{1b}'), "{argv:?} wrote an escape to a pipe");
+
+        let mut with_json = argv.clone();
+        with_json.push("--json");
+        let json = run(&harness, &with_json);
+        assert_clean_json(&json);
+        assert!(
+            json.data().get(in_the_document).is_some(),
+            "{argv:?} --json has no `{in_the_document}`: {}",
+            json.stdout
+        );
+    }
+
+    // The engine that is not running is in the list, and says so.
+    let engines = run(&harness, &["containers", "engines"]);
+    assert!(engines.stdout.contains("not running"), "{}", engines.stdout);
+    // An engine is chosen by name and the choice is passed through.
+    let chosen = run(&harness, &["containers", "volumes", "--engine", "mock", "--json"]);
+    assert_eq!(chosen.data()["engine"], "mock");
+}
+
+#[test]
+fn inspecting_a_container_shows_names_and_keys_and_says_why_no_values() {
+    let harness = Harness::start("ct-inspect");
+    let result = run(&harness, &["containers", "inspect", MOCK_CONTAINER]);
+    assert_eq!(result.code, exit::OK, "{}", result.stderr);
+    assert!(result.stdout.contains("shop-db-1"));
+    assert!(result.stdout.contains("POSTGRES_PASSWORD"), "{}", result.stdout);
+    assert!(result.stdout.contains("looks like a secret"), "{}", result.stdout);
+    assert!(result.stdout.contains("Environment (names only)"));
+    assert!(result.stderr.contains("never read out of the engine"), "{}", result.stderr);
+
+    let json = run(&harness, &["containers", "inspect", MOCK_CONTAINER, "--json"]);
+    assert_clean_json(&json);
+    let env = &json.data()["container"]["env"];
+    assert!(env.is_array());
+    for variable in env.as_array().expect("an array") {
+        let keys: Vec<&String> = variable.as_object().expect("an object").keys().collect();
+        assert_eq!(keys, ["name", "secret_like"], "a variable is a name and a flag: {variable}");
+    }
+}
+
+#[test]
+fn a_container_is_stopped_started_and_restarted_by_id() {
+    let harness = Harness::start("ct-life");
+
+    let stopped = run(&harness, &["containers", "stop", MOCK_CONTAINER]);
+    assert_eq!(stopped.code, exit::OK, "{}", stopped.stderr);
+    assert!(stopped.stdout.contains("Stopped shop-db-1"), "{}", stopped.stdout);
+    assert!(stopped.stdout.contains(&MOCK_CONTAINER[..12]));
+
+    // Already in the state that was asked for: said, and not an error.
+    let again = run(&harness, &["containers", "stop", MOCK_STOPPED_CONTAINER]);
+    assert_eq!(again.code, exit::OK);
+    assert!(again.stdout.contains("scratch") && again.stdout.contains("was not running"));
+    let already = run(&harness, &["containers", "start", &MOCK_CONTAINER[..12]]);
+    assert_eq!(already.code, exit::OK);
+    assert!(already.stdout.contains("was already running"), "{}", already.stdout);
+
+    let started = run(&harness, &["containers", "start", MOCK_STOPPED_CONTAINER, "--json"]);
+    assert_clean_json(&started);
+    let data = started.data();
+    assert_eq!(data["action"], "start");
+    assert_eq!(data["changed"], true);
+    assert_eq!(data["id"], MOCK_STOPPED_CONTAINER);
+
+    let restarted =
+        run(&harness, &["containers", "restart", MOCK_CONTAINER, "--grace", "5", "--json"]);
+    assert_eq!(restarted.data()["action"], "restart");
+
+    assert_eq!(harness.handler.calls("containers.stop"), 2);
+    assert_eq!(harness.handler.calls("containers.start"), 2);
+    assert_eq!(harness.handler.calls("containers.restart"), 1);
+}
+
+#[test]
+fn a_name_a_pattern_or_all_never_reaches_the_daemon() {
+    let harness = Harness::start("ct-refuse");
+    for verb in ["start", "stop", "restart", "logs", "inspect", "terminal"] {
+        for not_an_id in ["shop-db-1", "all", "*", "shop-*", "1111", "--all"] {
+            // `--all` is not a flag these commands have, so the parser is
+            // what refuses it; everything else parses and is refused as a
+            // value.
+            let argv = ["superbackup", "containers", verb, not_an_id];
+            let parsed = {
+                use clap::Parser;
+                crate::cli::Cli::try_parse_from(argv)
+            };
+            if not_an_id.starts_with("--") {
+                assert!(parsed.is_err(), "`containers {verb} {not_an_id}` must not parse");
+                continue;
+            }
+            let result = run(&harness, &["containers", verb, not_an_id]);
+            assert_eq!(result.code, exit::USAGE, "`containers {verb} {not_an_id}`");
+            assert!(result.stderr.contains("not a container id"), "{}", result.stderr);
+            assert!(result.stderr.contains("containers list"), "it says where ids come from");
+        }
+    }
+    // Two ids are one too many, and the parser says so.
+    {
+        use clap::Parser;
+        let two = crate::cli::Cli::try_parse_from([
+            "superbackup",
+            "containers",
+            "stop",
+            MOCK_CONTAINER,
+            MOCK_STOPPED_CONTAINER,
+        ]);
+        assert!(two.is_err(), "`containers stop` takes exactly one id");
+    }
+    let calls = harness.handler.all_calls();
+    assert!(
+        !calls.keys().any(|command| command.starts_with("containers.")),
+        "nothing was asked of the daemon: {calls:?}"
+    );
+
+    // An id nothing has is the daemon's to refuse, and it does.
+    let unknown = "9".repeat(64);
+    let result = run(&harness, &["containers", "stop", &unknown]);
+    assert_eq!(result.code, exit::USAGE, "{}", result.stderr);
+}
+
+#[test]
+fn a_log_is_printed_as_text_whatever_the_container_wrote() {
+    let harness = Harness::start("ct-logs");
+
+    let result = run(&harness, &["containers", "logs", MOCK_CONTAINER]);
+    assert_eq!(result.code, exit::OK, "{}", result.stderr);
+    assert!(result.stdout.contains("ready to accept connections"));
+    // The container printed a colour escape. What reaches the terminal is
+    // the text of it and not the escape.
+    assert!(result.stdout.contains("slow checkpoint"));
+    assert!(!result.stdout.contains('\u{1b}'), "an escape from a container reached the terminal");
+
+    let stamped = run(&harness, &["containers", "logs", MOCK_CONTAINER, "--timestamps"]);
+    assert!(stamped.stdout.contains("2026-12-10T09:15:02"), "{}", stamped.stdout);
+
+    let last = run(&harness, &["containers", "logs", MOCK_CONTAINER, "-n", "1"]);
+    assert_eq!(last.stdout.lines().count(), 1, "{}", last.stdout);
+    assert!(last.stderr.contains("cut to fit"), "{}", last.stderr);
+
+    // As data the escape is kept, escaped, for whoever wants the bytes.
+    let json = run(&harness, &["containers", "logs", MOCK_CONTAINER, "--json"]);
+    assert_clean_json(&json);
+    let lines = &json.data()["lines"];
+    assert_eq!(lines[1]["stream"], "stderr");
+    assert!(lines[1]["text"].as_str().unwrap_or_default().contains('\u{1b}'));
+}
+
+#[test]
+fn a_terminal_command_is_printed_one_argument_to_a_line_and_not_run() {
+    let harness = Harness::start("ct-term");
+
+    let result = run(&harness, &["containers", "terminal", MOCK_CONTAINER]);
+    assert_eq!(result.code, exit::OK, "{}", result.stderr);
+    let lines: Vec<&str> = result.stdout.lines().collect();
+    assert_eq!(lines, ["docker", "--context", "mock", "exec", "-it", MOCK_CONTAINER, "sh"]);
+    assert!(result.stderr.contains("no shell in between"), "{}", result.stderr);
+
+    let json = run(&harness, &["containers", "terminal", MOCK_CONTAINER, "--json"]);
+    assert_clean_json(&json);
+    assert_eq!(json.data()["argv"][0], "docker");
+    assert_eq!(json.data()["argv"][5], MOCK_CONTAINER);
+
+    let distro = run(&harness, &["wsl", "terminal", "Ubuntu", "--user", "ada", "--json"]);
+    assert_clean_json(&distro);
+    let argv: Vec<String> = distro.data()["argv"]
+        .as_array()
+        .expect("an array")
+        .iter()
+        .filter_map(|a| a.as_str().map(str::to_string))
+        .collect();
+    assert_eq!(argv, ["wsl.exe", "-d", "Ubuntu", "-u", "ada", "--cd", "~"]);
+}
+
+#[test]
+fn wsl_distributions_are_listed_and_there_is_nothing_to_do_to_them() {
+    let harness = Harness::start("wsl-list");
+    let result = run(&harness, &["wsl", "list"]);
+    assert_eq!(result.code, exit::OK, "{}", result.stderr);
+    for expected in ["Ubuntu", "running", "docker-desktop", "stopped", "belongs to Docker Desktop"]
+    {
+        assert!(result.stdout.contains(expected), "missing {expected}:\n{}", result.stdout);
+    }
+    assert!(result.stderr.contains("WSL 2.6.2"), "{}", result.stderr);
+
+    // The whole family is two commands, neither of which changes anything.
+    use clap::CommandFactory;
+    let command = crate::cli::Cli::command();
+    let wsl = command.find_subcommand("wsl").expect("the wsl family");
+    let mut verbs: Vec<&str> = wsl.get_subcommands().map(|c| c.get_name()).collect();
+    verbs.sort_unstable();
+    assert_eq!(verbs, ["list", "terminal"]);
+    let containers = command.find_subcommand("containers").expect("the containers family");
+    for forbidden in ["rm", "remove", "prune", "kill", "exec", "pull", "pause", "unregister"] {
+        assert!(
+            containers.find_subcommand(forbidden).is_none()
+                && wsl.find_subcommand(forbidden).is_none(),
+            "`{forbidden}` is not something this release does"
+        );
+    }
+}

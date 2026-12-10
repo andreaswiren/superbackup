@@ -78,6 +78,9 @@ pub struct ContainerSummary {
     /// a distribution can be traced back to its files.
     #[serde(rename = "KiriWslDistro", deserialize_with = "nullable")]
     pub engine_distro: Option<String>,
+    /// The networks it is attached to. Only the names are read.
+    #[serde(rename = "NetworkSettings", deserialize_with = "nullable")]
+    pub network_settings: NetworkSettings,
 }
 
 impl ContainerSummary {
@@ -422,6 +425,9 @@ pub struct Network {
     pub labels: BTreeMap<String, String>,
     #[serde(rename = "IPAM", deserialize_with = "nullable")]
     pub ipam: Ipam,
+    /// `local` on a single engine; `swarm` or `global` on a cluster.
+    #[serde(rename = "Scope", deserialize_with = "nullable")]
+    pub scope: String,
 }
 
 impl Network {
@@ -530,6 +536,12 @@ pub struct EnginePlatform {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct EngineInfo {
+    /// The engine's own identifier for itself. The same at every address
+    /// one engine listens on, which is what it is read for: Docker Desktop,
+    /// Rancher Desktop and Kiri all answer on a pipe of their own *and* on
+    /// the one called `docker_engine`.
+    #[serde(rename = "ID", deserialize_with = "nullable")]
+    pub id: String,
     /// `none` on a rootless engine without a cgroup to freeze.
     #[serde(rename = "CgroupDriver", deserialize_with = "nullable")]
     pub cgroup_driver: String,
