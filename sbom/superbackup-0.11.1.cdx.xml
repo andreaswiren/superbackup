@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<bom xmlns="http://cyclonedx.org/schema/bom/1.5" serialNumber="urn:uuid:e400f20b-b5d1-5968-a8be-6640fe01632a" version="1">
+<bom xmlns="http://cyclonedx.org/schema/bom/1.5" serialNumber="urn:uuid:604d4f43-e798-5165-9fed-def8bb96c6ee" version="1">
   <metadata>
-    <timestamp>2026-12-10T01:41:37Z</timestamp>
+    <timestamp>2026-12-10T01:51:00Z</timestamp>
     <lifecycles>
       <lifecycle>
         <phase>build</phase>
@@ -16268,6 +16268,8 @@
       <dependency ref="registry+https://github.com/rust-lang/crates.io-index#hkdf@0.12.4" />
       <dependency ref="registry+https://github.com/rust-lang/crates.io-index#hmac@0.12.1" />
       <dependency ref="registry+https://github.com/rust-lang/crates.io-index#hostname@0.4.2" />
+      <dependency ref="registry+https://github.com/rust-lang/crates.io-index#hyper-util@0.1.20" />
+      <dependency ref="registry+https://github.com/rust-lang/crates.io-index#hyper@1.11.1" />
       <dependency ref="registry+https://github.com/rust-lang/crates.io-index#interprocess@2.4.3" />
       <dependency ref="registry+https://github.com/rust-lang/crates.io-index#keyring@3.6.3" />
       <dependency ref="registry+https://github.com/rust-lang/crates.io-index#notify-rust@4.18.0" />

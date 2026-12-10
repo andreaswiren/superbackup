@@ -48,6 +48,12 @@ tar = "0.4.46"
 ed25519-dalek = { version = "3.0.0", features = ["rand_core"] }
 portable-pty = "0.9.0"
 vt100 = "0.18.1"
+# The Docker Engine API client in `containers::docker`. Both are already in the
+# tree through reqwest, so these lines add no crate to Cargo.lock; they make
+# the connection-level API available so the client can speak HTTP/1.1 over a
+# named pipe or a Unix socket, which reqwest cannot.
+hyper = { version = "1.11.1", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1.20", default-features = false, features = ["tokio"] }
 
 [target."cfg(windows)".dependencies]
 windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_Networking_NetworkListManager", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Networking_WindowsWebServices", "Win32_System_Power", "Win32_Storage_FileSystem", "Win32_Security", "Win32_Security_Authentication_Identity", "Win32_System_Threading", "Win32_System_LibraryLoader"] }

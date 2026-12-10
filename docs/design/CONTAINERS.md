@@ -1,0 +1,1555 @@
+# Containers and WSL distributions: engineering design
+
+Status: design for review, plus the core module it describes
+(`crates/core/src/containers/`). Nothing here is wired into jobs, IPC or the
+GUI yet; section 8 says how that should happen and in what order.
+
+Written 2026-12-10 against: Windows 11 (26300), Docker CLI 28.5.2, the **Kiri**
+engine 0.3.2 (reports itself as Docker 27.5.1, API 1.47, on WSL2), WSL 2.6.2,
+kopia 0.23.1.
+
+## How to read this
+
+Every claim is one of three kinds, and says which:
+
+- **Measured** — run on this machine, against throwaway resources labelled
+  `superbackup.test=1` and named `sbtest-<random>-…`, all removed afterwards.
+- **Read** — taken from source code (Kiri at commit `c5d1349`, WSL at tag
+  `2.6.3`) or from a tool's own `--help` on this machine.
+- **UNVERIFIED** — believed, from documentation or experience, and not checked
+  here. Collected again in [section 10](#10-everything-unverified).
+
+One thing shaped the evidence more than any other: **the engine on this
+machine is not dockerd.** Kiri implements the Docker Engine API in Rust, from
+scratch. Everything measured below is therefore measured against a
+*compatible* engine, and where Kiri's own source shows it deviating from
+Docker's documented behaviour, that is called out. Behaviour of real dockerd,
+Docker Desktop, Podman, Colima and OrbStack is UNVERIFIED unless stated.
+
+---
+
+## 1. Reaching the engine
+
+### 1.1 Discovery order
+
+The same order the `docker` CLI uses, with one addition at the top:
+
+1. **An endpoint saved with the job.** Always wins. The daemon may run as a
+   different account than the person who made the job (see 1.5), so discovery
+   happens once, in the GUI, under the user's own account, and the result is
+   stored.
+2. **`DOCKER_CONTEXT`** — a context name. Overrides `DOCKER_HOST`.
+3. **`DOCKER_HOST`** — an endpoint URL.
+4. **`currentContext`** in `$DOCKER_CONFIG/config.json` (default
+   `~/.docker/config.json`). A value of `default`, or no value, means "no
+   context".
+5. **The platform default**, then the well-known alternatives below, probed
+   with `GET /_ping` and a short timeout.
+
+A context name is resolved by reading
+`<config dir>/contexts/meta/<sha256(name)>/meta.json` and taking
+`Endpoints.docker.Host`. **Measured:** this machine has contexts `kiri`
+(current) and `desktop-linux`; their directories are exactly
+`sha256("kiri")` = `80d76880…` and `sha256("desktop-linux")` = `fe9c6bd7…`, and
+the files read
+
+```json
+{"Name":"kiri","Metadata":{"Description":"Kiri (WSL2)"},
+ "Endpoints":{"docker":{"Host":"npipe:////./pipe/kiri","SkipTLSVerify":false}}}
+```
+
+`Metadata` carries arbitrary extra keys (Docker Desktop's has `otel`,
+`GODEBUG`), so the parser must ignore what it does not know.
+
+The Engines list in the GUI shows *every* endpoint that answers, not just the
+current one: a machine with Docker Desktop and Kiri both installed has two
+engines with different containers, and "which one" is the user's decision.
+
+Well-known endpoints probed in step 5:
+
+| Platform | Endpoint | Whose |
+|---|---|---|
+| Windows | `npipe:////./pipe/docker_engine` | dockerd, Docker Desktop, Rancher Desktop; Kiri also serves it when nobody else does (**Read**, `kiri-win/src/serve.rs`) |
+| Windows | `npipe:////./pipe/dockerDesktopLinuxEngine` | Docker Desktop (**Measured**: context present, pipe absent because Desktop is not running) |
+| Windows | `npipe:////./pipe/kiri` | Kiri (**Measured**) |
+| Windows | `npipe:////./pipe/podman-machine-default` | Podman machine — UNVERIFIED |
+| Linux | `unix:///var/run/docker.sock` | dockerd (rootful) |
+| Linux | `unix://$XDG_RUNTIME_DIR/docker.sock` | dockerd rootless — UNVERIFIED |
+| Linux | `unix://$XDG_RUNTIME_DIR/podman/podman.sock`, `unix:///run/podman/podman.sock` | Podman — UNVERIFIED |
+| Linux | `unix:///run/kiri/docker.sock`, `unix://$HOME/.kiri/run/docker.sock` | Kiri (**Read**, `kiri/src/client.rs`) |
+| macOS | `unix:///var/run/docker.sock` | whichever product owns the symlink |
+| macOS | `unix://$HOME/.docker/run/docker.sock` | Docker Desktop — UNVERIFIED |
+| macOS | `unix://$HOME/.colima/default/docker.sock` | Colima — UNVERIFIED |
+| macOS | `unix://$HOME/.orbstack/run/docker.sock` | OrbStack — UNVERIFIED |
+| macOS | `unix://$HOME/.rd/docker.sock` | Rancher Desktop — UNVERIFIED |
+| macOS | `unix://$HOME/.kiri/run/docker.sock` | Kiri (**Read**) |
+
+Discovery is a pure function of an environment map, a home directory and a
+target OS, so it is unit-tested against fixture trees on every platform and
+never reads the real `~/.docker` in a test.
+
+### 1.2 Transports: what v1 supports and what it refuses
+
+| Scheme | v1 | Why |
+|---|---|---|
+| `npipe://` | yes (Windows) | The normal case on Windows |
+| `unix://` | yes (Linux, macOS) | The normal case everywhere else |
+| `tcp://` to a loopback address, no TLS | yes | Costs nothing once the transport is abstract, and it is what the tests use. An unauthenticated engine on `127.0.0.1:2375` is the user's choice; we say so in the engine's detail row |
+| `tcp://` to any other host | **refused** | "Backing up containers on another machine is not supported yet. Run superbackup on that machine instead." A remote engine's volumes would stream across the network in the clear, and stopping somebody's production containers from a laptop is not a v1 feature |
+| a context with TLS material, or `DOCKER_TLS_VERIFY` | **refused** | "This Docker context uses TLS client certificates, which superbackup does not support yet." Doing TLS properly means loading the context's `ca.pem`/`cert.pem`/`key.pem` into rustls; possible later, not needed for a dev box |
+| `ssh://` | **refused** | "This Docker context connects over SSH…" The CLI implements this by running `docker system dial-stdio` on the far side; that is a remote engine again |
+| `http://`, `https://`, anything else | **refused** | Named in the message |
+
+Refusals are typed (`EndpointError::Unsupported { scheme, .. }`), so the GUI
+can show the engine in the list, greyed, with the reason, instead of
+pretending it does not exist.
+
+**Windows pipe detail.** Both go-winio (dockerd) and Kiri create the pipe in
+*message* mode and treat a zero-length message as end-of-stream (**Read**,
+`kiri-win/src/pipe.rs`). A client that opens it in the default byte read mode
+works: the 2.6 GB of archive traffic in the experiments below went through
+Python's plain `open(r'\\.\pipe\kiri', 'r+b')`. The client must retry
+`ERROR_PIPE_BUSY` (231) for a moment; every instance being busy is ordinary.
+
+### 1.3 API version negotiation
+
+`GET /_ping` without a version prefix; read the `Api-Version` response header;
+pin every later request to `/v{min(server, 1.47)}`. Refuse an engine below
+**1.40** (Docker 19.03, 2019) with `ApiTooOld`. Nothing v1 calls is newer than
+1.30; 1.40 is the floor because nothing older has been near a test.
+
+**Measured on Kiri:** `/_ping` → `200`, `Api-Version: 1.47`, `Ostype: linux`,
+`Builder-Version: 1`. `/v1.10/version` → `400` with Docker's own wording
+("client version 1.10 is too old. Minimum supported API version is 1.24…").
+`/v1.99/_ping` → `200`: **Kiri serves versions newer than it implements**,
+where dockerd answers 400. So the client never sends a version above the one
+the engine advertised, and never treats "it answered" as "it supports this".
+
+An unknown route on Kiri is `404 {"message":"Kiri does not support GET /swarm
+yet"}`. Error bodies are always `{"message": "…"}`, on Kiri as on Docker.
+
+### 1.4 Client: decided
+
+Three candidates.
+
+**`bollard` 0.22** (Apache-2.0, passes `deny.toml`). **Measured:** it would add
+seven crates to `Cargo.lock` that are not there today — `bollard`,
+`bollard-stubs`, `hyper-named-pipe`, `hyperlocal`, `httpdate`,
+`serde_urlencoded`, `utf_types` (plus `ryu`). Modest. The cost is elsewhere:
+
+- `bollard-stubs` is a large generated model of Docker's swagger. Its types
+  are strict where this engine is loose. Kiri omits fields dockerd always
+  sends (`SizeRw`, volume `UsageData`), sends `null` where the schema says
+  array (`"Mounts": null`), and adds two dozen `Kiri*` keys. A typed client is
+  one missing field away from failing to list containers at all.
+- A backup needs the inspect document **verbatim** — every field, including
+  the ones a model written last year does not know. A typed round-trip is
+  lossy by construction. We would be using bollard for transport and
+  bypassing its types, which is paying for the part we do not want.
+
+**Shelling out to the `docker` CLI.** Handles TLS, SSH and contexts for free.
+Against it: a process per call, text parsing, a hard dependency on a CLI that
+is not always installed (Kiri ships its own; Podman users may have none), and
+a CLI/engine version pair we do not control. It stays in use for exactly two
+things where there is no API: `docker exec -it` in the terminal panel (section
+7) and `docker compose up` on restore (section 5).
+
+**A thin client on `hyper`'s connection API** over our own transport. **Chosen.**
+`hyper` 1.11, `hyper-util`, `http-body-util` and `bytes` are already in
+`Cargo.lock` through `reqwest`, so this adds **no crate to the tree** — only
+direct-dependency lines in `crates/core/Cargo.toml` (all MIT; `cargo deny
+check` unchanged). The client is small because the surface is small: about
+twenty calls, one connection per request, JSON in, JSON or a byte stream out.
+Documents are kept as `serde_json::Value` and the few fields the planner needs
+are read leniently, so an engine that adds or omits fields cannot break a
+listing.
+
+Consequence to act on: the SBOM check compares dependency *edges*, so
+`superbackup-core → hyper` (and the other three) makes the committed
+`sbom/superbackup-0.11.1.cdx.json` stale even though no component changed.
+`python sbom/generate.py` must be run when this is merged or the version is
+bumped. It has deliberately not been regenerated on this branch.
+
+### 1.5 The daemon as a LocalSystem service
+
+Said plainly:
+
+- **Discovery does not work as LocalSystem.** `~/.docker` is the *service
+  account's* profile, which has no contexts. That is why the endpoint is
+  resolved in the GUI and saved with the job (1.1, step 1).
+- **Whether the pipe can be opened depends on the engine's DACL.** Kiri's is
+  `D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;<user SID>)` (**Read**,
+  `kiri-win/src/pipe.rs`) — SYSTEM is listed, so a LocalSystem daemon can
+  connect. dockerd's `docker_engine` grants Administrators, SYSTEM and the
+  `docker-users` group — UNVERIFIED here. Docker Desktop's
+  `dockerDesktopLinuxEngine` — UNVERIFIED.
+- **The engine only exists while the user is logged in.** Kiri, Docker Desktop
+  and Podman machine are all per-user programs running in the interactive
+  session. A service that fires at 03:00 with nobody logged in finds no pipe.
+  The run must be *skipped with a reason* ("the Kiri engine is not running"),
+  not failed — the same treatment a metered network gets.
+- **WSL does not work as LocalSystem at all.** Distributions are registered
+  under the user's `HKCU`; `wsl.exe` as SYSTEM sees none of them. WSL backup
+  needs the daemon to run as the user: the tray instance, or the service
+  installed under a user account (which `platform::service` already supports).
+
+The doctor check says which of these applies; see section 8.
+
+---
+
+## 2. What "a whole container" is
+
+Seven parts. Each is captured separately, so a restore can take any subset.
+
+### 2.1 The inspect document
+
+`GET /containers/{id}/json`, stored **verbatim** as
+`containers/<name>/inspect.json`. It is small, it is the engine's own
+description, and it is the only thing that survives us misunderstanding a
+field.
+
+Fields a restore uses to rebuild the create request: `Name`; `Config.{Image,
+Cmd, Entrypoint, Env, WorkingDir, User, Labels, ExposedPorts, Volumes, Tty,
+OpenStdin, StopSignal, StopTimeout, Healthcheck, Hostname, Domainname}`;
+`HostConfig.{Binds, Mounts, PortBindings, RestartPolicy, NetworkMode,
+Privileged, CapAdd, CapDrop, ReadonlyRootfs, Tmpfs, ExtraHosts, Dns*, Init,
+ShmSize, Memory, NanoCpus, LogConfig, SecurityOpt, PidMode, IpcMode, Links,
+VolumesFrom, Devices, Ulimits, Sysctls}`; and `NetworkSettings.Networks.*`
+for aliases and static addresses.
+
+Fields that are host-specific and must **not** be replayed: `Id`, `Created`,
+`State`, `Image` (the id — see 2.2), `LogPath`, `ResolvConfPath`,
+`HostnamePath`, `HostsPath`, `GraphDriver`, `Mounts[].Source` for volumes (a
+path inside the engine's VM), `NetworkSettings.{IPAddress, EndpointID,
+SandboxID, MacAddress}`, `HostConfig.{MaskedPaths, ReadonlyPaths, Runtime}`,
+and `Config.Hostname` when it is just the first twelve characters of the old
+id (**Measured**: Kiri sets it to exactly that).
+
+**`Config.Env` holds secrets** (`POSTGRES_PASSWORD=…`). The document goes into
+the encrypted repository and nowhere else: never into a log line, an event,
+or an IPC reply. See 8.6.
+
+### 2.2 The image
+
+Two modes.
+
+- **Full**: `GET /images/{id}/get`, a docker-archive tar, stored as
+  `images/<file>.tar`. **Measured on Kiri:** streamed with chunked encoding;
+  byte-identical on two consecutive reads (same SHA-256), so an unchanged
+  image deduplicates completely; contains `manifest.json` plus
+  `blobs/sha256/<hex>` and no `index.json`/`oci-layout`. **The layer blobs are
+  gzip-compressed** — Kiri stores what the registry sent. We do not compress
+  further and cannot un-compress without changing the image, so layers shared
+  between two images deduplicate only because their compressed bytes are
+  identical, which they are (same blob, same digest). On dockerd's classic
+  store layers are saved uncompressed — UNVERIFIED.
+- **Reference only**: record `RepoTags` and `RepoDigests` and no bytes. Restore
+  pulls by digest. Only honest when the image can be pulled again.
+
+**Local-only images have no digest.** **Measured:** 2 of the 11 images on this
+machine have `"RepoDigests": []` — the ones built here by compose. The planner
+forces `Full` for any image with no repo digest, whatever the option says, and
+adds a warning explaining why. An image with a digest from a *private*
+registry is the remaining risk in reference-only mode; we cannot tell, so the
+option's description says it.
+
+**Layer sharing and size.** `/system/df` reports per-image `Size` and
+`SharedSize` and a `LayersSize` total (**Measured:** 3.78 GB of unique layers
+here, against image sizes that sum to more). One tar per image repeats shared
+layers in *staging*; the repository stores them once. `GET
+/images/get?names=a&names=b` puts shared blobs in one tar once (**Measured**),
+but then one image cannot be restored or expired without the others. Decided:
+**one tar per image**, and the size estimate shown to the user is the sum of
+image sizes for staging and `LayersSize` for the repository.
+
+**An image id does not reliably survive save and load.** **Measured on Kiri:**
+a throwaway image had id `a14537cb…`; after `GET …/get`, delete, `POST
+/images/load` it came back as `49007d3e…` with the same tag and labels. On
+dockerd the id is the config digest and survives — UNVERIFIED. Restore
+therefore never assumes the old id: it parses the load response (`Loaded
+image: name:tag` / `Loaded image ID: sha256:…`) and creates the container from
+whatever that names.
+
+### 2.3 Named volumes
+
+There is no API that reads a volume. Three ways to get at one were considered.
+
+**(a) `GET /containers/{id}/archive?path=<mount destination>` on the container
+that uses it.** Works, and **works on a stopped container**. **Measured on
+Kiri:** the archive of `/data` from a running, a paused and a stopped
+container was the same 67,934,208 bytes each time, byte-identical between
+running and stopped.
+
+**(b) A short-lived helper container that mounts the volume and is never
+started**, then the same archive call on the helper. **Measured on Kiri:** a
+container created with `--network none -v <vol>:/v:ro` and a command that does
+not exist, left in state `created`, returned the same bytes. Asking for
+`path=/v/.` roots every entry at `.` instead of at the directory name.
+
+**(c) A helper that *runs* `tar`** and whose output is collected through
+attach. Highest fidelity, needs an image containing GNU tar, runs code.
+
+**Decided: (b), always.** One code path for a volume with a running owner, a
+stopped owner, several owners, or none. The mount is read-only, so the backup
+cannot write to the volume even by accident (**Measured:** `PUT …/archive`
+into the read-only mount → `403 mounted volume is marked read-only`). Nothing
+executes. The helper carries the labels `com.superbackup.role=helper` and
+`com.superbackup.run=<run id>` and is removed as soon as its stream ends; a
+crashed run's helpers are found by label and removed on the next start.
+
+**Which image the helper uses.** It is never started, so *any* image works —
+it needs no shell — and nothing is ever pulled. The first choice is one we
+build from nothing, once per engine: `POST /images/create?fromSrc=-` with a
+10 KB tar holding one empty directory, tagged `superbackup/helper:1`.
+**Measured on Kiri:** that produced a 10,240-byte image, and a never-started
+container from it read the volume to the same bytes as the alpine helper. No
+network at any point.
+
+An image that is already there (the image of a container that uses the volume
+is certainly present) is the fallback, not the first choice, for one reason
+found while building the client: an image that declares `VOLUME` makes the
+engine create an **anonymous volume** for every container made from it —
+including a helper that never runs. Database images all declare one. The
+helper is therefore removed with `?force=1&v=1`, which takes the container's
+anonymous volumes with it and leaves named ones alone. **Measured on Kiri**
+with the Rust client: after removing a helper that way, the named volume it
+had mounted was still there with its contents. That an anonymous volume
+appears for a `VOLUME` image is Docker's documented behaviour and was not
+separately measured.
+
+**Restore goes the same way in reverse**: a helper with the volume mounted
+read-write and a streamed `PUT …/archive` with no declared length (chunked).
+**Measured on Kiri** with the Rust client: a 300 KB tar streamed in 64 KiB
+pieces arrived whole, and the volume read back with contents, modes and
+owners intact; the archive of that volume restored into a second volume read
+back identical.
+
+**Fidelity of the tar.** **Measured on Kiri** with a volume built to be
+awkward, then confirmed against Kiri's source (`kiri-init/src/linux/copy.rs`):
+
+| | In the archive | After `PUT` restore into a new volume |
+|---|---|---|
+| uid / gid (numeric) | kept (`1000:1001`, `70:70`) | kept |
+| mode, incl. setuid `4755` and a `0700` directory | kept | kept |
+| mtime | kept, **whole seconds only** (GNU header, no pax) | kept on files; **directories get the restore time** |
+| symlinks, relative and absolute | kept | kept |
+| names with spaces and non-ASCII | kept | kept |
+| char device node | kept (major/minor) | **restored as an empty regular file** |
+| FIFO | kept | **restored as an empty regular file** |
+| hard links | **lost — each link is a full separate copy** | separate files |
+| sparse files | **expanded** (a 64 MiB hole is 64 MiB of zeros) | dense |
+| extended attributes (`user.*`, `security.capability`) | **lost** | lost |
+| sockets | skipped | — |
+
+dockerd's archive is believed better on two rows — it emits real hard-link
+entries and carries `security.capability` — and the same on sparse files and
+other xattrs. UNVERIFIED.
+
+What that means in practice: database files, uploads, configuration and caches
+— ordinary files with owners and modes — round-trip exactly. A volume holding
+a pnpm store or anything else built on hard links is restored correctly but
+larger. A volume whose binaries rely on file capabilities, or that holds
+device nodes, is not restored faithfully **on Kiri**. The manifest records
+`capture: "engine_archive"` and the engine, so a later, more exact method
+(variant (c) with GNU tar, which is what Kiri's own `kiri import` uses for
+exactly this reason) can be added without ambiguity about what an old snapshot
+contains. The planner cannot see inside a volume, so these limits are stated
+once in the UI's "what is included" text, not guessed per volume.
+
+**Sizes.** Volume inspect has no `UsageData` on Kiri (**Read**); sizes come
+only from `GET /system/df`, which took **2.7 s** here and, per Kiri's source,
+wakes the engine VM and can take up to two minutes. It reports apparent size
+(the sparse test volume showed 68 MB, matching its tar), which is the right
+number for staging. A volume backed by driver options (NFS, a bind) reports
+`-1`: size unknown, shown as such.
+
+### 2.4 Bind mounts
+
+Recorded, never copied. A bind mount is a folder on the host that the user
+already has, and the right tool is a folder job with its own exclusions and
+schedule.
+
+`Mounts[].Source` is the path **as the engine sees it**. **Measured:** a
+container started from `C:\…` on this machine reports `/mnt/c/…`, because the
+engine lives in WSL. The manifest stores the engine's path and a best-effort
+host path (`/mnt/<drive>/…` → `<Drive>:\…`; Docker Desktop's
+`/run/desktop/mnt/host/c/…` likewise — UNVERIFIED), and the plan carries a
+`BindMountNotIncluded` warning per mount so the GUI can offer "add this folder
+to a job".
+
+### 2.5 tmpfs
+
+Skipped by definition. Recorded in the inspect document, recreated empty.
+
+### 2.6 Networks
+
+`GET /networks/{id}` for each **user-defined** network a selected container is
+attached to, stored as `networks/<name>.json`. `bridge`, `host` and `none` are
+never recorded or recreated. Restore creates a missing network from `Driver`,
+`IPAM.Config`, `Internal`, `Attachable`, `EnableIPv6`, `Options`, `Labels`.
+A subnet that now collides with another network is a restore conflict, and the
+fallback is to create it without the fixed subnet and say so.
+
+### 2.7 Compose
+
+Compose leaves everything needed on each container's labels. **Measured** on
+the compose project here (Compose 2.40.3):
+
+```
+com.docker.compose.project
+com.docker.compose.service
+com.docker.compose.project.working_dir     C:\…\…          (a Windows path)
+com.docker.compose.project.config_files    C:\…\compose.yaml  (comma-separated)
+com.docker.compose.depends_on              service:condition:restart[,…]
+com.docker.compose.container-number        1
+com.docker.compose.oneoff                  False
+com.docker.compose.config-hash, .image, .version
+```
+
+`com.docker.compose.project.environment_file` appears when `--env-file` was
+used (**Read**, Kiri's `ui/compose.rs`; not present here).
+
+Containers are grouped by the project label. For each project the backup
+copies the listed config files, the `.env` beside them if there is one, and
+any `environment_file`, into `compose/<project>/files/`, and records the
+originals' paths. Files that cannot be found are a warning, not a failure:
+the containers and volumes are still worth having.
+
+**When the files live inside WSL.** If compose was run from inside a
+distribution, the labels hold Linux paths (`/home/me/app/compose.yaml`) that
+mean nothing to a Windows process. They are reachable as
+`\\wsl.localhost\<distro>\home\me\app\compose.yaml`, but the label does not
+say which distribution. Kiri adds a `KiriWslDistro` key to each container row
+(**Measured**); other engines give nothing. So: use that key when present;
+otherwise try each *running* user distribution and take the path if exactly
+one has the file; otherwise record "not found" with the reason. Reading a
+handful of small files over 9P is fine. UNVERIFIED end to end — there is no
+such project on this machine.
+
+**`depends_on`** comes from the label, which is why the planner can order
+stops and starts without parsing YAML.
+
+### 2.8 The writable layer
+
+Files a container changed outside its volumes. Two ways to get them:
+`GET /containers/{id}/export` (the whole root filesystem, no volumes — the
+size of the image again, every time) or `POST /commit` followed by an image
+save (creates an image in the user's engine, pauses the container).
+
+**Recommendation: do not capture it in v1.** A container that keeps state in
+its writable layer loses it on `docker compose up --force-recreate`; such
+state is already disposable by convention. **Measured:** the nine containers
+here have writable layers between 8 KB and 2.8 MB. What v1 does instead is be
+honest: `/system/df` gives `SizeRw` per container, and the plan warns when it
+is large (default threshold 100 MB) — "this container has 1.2 GB of changes
+outside its volumes, which are not backed up". If it turns out to matter, the
+cheap implementation is `GET /containers/{id}/changes` plus an archive of the
+changed paths, which creates nothing in the engine.
+
+---
+
+## 3. Consistency
+
+### 3.1 The three modes
+
+| | What happens | Guarantee | Cost | Risk |
+|---|---|---|---|---|
+| **Stop** (default) | `POST /stop?t=<timeout>`, copy, `POST /start` | Application-consistent: the process shut down cleanly and flushed | Downtime: stop time + local copy time + start time | The service is down for that long; a container that ignores SIGTERM takes the whole timeout and is then killed |
+| **Pause** | `POST /pause` (cgroup freezer), copy, `POST /unpause` | Point-in-time, crash-consistent: as if power was cut. Databases with a journal recover; anything mid-write without one may not | Frozen for the copy; connections stall instead of dropping | Clients time out; a restore replays a crash recovery |
+| **Live** | Copy while running | None. Files change under the reader | No downtime | A torn copy of anything being written. Kiri aborts the archive if a file is swapped mid-copy ("changed while it was copied") |
+
+**Measured:** all three work against Kiri — the archive call succeeds on a
+running, a paused and a stopped container. Kiri's pause is a real cgroup-v2
+freeze (**Read**). Stopping a container whose PID 1 ignores SIGTERM with
+`t=2` took 2.1 s.
+
+**Only containers that need it are touched.** A selected container with no
+volume being copied is not stopped at all: its image and inspect document do
+not change while it runs. Images are exported *before* anything stops.
+
+**The downtime is bounded by local disk, not by the upload.** This is the main
+reason for staging (section 4): volumes are copied to a local folder, the
+containers are started again, and only then does kopia begin talking to a
+destination that may be a slow cloud.
+
+**One group at a time.** Containers are not all stopped together. The planner
+splits the selection into *quiesce groups* — containers that share a volume
+being copied are one group, everything else is a group of one — and the run
+does stop → copy that group's volumes → start, group after group. Each
+container is down only for its own volumes. A job can ask for a whole Compose
+project to be one group instead, when its services' volumes must agree with
+each other to the second; that is an option, not the default, because it
+turns "each service blinks" into "the whole stack is down for the sum".
+
+**What `stop` means.** `POST /containers/{id}/stop?t=N` sends the container's
+own stop signal, waits N seconds, **and then kills it**. There is no engine
+call that means "ask, and leave it running if it does not comply". So a
+container that will not stop in time is not "left running" — it is killed,
+exactly as `docker stop` and `docker compose stop` would. The timeout is the
+container's own `StopTimeout` when it has one (compose's
+`stop_grace_period`), otherwise the job's setting.
+
+**Containers that must not be stopped.** A container created with `--rm`
+(`HostConfig.AutoRemove`) is *deleted* by the engine when it stops, and cannot
+be started again. The planner never stops one: it is paused instead, with a
+warning, whatever the job asked for.
+
+**Databases.** A container whose image is in the database table (3.4) is
+stopped for its copy whatever mode the job chose, unless the job overrides
+that container explicitly. A paused or live copy of a database's files is the
+one case where "may be inconsistent" most often means "will not open".
+
+**Engines without pause.** Pause needs the cgroup freezer. A rootless engine
+on cgroup v1 has none (`/info` reports `CgroupDriver: none`) and Windows
+containers have no equivalent — UNVERIFIED. The planner takes "this engine can
+pause" as an input and falls back to Stop, with a warning, when it cannot.
+
+### 3.2 Ordering
+
+Within a group: stop dependents before what they depend on; start in the
+reverse order. Groups themselves run in a stable order (by the name of their
+first container). Edges
+come from, in order of trust: the compose `depends_on` label (within a
+project); `HostConfig.NetworkMode = container:<x>`; `HostConfig.Links`;
+`HostConfig.VolumesFrom`. Ties, and anything in a cycle, fall back to
+`State.StartedAt` (most recently started stops first) and then to name, so the
+plan is the same every time it is computed.
+
+Start does **not** wait for health checks in v1. Compose's
+`condition: service_healthy` is honoured only as an ordering edge. Waiting for
+health is a later refinement with its own timeout question.
+
+### 3.3 Volumes shared with containers the user did not select
+
+**A container outside the selection is never stopped.** If it has a selected
+volume mounted read-write and is running, that volume's copy is live with
+respect to it, and the plan says so: `VolumeSharedWithUnselected { volume,
+container }`. The GUI's response is one click: "add it to the selection".
+
+A volume shared by two *selected* containers is copied once, with both
+stopped.
+
+### 3.4 Databases
+
+A stopped Postgres is perfectly consistent. The reason to offer native dumps
+is different: a dump is portable across versions and architectures, and it can
+be taken **live**, with no downtime.
+
+Detection is a table keyed on the image repository's last path segment, with
+any registry and tag ignored:
+
+| Image | Dump (run inside the container, as an exec) |
+|---|---|
+| `postgres`, `postgis`, `timescaledb`, `pgvector` | `pg_dumpall -U "$POSTGRES_USER"` |
+| `mysql`, `percona` | `mysqldump --all-databases --single-transaction -uroot` (password from `MYSQL_ROOT_PASSWORD`, read inside the container) |
+| `mariadb` | `mariadb-dump --all-databases --single-transaction -uroot` |
+| `mongo` | `mongodump --archive` |
+| `redis`, `valkey` | `redis-cli BGSAVE`, wait for `LASTSAVE` to move; the file is then in the volume |
+
+Recognised as databases (and so stopped by default) but with no dump recipe
+yet: `mssql`/`mssql-server`, `influxdb`, `elasticsearch`, `opensearch`,
+`clickhouse`/`clickhouse-server`, `couchdb`, `cassandra`, `neo4j`, `etcd`,
+`minio`. The list is data, and the design lets the user edit it.
+
+Passwords are read from the container's own environment *by the command
+running inside it* (`sh -c '… -p"$MYSQL_ROOT_PASSWORD"'`), so no secret ever
+reaches our argv or our logs.
+
+This is **optional and off by default**, offered as a suggestion when a
+database image is detected. It requires running a process in the user's
+container, with a timeout (default 10 minutes) and an output size we cannot
+predict. The core module ships the detection table; the exec plumbing is
+milestone 6. UNVERIFIED: none of these commands were run here — there is no
+database container on this machine to try them on, and creating one would
+mean pulling an image.
+
+### 3.5 Timeouts
+
+- Stop: the container's own `StopTimeout` if set, else the job's setting
+  (30 s by default; the engine's own default is 10), passed explicitly as
+  `?t=`; plus a client-side deadline of that + 30 s, after which the run
+  fails *and the resume phase still runs*.
+- Pause, unpause, start: 30 s each.
+- Archive and image streams: no overall deadline; an idle timeout (no bytes
+  for 5 minutes) instead, because a 40 GB volume legitimately takes a while.
+- `/system/df`: 150 s (Kiri may take 120 to wake its VM).
+
+### 3.6 A stopped container is always started again
+
+The promise: **anything superbackup stopped or paused, it resumes — if the
+backup fails, if it is cancelled, if the daemon is killed, if the machine
+loses power.**
+
+- Before each stop or pause, an entry is written to a **journal** on disk
+  (atomic write, fsynced): engine endpoint, container id and name, what we are
+  about to do, the run id. *Before*, not after — a crash between the two must
+  err on the side of a harmless extra `start`.
+- The resume phase runs on every exit path of the run and clears each entry
+  after the engine confirms.
+- **On daemon start**, `recover()` reads the journal. Anything still listed is
+  a container we left down. For each: inspect it; if it is still
+  `exited`/`paused`, resume it; log an event either way; clear the entry.
+  Helper containers recorded there are removed.
+- Resume is safe to repeat: starting a running container is `304`, as is
+  stopping a stopped one (**Measured**); unpausing one that is not paused is
+  `409` (**Measured**) and treated as done.
+- **We never resume a container that was not running when we found it.** The
+  journal records only what we changed.
+- If the user started or removed it themselves in the meantime, there is
+  nothing to do and that is not an error.
+- A journal that cannot be parsed is never silently discarded: every line that
+  does parse is honoured, the file is kept aside, and the user is told that
+  containers may have been left stopped and which run it was.
+
+---
+
+## 4. Getting it into kopia
+
+### 4.1 The three shapes
+
+**(a) Extract volumes into a real file tree** and snapshot that. Best
+deduplication (see the numbers), and files could be browsed individually. It
+is not viable on Windows: NTFS has no uid/gid/mode, no device nodes, is
+case-insensitive (`Makefile` and `makefile` collide), reserves names (`aux`,
+`con`), and forbids `:` and trailing dots. A volume extracted to NTFS and
+restored is not the volume. Making it work means a sidecar of metadata and an
+escaping scheme — a custom archive format. Not for v1.
+
+**(b) Stream each tar into `kopia snapshot create <virtual path>
+--stdin-file <name>`.** No staging disk at all. **Measured** (kopia 0.23.1):
+the flag exists; the snapshot is a directory holding one file; it lists under
+the virtual path as its source; `kopia show <root object>/<name>` streams it
+back out and `kopia restore <root object>/<name> <target>` writes it as a
+file. Against it:
+
+- one snapshot per part, so a container with three volumes and an image is
+  four snapshots that retention may expire independently;
+- **the containers stay stopped for the whole upload**, because the copy *is*
+  the upload;
+- it needs a change to `KopiaCommand`, which pins the child's stdin to null;
+- with a small splitter it was unexpectedly slow: **33.6 s** for the 412 MB
+  below at `DYNAMIC-128K-BUZHASH` through stdin, against **4.1 s** for the
+  same bytes as a file. Cause not investigated.
+
+**(c) Stage the parts in a folder, then snapshot the folder.** One ordinary
+snapshot. Retention, browsing, restore and the mirror all work as they do for
+any folder. Costs local disk equal to the size of the parts.
+
+**Decided: (c).** It reuses the mechanism `engine::protected` already has for
+the keys and vault jobs (`ContentProvider::stage` → a staging folder → the
+runner backs it up → `Staging`'s `Drop` removes it), it bounds downtime by
+local disk speed, and it serves several destinations from one copy. (b) is the
+fallback for a machine without the disk, later.
+
+### 4.2 Deduplication, measured
+
+A 392 MB throwaway volume: 1,500 random 128 KiB files, one 96 MiB random
+"database" file, 400 text files. Tar stream: **411.8 MB**. Snapshot; then a
+small, realistic change — five files rewritten, three added, two deleted, one
+grown at the front, twenty 8 KiB pages overwritten across the big file, ten
+logs appended to (about **1.5 MB** of real change in 62 places) — and snapshot
+again. Fresh throwaway repository per row, compression off, growth measured as
+bytes on disk in the repository.
+
+| Layout | Splitter | First snapshot | Growth for the change |
+|---|---|---|---|
+| tar on stdin | `DYNAMIC-4M-BUZHASH` (repository default) | 411.9 MB | **257.6 MB (62.5 %)** |
+| tar as a staged file | 4M (default) | 411.9 MB | 257.6 MB — identical |
+| extracted file tree | 4M (default) | 410.9 MB | 102.3 MB (24.9 %) |
+| tar | 1M | 411.9 MB | 202.9 MB (49 %) |
+| tar as a staged file | 512K, set by **policy** | 412.0 MB | 73.1 MB (17.8 %) |
+| tar as a staged file | 256K, set by policy | 412.1 MB | 14.2 MB (3.5 %) |
+| tar as a staged file | **128K, set by policy** | 412.3 MB | **10.3 MB (2.5 %)** |
+| tar, re-snapshotted with **no** change | 4M | — | 5.6 KB |
+
+Read honestly:
+
+- **An unchanged volume or image costs nothing.** Most volumes on a dev box do
+  not change between two nights, and images almost never do.
+- **Kopia's default splitter is the wrong size for a tar.** A change anywhere
+  costs the whole chunk it lands in, and a 4 MiB average chunk turns 62 small
+  edits into most of the archive. That is not specific to tar — the extracted
+  tree paid 96 MB for the same twenty pages in one big file — but tar makes
+  every small file part of a big one.
+- **The splitter can be overridden per source by policy**, without touching
+  the repository: `kopia policy set <source> --splitter=DYNAMIC-128K-BUZHASH`.
+  **Measured** in a repository created with the 4M default, and with
+  `--override-source` supplying a stable source identity while the physical
+  staging folder changed between runs: growth 10.3 MB, the same as a
+  repository created at 128K outright. The first-snapshot overhead of the
+  smaller chunks was 0.1 %.
+
+**Decided:** the staged folder is snapshotted under a stable source identity
+per job, and that source gets a `DYNAMIC-128K-BUZHASH` splitter policy and
+`--compression=none`. Neither touches the repository's format or other jobs.
+UNVERIFIED: the first kopia version with `policy set --splitter`. It works on
+0.23.1; the driver's floor is 0.17. If it is absent the backup still works and
+simply deduplicates worse, so this is a capability check, not a requirement.
+
+**Never compress a tar before kopia sees it.** A compressed stream changes
+everywhere when one byte changes; it would turn the 2.5 % above into 100 %.
+(The gzip inside image layers is not ours to undo, and it is stable: 2.2.)
+
+### 4.3 The layout inside the snapshot
+
+Stable names, so restore and browse find parts without guessing:
+
+```
+manifest.json                       the index: schema "superbackup.containers", version 1
+RESTORE.txt                         how to get these back with nothing but docker and tar
+containers/<key>/inspect.json       the engine's inspect document, verbatim
+images/<key>.tar                    docker-archive (GET /images/{id}/get)
+volumes/<key>.tar                   the volume's contents, entries rooted at "."
+networks/<key>.json                 network inspect, user-defined networks only
+compose/<key>/project.json          labels, original paths, what was found
+compose/<key>/files/<n>-<name>      the compose files and env files, as they were
+```
+
+`<key>` is the object's name made safe for every filesystem, followed by eight
+hex digits of the SHA-256 of the *original* name: `my_db-data-3fa1c2d9`.
+Deterministic, so the same volume has the same file name every night (which is
+what makes kopia treat it as the same file); collision-free under Windows'
+case-insensitivity and reserved names; and the manifest maps every original
+name to its path, so nothing depends on parsing a key.
+
+`manifest.json` is written **last**. A staged folder without one is an
+incomplete run and is never snapshotted. WSL uses the same shape with schema
+`superbackup.wsl` and `distros/<key>.tar`.
+
+**Finding a snapshot without opening it.** A list of "everything that has ever
+been backed up", including containers and distributions that no longer exist,
+cannot afford one `kopia show` per snapshot. So the manifest also produces a
+short summary — kind, engine label, and each item's name, project and service
+— that the runner stores as the snapshot's **description** and tags
+(`superbackup-kind:containers`). `kopia snapshot list --json` then answers the
+whole list in one call. The summary is bounded (4 KB; "and 37 more" beyond
+that) and holds names only.
+
+**Looking inside a tar.** Kopia sees `volumes/<key>.tar` as one file; it cannot
+browse into it. Each part may therefore carry an optional index beside it
+(`volumes/<key>.index.jsonl`: path, type, size, mode, owner, mtime, byte
+offset), written while the tar is staged. Browsing reads the small index;
+extracting a file still has to stream the tar from the repository up to that
+file. The manifest has the field for it now; writing the index is milestone 4.
+
+`RESTORE.txt` is plain text for the same reason the vault job writes one: the
+instructions must be readable without the program. `docker load -i`, `docker
+volume create`, `docker run --rm -v vol:/v -v .:/b alpine tar -C /v -xf
+/b/x.tar`.
+
+### 4.4 Staging disk
+
+Needed, free, on the volume holding superbackup's data directory:
+
+```
+sum of volume sizes (from /system/df; unknown sizes counted as a warning)
++ sum of image sizes for images in Full mode
++ 1 % and 64 MB for tar framing and the small files
+```
+
+Checked before anything is stopped, with `platform::disk`. Short of space is a
+refusal with numbers in it ("needs 7.4 GB free on C:, 3.1 GB is available"),
+not a failure halfway through with the containers down.
+
+The staging folder is created by `Staging::create` (hardened: it holds
+`inspect.json` with environment secrets and whatever is in the volumes) and
+removed by its `Drop`. A run that died leaves a folder the next run clears.
+
+Staged tars are new files every run, so kopia re-hashes them every time. That
+is the price of (c): local read and hash of everything, every run, at roughly
+100–250 MB/s (**Measured**: 412 MB staged file → 4.1 s at 128K into a local
+repository). Upload is only what changed.
+
+---
+
+## 5. Restore
+
+Restore is a **plan** first: computed from the manifest and the engine's
+current state, shown to the user with every conflict, and only then executed.
+Nothing destructive is in a plan unless the user chose "replace", and each
+destructive step is marked so the GUI can require the strong confirmation.
+
+### 5.1 Parts
+
+**Volume.** `POST /volumes/create` (name, driver, driver options, labels);
+create a never-started helper with the volume mounted read-write; `PUT
+/containers/{helper}/archive?path=/superbackup/volume` with the tar as the
+body; remove the helper. **Measured on Kiri:** restoring the test volume this
+way reproduced every file's content, owner, mode and mtime; see the table in
+2.3 for what did not survive (device nodes, FIFOs, directory mtimes). Kiri
+accepts tar, gzip and zstd bodies and streams them at any size (**Read**).
+
+**Image.** `POST /images/load` with the tar as the body; read the JSON-lines
+reply for what was loaded (2.2). Skipped when an image with the same id is
+already present. Reference-only images are pulled by digest, which needs the
+network and the registry's credentials — the engine's, not ours.
+
+**Container.** A create request rebuilt from the saved inspect document (2.1),
+`POST /containers/create?name=…`, then connect additional networks, then
+optionally start. Never started automatically in "as new" mode unless asked.
+
+**Network.** Created if missing (2.6).
+
+**Compose project.** Files are written back to a folder the user picks
+(default: the original working directory if it is empty or absent); volumes
+are restored under their original names — compose names them
+`<project>_<volume>`, and they carry the `com.docker.compose.project` and
+`.volume` labels compose looks for, which we restore — and then `docker
+compose -p <project> --project-directory <dir> -f <files> up -d` is offered as
+a command, run through the CLI. Compose recreates the containers itself; we do
+not also recreate them from inspect documents.
+
+### 5.2 "As new" and "replace"
+
+**As new** (default). Nothing existing is touched. Every restored object gets
+its original name if that is free, or the name plus a suffix (`-restored`,
+then `-restored-2`). Published host ports that are already in use are a conflict
+the user resolves one of two ways: the container is created with its ports as
+they were and **left stopped** (the default — nothing is silently changed), or
+the clashing ports are remapped to ones the user names.
+
+**Replace.** The existing container is stopped and removed and the existing
+volume is **deleted** and recreated. Each of those is a step marked
+destructive; the plan is not executable without the user confirming, and the
+executor (not this module) should take a safety backup of the volume first
+unless told not to.
+
+### 5.3 Conflicts the plan detects
+
+| Conflict | Detected from | As new | Replace |
+|---|---|---|---|
+| Container name in use | container list | suffix | remove existing (destructive) |
+| Volume name in use | volume list | suffix, and the container's mount is rewritten | remove existing (destructive) |
+| Host port bound by another container | `Ports[].PublicPort` of running containers | leave the new container stopped, or remap | no conflict when the holder is the container being replaced |
+| Network missing | network list | create from saved config | same |
+| Network exists with another subnet | network inspect | use the existing one, warn | same |
+| Image tag now points at a different image | image list | **do not load** (loading moves the tag); warn; the user decides | load |
+| Image in reference-only mode, not present | image list | pull step | same |
+| Volume referred to by a container that is not being replaced | container list (running or not) | n/a (new name) | **blocked**: the engine will not delete a volume a container refers to, and unpacking over what is there leaves stale files behind. Restore it under a new name, or include that container in the restore |
+| Engine OS/architecture differs from the backup | `/version` | warn: images may not run | same |
+
+A port held by a *non-container* process cannot be seen from the API; the
+start simply fails with the engine's message. Stated, not solved.
+
+### 5.4 Partial restores
+
+- **Volumes only** — into new names; or, with Replace, in place of an existing
+  volume that no container refers to (it is removed and made again, never
+  unpacked over — see the table above).
+- **One part to a file** — hand the user `volumes/<key>.tar` or
+  `images/<key>.tar` in a folder they choose. This is the existing "restore a
+  file from a snapshot" path, unchanged.
+- **Files out of a volume** — extract the tar to a folder. On Windows this
+  loses ownership and modes and may fail on names NTFS cannot hold; fine for
+  "I need that one SQL file", wrong for anything else, and the UI says which.
+
+---
+
+## 6. WSL
+
+### 6.1 Enumerating
+
+Two sources, combined:
+
+**`wsl.exe --list --verbose`.** **Measured:** UTF-16LE when piped, no BOM,
+CRLF, a `*` in the first column marking the default; with `WSL_UTF8=1` in the
+environment the same text arrives as UTF-8 (WSL ≥ 0.64, **Read**). The
+headers were `NAME STATE VERSION` in English on this Swedish-language
+installation, and WSL's source keeps them as untranslated literals — but the
+inbox `wsl.exe` on older Windows is another program, so the parser goes by
+shape, not by words: skip the first non-empty line; in each other line an
+optional `*`, then the name, then a state word, then a version number, the
+last two taken from the right. It decodes UTF-16LE or UTF-8 by inspection and
+tolerates a BOM and stray NULs.
+
+**The registry**, `HKCU\Software\Microsoft\Windows\CurrentVersion\Lxss`.
+**Measured** here: a `DefaultDistribution` GUID, and per `{GUID}` subkey
+`DistributionName`, `BasePath`, `VhdFileName` (`ext4.vhdx`), `Version` (2),
+`State` (1 = installed), `Flags` (`0xf`), `DefaultUid`, and on recent WSL
+`Flavor` (`ubuntu`), `OsVersion` (`24.04`), `Modern`, `RunOOBE`. This gives
+what the listing does not: where the disk is and so its **size on disk**
+(`BasePath\VhdFileName`), the default user id, and the distribution's flavour
+without starting it.
+
+Size on disk is the vhdx file's size, which is an *upper bound* on an export:
+a vhdx does not shrink when files are deleted. The real figure needs the
+distribution running (`df` inside it). The UI shows the vhdx size, labelled
+"up to".
+
+### 6.2 Engine and utility distributions
+
+Hidden by default, and **never exported**:
+
+| Name | Whose |
+|---|---|
+| `docker-desktop`, `docker-desktop-data` | Docker Desktop |
+| `kiri`, `kiri-*` | Kiri (**Read**: it imports `kiri`, or adopts an `Ubuntu*`) |
+| `rancher-desktop`, `rancher-desktop-data` | Rancher Desktop |
+| `podman-machine-*` | Podman |
+
+This matters beyond tidiness: **exporting a distribution terminates it** (6.3),
+so exporting `kiri` would take down the engine and every container in it. On
+this machine the list is `Ubuntu`, `docker-desktop`, `proxyman-dev`, `kiri`,
+`dev-ubuntu`, `test-ubuntu`; two of the six are engines.
+
+Kiri can also be told to live inside an ordinary `Ubuntu*` distribution. Its
+container rows carry `KiriWslDistro`, so a distribution named there is
+classified as an engine host whatever it is called.
+
+### 6.3 Export
+
+`wsl.exe --export <Distro> <FileName> [--format <tar|tar.gz|tar.xz|vhd>]`.
+
+**Read** from `wsl --help` on this machine (2.6.2): exactly that, with "the
+file name can be `-` for stdout". `--vhd` is still accepted but no longer
+listed. `--format` and gzip arrived in 2.4.4, xz in 2.5.1 (release notes); on
+older versions only plain tar, and `--vhd`, exist.
+
+**It was not run here**, by rule: an export of a real distribution takes
+minutes and — as it turns out — kills its sessions. What follows is **Read**
+from WSL's source at tag 2.6.3 (`LxssUserSession.cpp`, `WslCoreVm.cpp`,
+`src/linux/init/main.cpp`).
+
+- **Export does not require a stopped distribution. It stops it itself.**
+  `ExportDistribution` calls `_ConversionBegin`, which calls
+  `_TerminateInstanceInternal` with force — for tar and vhd alike, WSL 1 and
+  2. Every shell, editor server and dev server in that distribution dies. The
+  distribution is locked ("Exporting") until it finishes.
+- The tar is made by `bsdtar` in WSL's own system distribution, against the
+  distribution's disk mounted for the purpose: `-c --one-file-system --xattrs
+  --numeric-owner`. So xattrs and numeric ownership **are** kept, hard links
+  are kept (bsdtar's default), and sparse files are expanded. The
+  distribution's own init does not run.
+- WSL 1 uses a different bsdtar with `--xattrs` and no `--numeric-owner`.
+- `--format vhd` copies the whole vhdx byte for byte, after the same forced
+  stop. Its size is the vhdx's size, not the data's.
+- Streaming to stdout works for every format by the source; in practice with
+  `vhd` — UNVERIFIED.
+
+**Speed and size** — UNVERIFIED, nobody publishes numbers. The tar is about the
+size of the files in the distribution; a development Ubuntu with toolchains
+and a few checkouts is typically 10–40 GB. The path is a tar inside a VM
+relayed over a socket; expect about what a volume copy does here (hundreds of
+MB/s on NVMe), so **minutes, not seconds**, with the distribution down
+throughout.
+
+**Deduplication between daily exports.** A tar stream again, so section 4.2
+applies directly: unchanged regions cost nothing, each changed region costs
+one chunk, and a distribution that has had `apt upgrade` or a build run in it
+has changes scattered everywhere. With the 128K splitter policy this is good;
+with the repository default it would re-upload a large fraction every day.
+UNVERIFIED on a real export — the measurement in 4.2 is of a volume tar, and
+bsdtar's ordering of a whole root filesystem may behave differently.
+
+**Why not copy `ext4.vhdx`.** It needs the distribution *and* the VM off; a
+live vhdx is locked or inconsistent. It is the size of the disk, not the data.
+And ext4 scatters small metadata writes (journal, bitmaps, inode tables)
+across the image, which is the worst case for the chunk-per-change arithmetic
+above. It restores fastest (`--import-in-place`), which is its only merit.
+
+**The two lighter alternatives**, for people who do not want a distribution
+killed every night:
+
+- **`tar` inside the distribution**, streamed out: `wsl.exe -d <Distro> -u
+  root -e tar --numeric-owner --xattrs --one-file-system -C / -cf - <paths>`.
+  Does not terminate anything (it *starts* the distribution if it is stopped).
+  Keeps ownership, modes, xattrs, hard links. Live, so not point-in-time. Note
+  `-e`, not `--`: after `--` wsl.exe hands the rest to the login shell, which
+  expands `$` and quotes (**Read**, a comment in Kiri's `wslsync.rs`). With
+  `<paths>` = `.` this is a whole-system backup without the downtime;
+  restorable with `--import` like an export. UNVERIFIED: not run here.
+- **Folders through `\\wsl.localhost\<Distro>\…`** as an ordinary folder job.
+  9P: slow on many small files, and Windows sees no owners or modes. The
+  result is a copy of documents, **not** something a system can be restored
+  from. Fine for `~/projects`; the UI must not call it a WSL backup.
+
+**Recommended.** Default mode **"Full export"**: `wsl --export … --format tar`
+to the staging folder, with the pre-flight and the warning it deserves — "this
+closes everything running in <name> for the duration" — and a per-job choice
+of what to do when it is running: *skip this run* (default for scheduled
+runs), or *export anyway*. Advanced mode **"Live archive"**: tar from inside,
+no downtime, whole system or chosen folders. Folders over 9P stay a folder
+job.
+
+Staging for a full export is the size of the distribution, which is the one
+place streaming into kopia's stdin (4.1 (b)) earns its complexity: there is
+nothing to keep stopped once the export has begun, and 40 GB of free disk is a
+lot to ask. Milestone 5 should start with staging and add streaming as the
+low-disk option.
+
+### 6.4 Restore
+
+`wsl.exe --import <NewName> <InstallDir> <File|-> [--version 2] [--vhd]`, and
+`wsl.exe --import-in-place <NewName> <File.vhdx>`. **Read** from `--help` here.
+Import auto-detects gzip and xz; a name in use is refused
+(`ERROR_ALREADY_EXISTS`); the tar must contain `/etc` or `/bin/sh` (≥ 2.5.7).
+
+**As new** (default): import under a new name into a new folder
+(`%LOCALAPPDATA%\superbackup\wsl\<name>` unless the user picks one). Touches
+nothing.
+
+**Replace**: `--unregister` the existing distribution, then import under the
+old name. **Unregister deletes the vhdx** (**Read**: `DeleteFileW` on the
+disk). There is no undo. So: the strongest confirmation the GUI has — typing
+the distribution's name — and a **safety export of the current one first**, by
+default, into the same repository, before anything is unregistered. If the
+import then fails, the safety export is what the error message points at.
+
+**The default user.** An import always comes back with root as the default
+user: the registration is created with uid 0, and the registry's `DefaultUid`
+is not in a tar (**Read**). Three cases:
+
+1. `/etc/wsl.conf` in the tar has `[user] default=<name>` — WSL applies it at
+   every start. Nothing to do.
+2. WSL ≥ 2.4.4: `wsl.exe --manage <Distro> --set-default-user <name>`. It
+   starts the distribution, resolves the name with `id -u`, writes the
+   registry, and stops it again (**Read**).
+3. Older: append the `[user]` section to `/etc/wsl.conf` inside the imported
+   distribution.
+
+The backup records the old `DefaultUid` from the registry and resolves it to a
+name at backup time when the distribution is running (`getent passwd <uid>`);
+when it is not, the uid is recorded and the name is resolved after import.
+
+**systemd distributions.** Nothing special: `[boot] systemd=true` is in
+`/etc/wsl.conf` and travels with the tar. The forced stop before an export is
+a clean `systemctl poweroff` from 2.6.2 on (**Read**), and a hard stop before
+— UNVERIFIED.
+
+**A restored distribution is not a clone of the registration.** Its Start-menu
+shortcut, Windows Terminal profile, `Flags` and the first-run experience are
+not restored. `--import` does not re-run the distribution's OOBE (**Read**),
+which is what you want from a backup.
+
+### 6.5 Name validation
+
+A distribution name reaches a command line, so it is held to WSL's own rule —
+`^[a-zA-Z0-9._-]{1,255}$` (**Read**, `s_ValidateDistroName`) — minus a leading
+dash, minus `.` and `..`, minus the reserved name `Legacy`. Anything else is
+refused before an argv is built. Names are passed as separate arguments to
+`CreateProcess`, never through a shell.
+
+### 6.6 Version capabilities
+
+| Capability | Since |
+|---|---|
+| `--export`, `--import`, tar | every version, including the inbox one |
+| `--vhd` on import and export; `--import-in-place` | 0.58 |
+| `WSL_UTF8=1` | 0.64 |
+| `--manage <d> --set-sparse` | 2.0.0 |
+| `--manage <d> --move` | 2.3.11 |
+| `--export --format tar.gz`, `--manage <d> --set-default-user` | 2.4.4 |
+| `--export --format tar.xz`, `--manage <d> --resize` | 2.5.1 |
+
+From release notes. The inbox `wsl.exe` has no `--version` at all; failing to
+parse one is treated as "inbox, assume the minimum".
+
+---
+
+## 7. Terminal
+
+The terminal panel spawns a local process in a ConPTY (a PTY elsewhere). So
+"open terminal" needs no new transport: it is a local process whose job is to
+attach to the container.
+
+**Container:**
+
+```
+docker --context <ctx> exec -it <container id> sh -c "command -v bash >/dev/null 2>&1 && exec bash; exec sh"
+```
+
+- One exec, not two probes. `sh` picks bash when the image has it and falls
+  back to itself — the same trick Kiri's own "open terminal" uses (**Read**,
+  `kiri-win/src/detail.rs`). An image with no shell at all (distroless) fails
+  with the engine's own message in the terminal, which is the right place for
+  it; the GUI can additionally grey the button when an exec probe says so.
+- `--context <name>` when the engine was found through a context; otherwise
+  `--host <endpoint>`. The container is addressed by **id**, validated as
+  12–64 hex digits, so nothing user-typed is on the command line.
+- Windows containers (`Ostype: windows` from `/_ping`): `cmd.exe` instead of
+  the `sh -c` tail. UNVERIFIED — no Windows engine here.
+- It needs the `docker` CLI. If `which docker` finds none, "open terminal" is
+  disabled with a reason. Doing the exec over the API (an HTTP upgrade to a
+  raw stream, resize calls) is possible later and removes the dependency; it
+  is not worth it for v1.
+
+**WSL:** `wsl.exe -d <name> --cd ~` (optionally `-u <user>`), name validated as
+in 6.5.
+
+**What the terminal engineers need to expose:** one entry point that opens a
+tab from a ready-made command instead of a shell profile —
+
+```rust
+pub struct TerminalCommand { pub program: OsString, pub args: Vec<OsString>, pub title: String }
+```
+
+— spawned directly, **no shell in between**, in the PTY, with the tab titled
+`title` and closed (or marked "exited") when the process ends.
+
+**What this module provides:** `containers::term::container_shell(..)` and
+`containers::term::wsl_shell(..)`, which validate their inputs and return
+exactly that (`program`, `args`, `title`), or an error a person can read. They
+build an argv, never a command string.
+
+---
+
+## 8. Integration plan
+
+For the files this branch does not touch.
+
+### 8.1 `model.rs`
+
+`JobContent` is a `Copy` enum of unit variants, and a lot of code matches on
+it. Keep it that way: add two unit variants and put the details beside them on
+`Job`, optional and defaulted, so existing configs load unchanged.
+
+```rust
+pub enum JobContent { Files, Keys, Vault, Containers, Wsl }
+
+pub struct Job {
+    // …
+    #[serde(default)] pub containers: Option<ContainerSource>,
+    #[serde(default)] pub wsl: Option<WslSource>,
+}
+
+pub struct ContainerSource {
+    pub engine: EngineRef,                 // { endpoint: String, context: Option<String>, label: String }
+    pub select: Vec<ContainerSelector>,    // Name(String) | ComposeProject(String) | Label(String) | All
+    pub images: ImageMode,                 // Full | ReferenceOnly | None
+    pub volumes: VolumeMode,               // All | Only(Vec<String>) | None
+    pub extra_volumes: Vec<String>,        // volumes with no selected container
+    pub consistency: Consistency,          // Stop | Pause | Live
+    pub always_stop_databases: bool,       // default true
+    pub grouping: Grouping,                // SharedVolumes (default) | ComposeProject
+    pub stop_timeout_secs: u32,            // default 30; a container's own StopTimeout wins
+    pub include_compose_files: bool,
+    pub overrides: BTreeMap<String, ContainerOverride>,   // per container name:
+                                           // image, volumes, consistency — each optional
+}
+
+pub struct WslSource {
+    pub distro: String,
+    pub mode: WslMode,                     // FullExport | LiveArchive { paths: Vec<String> }
+    pub when_running: WhenRunning,         // Skip | ExportAnyway
+}
+```
+
+Selectors are by **name**, not id: ids change on every `compose up`. A
+selector that matches nothing at run time is a warning on the run, and a run
+whose selection is entirely empty is a failure ("none of the containers this
+job backs up exist any more"), never a silent empty snapshot.
+
+`containers::plan` already defines `ImageMode`, `VolumeMode` and `Consistency`
+with serde; `model.rs` should re-export those rather than declare twins.
+
+### 8.2 Executor phases
+
+A containers job is a prepared job (`JobContent::is_prepared`), so it enters
+through `Runner::stage_content`. The provider's `stage` for it does:
+
+1. **Preflight.** Connect; list; resolve selectors; `plan::plan_backup`; check
+   staging space; refuse a mirror destination (8.6).
+2. **Record.** Inspect documents, networks, compose files → staging.
+3. **Export images.** Running containers are untouched so far.
+4. **Quiesce.** For each target in plan order: journal, then stop/pause.
+5. **Copy volumes.** Helper per volume → `volumes/<key>.tar`.
+6. **Resume.** Start/unpause in plan order; clear the journal. **Runs even
+   when 4 or 5 failed or the run was cancelled.**
+7. **Write `manifest.json`.**
+
+and then returns to the runner, which snapshots the folder to each destination
+with containers already running again.
+
+Three things the runner needs that it does not have:
+
+- a **stable source identity** for the staged folder. Today the staging path
+  contains the run id, so every run is a new kopia source with no history.
+  Either stage at `staging/containers-<job id>/`, or pass `--override-source`
+  (**Measured**: works, and policies follow it). The second is cleaner and
+  would fix the same latent issue for the keys and vault jobs.
+- the **splitter policy**: `KopiaDriver::set_source_policy(source,
+  splitter, compression)` → `kopia policy set <source> --splitter=… --compression=none`,
+  applied before the first snapshot of that source.
+- **cancellation that still resumes.** A cancel during phase 4 or 5 must run
+  phase 6 before the run reports cancelled.
+
+Phase names are reported as progress (8.4).
+
+### 8.3 IPC
+
+All replies are JSON; none carries environment values, command lines beyond a
+truncated display string, or log content outside `containers.logs`.
+
+| Request | Params | Reply |
+|---|---|---|
+| `containers.engines` | — | `[{ endpoint, context?, label, source, status: ok\|unreachable\|unsupported, reason?, version?, api_version?, os?, arch? }]` |
+| `containers.list` | `engine` | `{ containers: [{ id, name, image, image_id, state, status, created, ports: [..], project?, service?, mounts: [{kind, name?, destination, rw}], database?: kind }], projects: [{ name, working_dir?, services: [..], container_ids: [..] }] }` |
+| `containers.inspect` | `engine`, `id` | the summary above plus networks, restart policy, labels' *keys*, env var *names* |
+| `containers.volumes` | `engine` | `[{ name, driver, size?, used_by: [names], labels }]` |
+| `containers.images` | `engine` | `[{ id, refs, size, shared_size?, pullable: bool, used_by: [names] }]` |
+| `containers.sizes` | `engine` | the `/system/df` numbers; slow, so separate and cached |
+| `containers.start` / `.stop` / `.restart` / `.pause` / `.unpause` | `engine`, `id`, `timeout_secs?` | `{ state }` |
+| `containers.logs` | `engine`, `id`, `tail`, `follow` | a stream of `{ stream: stdout\|stderr, line, time? }` events until closed |
+| `containers.terminal` | `engine`, `id` | `{ program, args, title }` for the terminal panel |
+| `containers.backup_plan` | a `ContainerSource` | `{ steps: [..], quiesce: [{ container, action, order }], staging_bytes, repository_bytes_estimate, downtime_estimate_secs, warnings: [..] }` |
+| `containers.restore_plan` | `snapshot`, options | `{ steps: [..], conflicts: [..], destructive: bool }` |
+| `wsl.list` | — | `[{ name, state, version, default: bool, kind: user\|engine, flavor?, os_version?, disk_path?, disk_bytes?, default_uid? }]` |
+| `wsl.terminal` | `name` | `{ program, args, title }` |
+| `wsl.capabilities` | — | `{ version?, export_formats: [..], set_default_user: bool, utf8: bool }` |
+
+Start/stop from the GUI are the user's own action on their own container and
+go straight through; they are **not** journalled (the journal is only for
+stops the *backup* made).
+
+### 8.4 Events
+
+- `containers.changed { engine }` — coalesced from the engine's `/events`
+  stream (**Measured** shape: `{Type, Action, Actor:{ID, Attributes}, time,
+  timeNano}` as JSON lines), at most once per 500 ms; the GUI re-lists. Kiri's
+  own UI does this plus a 30 s re-list as a safety net (**Read**); do the same.
+  A subscription is only held while a window showing containers is open.
+- `job.phase { run, phase, detail }` for `preflight`, `images`, `quiesce`,
+  `volumes`, `resume`, with byte progress for the two copying phases.
+- `containers.resumed { container, reason: after_backup\|after_failure\|recovered_on_start }`
+  and `containers.left_stopped { container, error }` — the second is an
+  attention-level notification.
+
+### 8.5 Doctor
+
+- Docker engine: which endpoints were found, which answer, API version, and
+  why any were refused.
+- Docker CLI present (needed for terminals and compose restore).
+- Running as a service account that cannot see the user's engine or WSL (1.5).
+- WSL: version, and whether `--format` / `--set-default-user` exist.
+- Journal: empty, or "N containers were left stopped by a run that did not
+  finish" with a fix action.
+- Kopia: `policy set --splitter` available.
+
+### 8.6 Privacy and compliance documents
+
+`docs/compliance/PRIVACY.md` lists every endpoint the binary talks to. Add,
+under local endpoints:
+
+- the Docker Engine socket or pipe the user selected — local IPC, no network;
+- `wsl.exe`, as a child process;
+- registry *reads* under `HKCU\…\Lxss`.
+
+and say that container backups never contact a registry themselves: a
+reference-only restore asks the *engine* to pull.
+
+Two things belong in "what is readable at your destination":
+
+- A container backup includes `inspect.json`, which contains the container's
+  environment variables, and may include `.env` files. In an encrypted
+  repository that is fine. **A folder-mirror destination is not encrypted**,
+  so a containers job must refuse a mirror destination outright, at
+  validation time — not warn.
+- Volume contents are whatever the application stored.
+
+`docs/compliance/THIRD_PARTY.md`: add `hyper`, `hyper-util`,
+`http-body-util`, `bytes` to "notable direct dependencies" (already present
+transitively; MIT). No Kiri code was copied — its source was read to learn how
+its engine behaves, and the one idea taken from it (letting `sh` choose bash)
+is a one-line shell idiom — so there is nothing to attribute. Regenerate the
+SBOM (1.4).
+
+`THREAT_MODEL.md`: the engine socket is root-equivalent on the engine's host.
+superbackup already runs as the user who owns it, so this grants nothing new,
+but the daemon now *uses* it: an IPC client that can call `containers.stop`
+can stop the user's containers. Those requests need the same authentication
+tier as starting a job, not the read-only tier.
+
+### 8.7 What the UX should surface
+
+- **Before a backup:** how much staging disk it needs and whether it is there;
+  which containers will stop and for roughly how long; every warning from the
+  plan (shared volumes, bind mounts not included, large writable layers,
+  images forced to full copy).
+- **Estimates.** Downtime ≈ stop time (up to the timeout per container that
+  ignores SIGTERM, otherwise about a second) + volume bytes ÷ local copy speed
+  + a few seconds to start. **Measured here:** 412 MB of volume to local disk
+  in 1.0 s (NVMe), so the 3.3 GB of volumes on this machine is on the order of
+  ten seconds. Assume 100–150 MB/s on an ordinary SSD under load when
+  estimating; show a range, not a number.
+- **Sizes on this machine**, as a realistic dev box: 9 containers, 14 volumes
+  totalling about 3.4 GB (largest 1.1 GB), 11 images with 3.8 GB of unique
+  layers. A first full backup stages roughly 8 GB and uploads about 7; a
+  nightly one after that uploads megabytes unless images were rebuilt.
+
+**The three questions, answered plainly.**
+
+1. *Can a volume be copied while its container runs?* Yes — the copy works
+   whether the container is running, paused or stopped (**Measured**). What
+   you give up is consistency: a file being written during the copy may be
+   torn. Default is a brief stop; "pause" and "live" are options.
+2. *Must a WSL distribution be stopped to export it?* You do not have to stop
+   it — `wsl --export` **stops it for you**, forcibly, and everything running
+   in it ends (**Read** from WSL's source; not run here). A full export always
+   means downtime for that distribution. The live alternative is a tar taken
+   from inside it.
+3. *How big and how slow?* Containers: seconds to a couple of minutes of
+   downtime, single-digit gigabytes of temporary disk, on a typical dev box. A
+   WSL distribution: its whole used size in temporary disk (commonly 10–40
+   GB) and minutes of downtime per export — UNVERIFIED, estimated.
+
+### 8.8 Milestones
+
+1. **Core module** — this branch. Discovery, client, planner, manifest,
+   journal, WSL parsing and argv builders, terminal argv. No wiring.
+2. **Read-only wiring.** `containers.engines/list/inspect/volumes/images`,
+   `wsl.list`, the events subscription, doctor checks, the two list screens,
+   and start/stop/restart/logs. "Open terminal" once the terminal panel has
+   its open-with-argv entry point. Nothing here can lose data.
+3. **Backup.** `model.rs` additions, the `ContentProvider` for containers,
+   the journal recovery call at daemon start, stable source identity and
+   splitter policy in the kopia driver, `containers.backup_plan`, the
+   mirror-destination refusal, PRIVACY/THREAT_MODEL updates, SBOM.
+4. **Restore, as new.** Volumes, images, containers, networks;
+   `containers.restore_plan`; partial restores. Then "replace", behind the
+   strong confirmation and a safety backup.
+5. **WSL backup and restore.** Full export with staging; import as new; the
+   default-user fix-up; replace with the safety export. Then live archive, and
+   streaming into kopia for machines without the disk.
+6. **Refinements.** Compose restore through the CLI; database dump hooks;
+   health-aware start ordering; writable-layer capture; an exact (GNU tar)
+   volume mode; TLS contexts.
+
+---
+
+## 9. Answers to the design's assumptions
+
+The UX design (`design/redesign/sections/SECTIONS_SPEC.md`, §19.1–19.2) lists
+what it assumed about Docker and WSL. Each gets a verdict here: **CONFIRMED**,
+**WRONG** (with what is true), **PARTLY**, or **UNVERIFIED**. Numbers follow
+that document.
+
+### 9.1 Its fifteen assumptions (§19.1)
+
+| # | Assumption | Verdict |
+|---|---|---|
+| 1 | A named volume can be read while its container runs, through a read-only mount into a short-lived helper; the copy is only crash-consistent; hence Stop / Pause / Copy while it runs | **CONFIRMED on Kiri** (Measured, 2.3: identical bytes from a running, paused and stopped owner and from a never-started read-only helper). One refinement: the helper is never *started*, so it runs no code and needs no particular image. "Crash-consistent" is right for Pause; for a live copy it is weaker than that — files can be torn. Other engines: UNVERIFIED, see 9.2 q1 |
+| 2 | Pause stops writes but does not flush application buffers; may be unavailable on some engines | **CONFIRMED.** Kiri's pause is a real cgroup-v2 freeze (Read) and the archive works on a paused container (Measured). The planner takes "can pause" per engine and falls back to Stop with a warning. Rootless-cgroup-v1 and Windows containers lacking it: UNVERIFIED |
+| 3 | Stop and start by API are reliable; Compose order can be reproduced | **CONFIRMED**, with one trap. Order comes from the `com.docker.compose.depends_on` label (Measured: present, `service:condition:restart`), so no compose file is needed. Stop/start are idempotent: `304` when already in that state (Measured). **The trap:** a `--rm` container is deleted when stopped and cannot be started again — the planner pauses those instead (3.1) |
+| 4 | A container stopped by a run is always restarted, even if superbackup dies | **CONFIRMED as a design, built in this branch**: the journal (3.6) is written and fsynced *before* each stop, and `recover()` on the next daemon start returns what to resume. What it cannot cover: the daemon never starting again (uninstalled, machine off), or the engine being down at recovery — the entry is kept and retried, and the Dashboard alert the design describes ("left stopped by a failed backup" with a `Start` button) is still needed for those. Keep the alert; the promise in the banner holds |
+| 5 | A WSL 2 distribution must be stopped for a consistent whole export; exporting a running one terminates it or is inconsistent | **CONFIRMED, and stronger:** `wsl --export` **force-terminates the distribution itself**, for tar and vhd, WSL 1 and 2 (Read from WSL 2.6.3 source, 6.3; not executed). There is no "live whole export". The amber note stays; "it will be stopped" is literally what WSL does |
+| 6 | Export runs at 60–80 MB/s; export size is close to "used inside", not the vhdx size | Size: **CONFIRMED** (Read: the tar is bsdtar over the mounted filesystem; `--format vhd` is the whole vhdx). Speed: **UNVERIFIED** — no export was run and nothing published gives a number. 60–80 MB/s is a reasonable conservative first guess; replace it with the measured rate after the first run, as the design already intends |
+| 7 | Exports and full image copies go through a staging folder; staging needs room for the largest item; a restore needs staging + imported size at once | **CONFIRMED as the v1 design, and a little worse than assumed.** Streaming into kopia *works* (Measured: `snapshot create --stdin-file`), but staging is still the right default — see 9.2 q2 for why. **Correction:** staging needs room for **everything one run stages together**, not the largest item: a containers job stages all its volumes and full images, then snapshots the folder once. (A WSL job with several distributions can export, snapshot and delete one at a time, so there "largest item" is right.) Restore: confirmed, both exist at once |
+| 8 | Weekly tar exports deduplicate well | **WRONG with kopia's defaults, CONFIRMED with one policy change.** Measured (4.2): 62 small edits to a 412 MB volume tar cost **257.6 MB (62 %)** under the repository's default 4 MiB splitter, and **10.3 MB (2.5 %)** with a `DYNAMIC-128K-BUZHASH` splitter set by policy on that source alone. With the policy, "later runs upload only what changed" is true to within a few percent. Measured on a volume tar; a real distribution export is UNVERIFIED. Tar vs VHD: 9.2 q3 |
+| 9 | `wsl --import` resets the default user to root; `[user] default=` in `/etc/wsl.conf` restores it | **CONFIRMED** (Read: import registers with uid 0; `wsl.conf` is applied at every start). `wsl --manage <d> --set-default-user` exists from 2.4.4 and is the cleaner fix where available; writing `wsl.conf` works everywhere. If the tar already has the `[user]` section, nothing needs doing |
+| 10 | A whole-distribution snapshot can be browsed for single files | **WRONG as stored.** The export is one tar file in the snapshot; kopia cannot look inside it. What is possible: an index written beside the tar at backup time (4.3) makes *browsing* instant, but *extracting* one file means streaming the tar out of the repository up to that file — for a 31 GB export on a cloud destination, most of a full download. Recommendation: keep "Copy single files out of it" only with the honest cost in its body ("downloads the export first"), or drop it for whole-distribution snapshots and point at a folders job, which is the same trade the design already describes. The same applies to files inside a volume, where it matters less because volumes are small |
+| 11 | Utility distributions can be recognised by name | **CONFIRMED** for `docker-desktop*`, `kiri`, `rancher-desktop*`, `podman-machine-*` (6.2), with two additions: Kiri can live inside an ordinary `Ubuntu*` distribution (recognisable from `KiriWslDistro` on its containers), and Kiri's *machines* (`kiri machine create dev`) are ordinary user distributions with user data — they must **not** be hidden. The per-distribution `Treat as managed` switch is worth having |
+| 12 | An image without `RepoDigests` was built locally | **CONFIRMED in the direction that matters.** Measured: the 2 of 11 images here with no digest are the two built by compose. The reverse does not hold — an image pulled and then *loaded* from a tar also has none — but "kept in full" is the right outcome for both |
+| 13 | Volume sizes are obtainable in a second or two without walking them | **PARTLY.** `GET /system/df` gives every volume's size in one call: **2.7 s** here (Measured). But on Kiri it wakes the engine VM and may take up to 120 s (Read), volume *inspect* has no size at all, and driver-backed volumes report `-1`. Show `…`, fetch once, cache, and say "at least" when any is unknown — as the design already allows |
+| 14 | Compose projects are discoverable from labels, with config paths readable from Windows even when started inside WSL | **CONFIRMED** for projects started from Windows (Measured: `working_dir` and `config_files` are Windows paths). **UNVERIFIED** for projects started inside a distribution: the labels then hold Linux paths and do not say which distribution (2.7). `\\wsl.localhost\<distro>\…` works when the distribution can be identified. **And a project that is fully down cannot be discovered from containers**: `compose down` removes them. Its *name* survives on its volumes and networks (Measured: 4 volumes and 1 network here carry `com.docker.compose.project`), but not its files or working directory. `compose stop` leaves the containers and everything stays discoverable |
+| 15 | Restoring a volume is writing files into a fresh volume through a helper, preserving owners and modes | **CONFIRMED** (Measured, 5.1): owners, modes, mtimes, symlinks survive. On Kiri, device nodes and FIFOs come back as empty files, hard links as separate files, xattrs not at all (2.3) |
+
+### 9.2 Its twelve questions (§19.2)
+
+**1. Which consistency modes work on which engine?**
+
+| Engine | Stop | Pause | Copy while it runs |
+|---|---|---|---|
+| Kiri 0.3.2 | yes — Measured | yes — Measured | yes — Measured |
+| Docker Desktop, dockerd on Linux, Rancher Desktop (dockerd) | yes | yes | yes — all UNVERIFIED here; these are long-standing Docker behaviours |
+| dockerd rootless | yes | only with cgroup v2 — UNVERIFIED | yes — UNVERIFIED |
+| Podman (compat socket) | yes — UNVERIFIED | rootless needs cgroup v2 — UNVERIFIED | UNVERIFIED: whether its archive call reads volumes of a never-started container is the thing to test first |
+| Windows containers | not supported in v1 | no | no |
+
+The planner hides nothing itself; it reports per engine whether pause is
+available, and the sheet should hide the option on that.
+
+**2. Can a volume and a `wsl --export` be streamed into kopia?** Plainly: **yes,
+it works, and staging is still the right default for containers.** Measured:
+`docker cp … - | kopia snapshot create <virtual path> --stdin-file volume.tar`
+produced a restorable snapshot at about 250 MB/s. Three reasons not to build
+on it first: the containers stay stopped for the whole *upload* instead of a
+local copy; each stream is its own snapshot, so one backup becomes several
+that retention can separate; and with the small splitter that makes tars
+deduplicate, stdin was eight times slower than a file (33.6 s against 4.1 s
+for 412 MB). For **WSL** the balance is different — nothing is waiting to be
+restarted once an export has begun, and 30 GB of free disk is a lot to ask —
+so streaming is worth adding there as the low-disk mode (milestone 5). The
+Staging card stays; its text should say "room for everything one backup
+stages", and it could later grow a "stream instead when there is not enough
+room" switch for WSL.
+
+**3. Tar or VHD for WSL exports?** **Tar.** Not measured (no export was run),
+but the reasoning is not close: a vhdx is the size of the disk rather than the
+data, ext4 scatters small metadata writes across it (the worst case for
+chunk-per-change deduplication), and both formats stop the distribution
+anyway. VHD's one merit is the fastest restore (`--import-in-place`, no
+unpacking). Offer tar only.
+
+**4. What can the daemon guarantee about restarting what it stopped?** See
+assumption 4. For distributions: an export leaves the distribution *stopped*
+and "starting it again" only boots it — the terminals and servers that were
+running are gone and are not brought back. The promise for WSL is "it is
+started again", not "it is as it was".
+
+**5. How long does `docker stop` take; is 30 s right; per container?** A
+well-behaved container stops in about a second; one whose PID 1 ignores
+SIGTERM takes the full timeout and is then **killed** (Measured: `t=2` → 2.1
+s). 30 s is a sensible default — more generous than Docker's own 10. Yes, per
+container: honour `StopTimeout` when the container has one (that is compose's
+`stop_grace_period`), and the stop *signal* is honoured by the engine without
+our help. **One wording in the design is wrong:** "after that it is left
+running and the run reports it" — the engine has no such operation. After the
+timeout the container is killed, like `docker stop`. Suggested wording: "If it
+has not stopped after 30 s it is stopped forcibly, as `docker stop` does."
+
+**6. Database dumps as a fourth mode?** Yes, later (milestone 6). The detection
+table ships now and already drives "always stop known databases"; recipes
+exist for Postgres, MySQL, MariaDB, MongoDB and Redis and have not been run
+(3.4). A fourth card shown only for those images is the right shape.
+
+**7. Does anything need administrator rights?** **No**, with caveats. Measured:
+every engine call in this document — list, stop, pause, archive, create,
+remove, image save and load — and every WSL read ran from a non-elevated
+process. Kiri's pipe grants the current user (Read). Docker Desktop's pipe
+needs membership of `docker-users`, which its installer arranges — UNVERIFIED.
+`wsl --export`, `--import`, `--unregister` act on the user's own registrations
+under `HKCU` and need no elevation — UNVERIFIED by execution. The one thing
+that does not work is the *opposite* of elevation: a LocalSystem service
+cannot see the user's distributions or contexts (1.5).
+
+**8. What identifies "the same container" across recreations?** Not the id —
+it changes on every `compose up`. For a Compose container: **project +
+service + container number**. Otherwise: **name**. Both within an engine. The
+manifest stores id, name, project, service and number for every container, and
+exposes one stable key built that way, which is what *Last backed up* and
+snapshot history should join on. The design's assumption is right.
+
+**9. Is the context name enough to identify an engine in a job?** **No — store
+the endpoint.** A context name is an entry in one account's `~/.docker`, it
+can be re-pointed, and the daemon may run as an account that has no such file.
+The job stores the endpoint and keeps the context name beside it for display
+and for `docker --context` in terminals. An engine *id* does not help: Kiri's
+`/info` reports the constant `"kiri"` (Read). "Follow the docker command's
+current context" is fine as a GUI setting for what the *screens* show; a job
+must not follow it.
+
+**10. Can superbackup start an engine, and how does it know whose a context
+is?** Ownership is inferable three ways, all cheap: the endpoint
+(`//./pipe/kiri`, `dockerDesktopLinuxEngine`), the context's name and
+description (`"Kiri (WSL2)"`, `"Docker Desktop"` — Measured), and, when it is
+running, `/version`'s `Platform.Name` (`"Kiri"` — Measured). The core module
+classifies engines this way. Starting one means launching that product's own
+program — `kiri start` exists (Read, Kiri's README); Docker Desktop has its
+executable and, in recent versions, `docker desktop start` — UNVERIFIED, and
+not attempted. Feasible for the two known products; "Start it, then try
+again" for the rest is the right fallback.
+
+**11. Windows containers?** **Not supported in v1**, as assumed. They are
+detectable (`Ostype: windows` on `/_ping`; `Platform` on a container) and the
+planner excludes them with a reason the list can show.
+
+**12. Can a container be recreated faithfully from `docker inspect`?** Closely,
+not perfectly. Recreated: image, command, entrypoint, environment, working
+directory, user, labels, ports, mounts, restart policy, networks with aliases
+and static addresses, capabilities, privileged, resource limits, ulimits,
+sysctls, devices, device requests (GPUs), healthcheck (it is in
+`Config.Healthcheck` when the container overrides the image's), log driver,
+stop signal and timeout. **Lost or different:**
+
+- the **id**, so anything that referred to it by id;
+- the **writable layer** — files changed outside volumes (2.8);
+- **logs** and exit history;
+- **anonymous volumes** get new names unless captured and remapped;
+- IP and MAC addresses unless they were fixed;
+- **Swarm secrets and configs** — not ordinary container state at all; compose
+  `secrets:` on a plain engine are just bind mounts and are recorded as such;
+- a `container:<id>` network or PID mode must be rewritten to the new id;
+- environment values that came from the *host* when the container was made
+  are kept as the values they had, which is what you want from a backup but
+  not the same as re-running compose.
+
+For a Compose service the faithful way is not inspect at all: restore the
+files and volumes and let `docker compose up` create it (5.1). Inspect-based
+recreation is for containers that have no compose file.
+
+### 9.3 Two things the design could not have known
+
+- **"Space on the engine" (§8.4) cannot be checked.** The Engine API has no
+  free-space figure for the engine's disk. Short of running `df` in a helper
+  — which would be the only place this feature runs code in a container — the
+  check has to be dropped, or reduced to the host drive that holds the
+  engine's virtual disk on WSL-based engines.
+- **A containers job must refuse a folder-mirror destination** (8.6). The
+  mirror is not encrypted, and `inspect.json` holds every environment variable
+  of the container. The "Send it to" list should show mirror destinations
+  disabled, with that reason.
+
+---
+
+## 10. Everything UNVERIFIED
+
+Collected, so none of it is mistaken for fact.
+
+1. Behaviour of real **dockerd**, Docker Desktop, Podman, Colima, OrbStack and
+   Rancher Desktop on every point measured against Kiri: archive on a stopped
+   or never-started container, archive fidelity (hard links, xattrs), image
+   save format and whether layers are compressed, image id surviving
+   save/load, `304`/`409` status codes, events shape.
+2. The socket and pipe paths of every engine other than Kiri and Docker
+   Desktop's context entry (table in 1.1).
+3. The DACLs of `docker_engine` and `dockerDesktopLinuxEngine`, and so whether
+   a LocalSystem service can open them.
+4. Podman's reported API version and whether its compat API implements the
+   archive calls on a never-started container.
+5. Windows containers: `cmd.exe` as the shell; archive semantics.
+6. Docker Desktop's bind-mount path form (`/run/desktop/mnt/host/c/…`).
+7. Compose projects whose files live inside WSL (2.7): the lookup was designed
+   and not exercised.
+8. The database dump commands in 3.4: not run.
+9. The first kopia version with `policy set --splitter`; and why stdin
+   snapshots were eight times slower than file snapshots at 128K.
+10. Every `wsl --export` / `--import` / `--unregister` / `--manage` behaviour:
+    read from source and help text, never executed. In particular export
+    speed, export size, stdout with `--format vhd`, deduplication of real
+    exports from day to day, and whether a distribution can be started while
+    it is being exported.
+11. `tar` from inside a distribution as a whole-system backup: not run.
+12. The inbox (pre-Store) `wsl.exe`: its listing format, name rules and flags.
+13. The forced stop before export on WSL older than 2.6.2 (hard stop assumed).
+14. The state words of `wsl --list --verbose` in languages other than
+    English. The parser goes by shape and treats a word it does not know as
+    "might be running", so a translation costs a needless warning, not a
+    wrong backup.
+15. From building the client (`crates/core/src/containers`): the streamed
+    (chunked) `PUT …/archive` and `POST /images/load`, and helper creation
+    with `HostConfig.Binds`, on any engine but Kiri; building the
+    `superbackup/helper:1` image through the Rust client on a real engine
+    (the request was run by hand in section 2.3; the client's version of it
+    is tested against a pretend engine only, because the real-engine tests
+    create nothing that is not named `sbtest-…`); that an engine refuses to
+    delete a volume a stopped container refers to (assumed by the restore
+    planner, which blocks instead of trying); and the anonymous volume a
+    `VOLUME`-declaring image gives a never-started helper.
+
+## 11. Evidence log
+
+Throwaway resources created for this document, all labelled
+`superbackup.test=1`, all named `sbtest-19569632-…`, all removed by id:
+containers `-run`, `-helper`, `-put`, `-gen`, `-log`, `-scratch`; volumes
+`-vol`, `-vol2`, `-big`; image `-img:1`. Final `docker ps -a`, `docker volume
+ls` and `docker images` filtered on the label were empty.
+
+No existing container, volume, image or network was stopped, changed or
+removed. Read-only calls against the engine: `/_ping`, `/version`, `/info`,
+`/containers/json`, `/images/json`, `/volumes`, `/networks`, `/system/df`, and
+`GET /images/alpine/get`. WSL: `--version`, `--help`, `--list` and a registry
+read; nothing else.
+
+The client's own tests against the real engine
+(`crates/core/tests/containers_real_engine.rs`, all `#[ignore]`d) were run
+against Kiri and passed. Each run creates, under a fresh `sbtest-<random>`
+name and the same label, two volumes, three never-started helpers and one
+never-started bystander container (the volume round trip), or one container
+that is started, paused, resumed and stopped (the lifecycle test), and removes
+exactly those by id. The listings filtered on the label were empty afterwards,
+and the engine's containers (with their states), volumes and images were
+compared before and after and were identical.
+
+Kopia: the managed binary, run with a throwaway password against repositories
+under the session's temporary directory with their own `--config-file`,
+cache and log directories. No existing repository or config was opened.

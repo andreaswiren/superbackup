@@ -5396,6 +5396,8 @@ dependencies = [
  "hkdf",
  "hmac",
  "hostname",
+ "hyper",
+ "hyper-util",
  "interprocess",
  "keyring",
  "notify",
