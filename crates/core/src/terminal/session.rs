@@ -363,6 +363,11 @@ impl Session {
         lock(&self.shared.emulator).title().to_string()
     }
 
+    /// How many times the shell has rung the bell.
+    pub fn bells(&self) -> u64 {
+        lock(&self.shared.emulator).bells()
+    }
+
     pub fn modes(&self) -> Modes {
         lock(&self.shared.emulator).modes()
     }

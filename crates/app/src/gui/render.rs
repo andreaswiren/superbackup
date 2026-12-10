@@ -608,6 +608,59 @@ pub fn gallery() -> Vec<Shot> {
                 app.go(Route::Jobs);
             },
         },
+        // -- terminal dock. Every terminal here is a scripted one: see
+        // `gui::terminal::demo`.
+        Shot {
+            name: "40-terminal-dark",
+            size: [1100.0, 720.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                app.go(Route::Dashboard);
+                app.terminal.open_profile("wsl:Ubuntu", false);
+                app.terminal.open_profile("pwsh", false);
+            },
+        },
+        Shot {
+            name: "41-terminal-split-light",
+            size: [1100.0, 720.0],
+            dark: false,
+            setup: |app| {
+                app.go(Route::Jobs);
+                app.terminal.set_height(400.0);
+                app.terminal.open_profile("cmd", false);
+                app.terminal.open_profile("wsl:Ubuntu", false);
+            },
+            // Splitting needs to know how much room there is, which is known
+            // once the dock has been drawn.
+            refine: Some(|app| {
+                app.terminal.split(crate::gui::terminal::layout::Axis::SideBySide);
+                app.terminal.split(crate::gui::terminal::layout::Axis::Stacked);
+            }),
+        },
+        Shot {
+            name: "42-terminal-empty-dark",
+            size: [1100.0, 720.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                app.go(Route::Dashboard);
+                app.terminal.set_open(true);
+            },
+        },
+        Shot {
+            name: "43-terminal-maximised-dark",
+            size: [1100.0, 720.0],
+            dark: true,
+            setup: |app| {
+                app.go(Route::Dashboard);
+                app.terminal.open_profile("pwsh", false);
+                app.terminal.maximise(true);
+            },
+            refine: Some(|app| {
+                app.terminal.split(crate::gui::terminal::layout::Axis::SideBySide);
+            }),
+        },
     ]
 }
 

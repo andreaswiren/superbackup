@@ -64,6 +64,8 @@ pub struct App {
     pub toasts: Toasts,
     pub bridge: Bridge,
     pub screens: screens::Screens,
+    /// The terminal dock. See `gui::terminal`.
+    pub terminal: crate::gui::terminal::Panel,
     pub modal: Option<Modal>,
     /// The onboarding flow, when `config.json` did not exist.
     pub onboarding: Option<screens::onboarding::Onboarding>,
@@ -131,6 +133,8 @@ impl App {
         if !superbackup_core::config::is_initialised(&paths) {
             self.begin_onboarding();
         }
+        // -- terminal dock: its preferences, and leave to start real shells.
+        self.terminal.attach(&paths.data_dir);
         self.paths = Some(paths);
         self
     }
@@ -153,6 +157,7 @@ impl App {
             toasts: Toasts::default(),
             bridge: Bridge::spawn(daemon, ctx.clone()),
             screens: screens::Screens::default(),
+            terminal: crate::gui::terminal::Panel::default(),
             modal: None,
             onboarding: None,
             pending: None,
@@ -1600,13 +1605,23 @@ impl App {
             if self.modal_is_unlock() {
                 self.modal = None;
             }
+            // -- terminal dock: not drawn while locked, and told so.
+            self.terminal.vault_locked();
             self.show_locked(ctx);
             self.show_modal(ctx);
             self.schedule_repaint(ctx);
             return;
         }
 
-        self.handle_shortcuts(ctx);
+        // -- terminal dock: while a shell has the keyboard the window's own
+        // shortcuts stand down. `Ctrl+R` there is the shell's history search,
+        // not "run every job".
+        if self.modal.is_none() {
+            self.terminal.shortcuts(ctx);
+        }
+        if !self.terminal.captures_keyboard() {
+            self.handle_shortcuts(ctx);
+        }
 
         let t = self.tokens;
         egui::TopBottomPanel::bottom("sb-status")
@@ -1641,9 +1656,19 @@ impl App {
             )
             .show(ctx, |ui| self.rail(ui, narrow));
 
+        // -- terminal dock: under the content, beside the rail.
+        let terminal_fills = self.terminal.show(ctx, self.modal.is_none());
+        for notice in self.terminal.take_notices() {
+            self.toasts.info(notice);
+        }
+
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(t.bg_canvas).inner_margin(egui::Margin::ZERO))
             .show(ctx, |ui| {
+                // -- terminal dock: maximised, it has left the content no room.
+                if terminal_fills {
+                    return;
+                }
                 let full = ui.max_rect();
                 self.header(ui, narrow);
                 let pad = if narrow { size::CONTENT_PAD_NARROW } else { size::CONTENT_PAD };
@@ -2189,6 +2214,9 @@ impl App {
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                // -- terminal dock: its toggle, at the right-hand end.
+                self.terminal.status_toggle(ui);
+                widgets::vertical_rule(ui, 14.0);
                 if let Some(event) = self.data.events.first().cloned() {
                     let status = t.severity(event.severity);
                     let line = format!("{} {}", format::clock(event.at), event.message);

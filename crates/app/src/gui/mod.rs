@@ -36,6 +36,7 @@ pub mod nav;
 pub mod passkey;
 pub mod render;
 pub mod screens;
+pub mod terminal;
 pub mod theme;
 pub mod toasts;
 pub mod validation;

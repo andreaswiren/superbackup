@@ -363,9 +363,19 @@ struct Events {
     /// Lines that have left the top of the scrollback for good.
     dropped: u64,
     focus_events: bool,
+    /// How many times the program has rung the bell.
+    bells: u64,
 }
 
 impl vt100::Callbacks for Events {
+    fn audible_bell(&mut self, _: &mut vt100::Screen) {
+        self.bells += 1;
+    }
+
+    fn visual_bell(&mut self, _: &mut vt100::Screen) {
+        self.bells += 1;
+    }
+
     fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
         self.title = String::from_utf8_lossy(title)
             .chars()
@@ -475,6 +485,15 @@ impl Emulator {
 
     pub fn title(&self) -> &str {
         &self.parser.callbacks().title
+    }
+
+    /// How many times the program has rung the bell, ever.
+    ///
+    /// A count and not a flag, so that whoever shows it decides what
+    /// "since I last looked" means: there is no sound to make here, only a
+    /// tab to mark.
+    pub fn bells(&self) -> u64 {
+        self.parser.callbacks().bells
     }
 
     pub fn generation(&self) -> u64 {
@@ -814,6 +833,15 @@ mod tests {
 
     /// The Windows pseudoconsole asks where the cursor is before it will do
     /// anything, and what the terminal is before it will exit promptly.
+    #[test]
+    fn the_bell_is_counted_and_draws_nothing() {
+        let mut emulator = Emulator::new(Size { cols: 20, rows: 2 });
+        assert_eq!(emulator.bells(), 0);
+        emulator.process(b"done\x07\x07");
+        assert_eq!(emulator.bells(), 2);
+        assert_eq!(emulator.snapshot().row_text(0), "done");
+    }
+
     #[test]
     fn questions_from_the_program_are_answered() {
         let mut term = emulator(20, 5);
