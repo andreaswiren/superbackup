@@ -241,6 +241,8 @@ fn job_add(ctx: &mut Ctx, daemon: &Daemon, args: JobAddArgs) -> CliResult<Outcom
 
     let job = Job {
         content: superbackup_core::model::JobContent::Files,
+        containers: None,
+        wsl: None,
         // Replaced by the daemon; sent so the object is complete.
         id: Uuid::new_v4(),
         name: args.name.clone(),

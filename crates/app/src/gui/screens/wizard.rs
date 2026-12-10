@@ -198,6 +198,8 @@ impl WizardState {
 pub(crate) fn blank_job() -> Job {
     Job {
         content: superbackup_core::model::JobContent::Files,
+        containers: None,
+        wsl: None,
         id: Uuid::new_v4(),
         name: String::new(),
         project_id: None,
@@ -712,7 +714,10 @@ fn step_contents(ui: &mut Ui, state: &mut WizardState) {
     let (what, also) = match state.draft.content {
         JobContent::Vault => (copy::protected::VAULT_WHAT, Some(copy::protected::VAULT_ALSO)),
         JobContent::Keys => (copy::protected::KEYS_WHAT, None),
-        JobContent::Files => ("", None),
+        // The wizard only ever drafts the three kinds its templates offer. A
+        // containers or WSL job is made from the Containers and WSL sections,
+        // which this step knows nothing about, so it says nothing for them.
+        JobContent::Files | JobContent::Containers | JobContent::Wsl => ("", None),
     };
     widgets::paragraph_at(ui, what, Type::Small, t.text_secondary, 640.0);
     if let Some(also) = also {

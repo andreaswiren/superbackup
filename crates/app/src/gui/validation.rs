@@ -1135,6 +1135,8 @@ mod tests {
     fn job(name: &str, destinations: Vec<Uuid>) -> Job {
         Job {
             content: superbackup_core::model::JobContent::Files,
+            containers: None,
+            wsl: None,
             id: Uuid::new_v4(),
             name: name.into(),
             project_id: None,

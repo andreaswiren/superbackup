@@ -443,6 +443,8 @@ pub fn mirror(name: &str, path: PathBuf) -> Destination {
 pub fn job(name: &str, source: PathBuf, destinations: Vec<Uuid>) -> Job {
     Job {
         content: superbackup_core::model::JobContent::Files,
+        containers: None,
+        wsl: None,
         id: Uuid::new_v4(),
         name: name.to_string(),
         project_id: None,

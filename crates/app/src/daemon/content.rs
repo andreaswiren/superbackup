@@ -84,7 +84,7 @@ impl ContentProvider for DaemonContent {
                         protected::stage_keys(staging.dir(), &machine, &keys, &passphrase)?
                     }
                     JobContent::Vault => protected::stage_vault(staging.dir(), &vault_file)?,
-                    JobContent::Files => {
+                    JobContent::Files | JobContent::Containers | JobContent::Wsl => {
                         // Unreachable: the runner only calls this for a
                         // prepared content. Refused rather than defaulted,
                         // because the default would be to back up the staging

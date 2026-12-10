@@ -357,6 +357,8 @@ impl BackupExecutor for MockExecutor {
 pub fn test_job(name: &str) -> Job {
     Job {
         content: crate::model::JobContent::Files,
+        containers: None,
+        wsl: None,
         id: Uuid::new_v4(),
         name: name.to_string(),
         project_id: None,

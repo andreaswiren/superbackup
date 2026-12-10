@@ -831,6 +831,8 @@ mod tests {
         let other = Uuid::new_v4();
         let job = |name: &str, dests: Vec<Uuid>| Job {
             content: superbackup_core::model::JobContent::Files,
+            containers: None,
+            wsl: None,
             id: Uuid::new_v4(),
             name: name.into(),
             project_id: None,

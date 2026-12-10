@@ -31,8 +31,8 @@ use crate::crypto::{
 };
 use crate::error::{Error, IoContext, Result};
 use crate::model::{
-    self, Config, Destination, DestinationKind, Job, ProviderKind, RemoteAuth, Schedule, SecretRef,
-    CONFIG_SCHEMA_VERSION,
+    self, Config, Destination, DestinationKind, Job, JobContent, ProviderKind, RemoteAuth,
+    Schedule, SecretRef, CONFIG_SCHEMA_VERSION,
 };
 use crate::paths::{self, Paths};
 use crate::secret::Secret;
@@ -637,6 +637,269 @@ fn validate_jobs(config: &Config, report: &mut ValidationReport) {
         validate_replication_within_job(config, job, report);
         validate_schedule(job, report);
         validate_no_self_nesting(config, job, report);
+        validate_container_content(config, job, report);
+    }
+    validate_container_settings(config, report);
+}
+
+/// What a containers or WSL job must say, and what it must never be given.
+///
+/// The rules here are the ones that can be checked without an engine: what
+/// the job names, and where it writes. Whether the containers exist, whether
+/// a volume is shared with one that was not chosen, whether the distribution
+/// is one an engine lives in under a name nobody would guess — those are
+/// answered when the job is planned and again when it runs.
+fn validate_container_content(config: &Config, job: &Job, report: &mut ValidationReport) {
+    let name = &job.name;
+
+    // The details live beside the kind, and the two have to agree. A job that
+    // says "files" and carries a container selection is one that a later edit
+    // could turn into a backup nobody asked for.
+    if job.content != JobContent::Containers && job.containers.is_some() {
+        report.error(
+            format!("jobs[{name}].containers"),
+            "only a containers backup can name containers. Remove the selection, or make this \
+             a containers backup.",
+        );
+    }
+    if job.content != JobContent::Wsl && job.wsl.is_some() {
+        report.error(
+            format!("jobs[{name}].wsl"),
+            "only a WSL backup can name a distribution. Remove it, or make this a WSL backup.",
+        );
+    }
+
+    if job.content.needs_encrypted_destination() {
+        // The staged folder is plain: a container's inspect document carries
+        // its environment variables, which is where its passwords are, and a
+        // distribution's export is every file in it. A folder mirror would
+        // copy both, readable, to wherever it points — often a cloud-synced
+        // folder. Only a repository encrypts.
+        for destination_id in &job.destination_ids {
+            let Some(destination) = config.destination(destination_id) else { continue };
+            if !destination.kind.is_repository() {
+                let what = match job.content {
+                    JobContent::Wsl => {
+                        "A distribution's export holds every file in it, unencrypted"
+                    }
+                    _ => {
+                        "A container backup holds each container's environment variables, \
+                         which is where its passwords are"
+                    }
+                };
+                report.error(
+                    format!("jobs[{name}].destination_ids"),
+                    format!(
+                        "{:?} is a plain folder copy, and nothing written to it is encrypted. \
+                         {what}. Send this backup to a repository destination instead.",
+                        destination.name
+                    ),
+                );
+            }
+        }
+    }
+
+    match job.content {
+        JobContent::Containers => match &job.containers {
+            None => report.error(
+                format!("jobs[{name}].containers"),
+                "a containers backup has to say which engine and which containers; none are \
+                 given",
+            ),
+            Some(source) => validate_container_source(name, source, report),
+        },
+        JobContent::Wsl => match &job.wsl {
+            None => report.error(
+                format!("jobs[{name}].wsl"),
+                "a WSL backup has to say which distribution; none is given",
+            ),
+            Some(source) => validate_wsl_source(name, source, report),
+        },
+        _ => {}
+    }
+}
+
+fn validate_container_source(
+    name: &str,
+    source: &model::ContainerSource,
+    report: &mut ValidationReport,
+) {
+    use crate::containers::docker::client::valid_volume_name;
+    use model::{Selector, VolumeMode};
+
+    let location = format!("jobs[{name}].containers");
+    if source.engine.endpoint.trim().is_empty() {
+        report.error(
+            format!("{location}.engine"),
+            "no engine is named. Use the address `superbackup containers engines` shows.",
+        );
+    }
+    if source.select.is_empty() && source.extra_volumes.is_empty() {
+        report.error(
+            format!("{location}.select"),
+            "nothing is selected: name at least one container, compose project or volume",
+        );
+    }
+    for selector in &source.select {
+        let blank = match selector {
+            Selector::All => false,
+            Selector::Container(container) => container.trim().is_empty(),
+            Selector::ComposeProject(project) => project.trim().is_empty(),
+            Selector::ComposeService { project, service } => {
+                project.trim().is_empty() || service.trim().is_empty()
+            }
+        };
+        if blank {
+            report.error(
+                format!("{location}.select"),
+                "a selection with an empty name matches nothing",
+            );
+        }
+    }
+    let only: &[String] = match &source.volumes {
+        VolumeMode::Only(names) => names,
+        _ => &[],
+    };
+    for volume in source.extra_volumes.iter().chain(only) {
+        if !valid_volume_name(volume) {
+            report.error(
+                format!("{location}.volumes"),
+                format!(
+                    "{volume:?} is not a volume name. Volume names are letters, digits, dots, \
+                     dashes and underscores; a folder on this computer is backed up with a \
+                     folder job."
+                ),
+            );
+        }
+    }
+    if source.stop_timeout_secs == 0 || source.stop_timeout_secs > model::MAX_STOP_TIMEOUT_SECS {
+        report.error(
+            format!("{location}.stop_timeout_secs"),
+            format!(
+                "containers are given between 1 and {} seconds to stop; {} is outside that",
+                model::MAX_STOP_TIMEOUT_SECS,
+                source.stop_timeout_secs
+            ),
+        );
+    }
+    if source.overrides.keys().any(|key| key.trim().is_empty()) {
+        report.error(
+            format!("{location}.overrides"),
+            "an override has to name the container it is for",
+        );
+    }
+}
+
+fn validate_wsl_source(name: &str, source: &model::WslSource, report: &mut ValidationReport) {
+    use crate::containers::wsl::{classify, DistroName, DistroRole};
+
+    let location = format!("jobs[{name}].wsl");
+    if let Err(e) = DistroName::parse(&source.distro) {
+        report.error(format!("{location}.distro"), e.to_string());
+        return;
+    }
+    // By name only. A distribution an engine was told to live in under an
+    // ordinary name is caught when the job is planned and when it runs, where
+    // the engines can be asked.
+    if let DistroRole::Engine { product } = classify(&source.distro) {
+        report.error(
+            format!("{location}.distro"),
+            format!(
+                "{:?} belongs to {product}: it is where the container engine itself lives. \
+                 Exporting it would stop the engine and every container in it, and what it \
+                 holds is the engine's own. Back the containers up with a containers backup \
+                 instead.",
+                source.distro
+            ),
+        );
+    }
+    if source.when_running == model::WhenRunning::WaitThenSkip
+        && (source.wait_minutes == 0 || source.wait_minutes > model::MAX_WSL_WAIT_MINUTES)
+    {
+        report.error(
+            format!("{location}.wait_minutes"),
+            format!(
+                "a backup waits between 1 and {} minutes for a distribution to stop being \
+                 used; {} is outside that. To not wait at all, choose skip.",
+                model::MAX_WSL_WAIT_MINUTES,
+                source.wait_minutes
+            ),
+        );
+    }
+}
+
+/// Settings › Containers & WSL.
+fn validate_container_settings(config: &Config, report: &mut ValidationReport) {
+    let settings = &config.settings.containers;
+    if settings.stop_timeout_secs == 0 || settings.stop_timeout_secs > model::MAX_STOP_TIMEOUT_SECS
+    {
+        report.error(
+            "settings.containers.stop_timeout_secs",
+            format!(
+                "containers are given between 1 and {} seconds to stop; {} is outside that",
+                model::MAX_STOP_TIMEOUT_SECS,
+                settings.stop_timeout_secs
+            ),
+        );
+    }
+    if settings.wsl_wait_minutes == 0 || settings.wsl_wait_minutes > model::MAX_WSL_WAIT_MINUTES {
+        report.error(
+            "settings.containers.wsl_wait_minutes",
+            format!(
+                "a backup waits between 1 and {} minutes for a distribution; {} is outside that",
+                model::MAX_WSL_WAIT_MINUTES,
+                settings.wsl_wait_minutes
+            ),
+        );
+    }
+    let Some(staging) = &settings.staging_dir else { return };
+    if !staging.is_absolute() {
+        report.error(
+            "settings.containers.staging_dir",
+            format!(
+                "{} is a relative path; the staging folder must be absolute, because a \
+                 background service has no meaningful working directory",
+                staging.display()
+            ),
+        );
+        return;
+    }
+    // A staging folder inside something a job backs up would put a plain copy
+    // of every volume into that job's snapshots — and into a folder mirror,
+    // unencrypted. The other way round is refused too: a job whose source is
+    // inside the staging folder would back up half-written archives.
+    for job in &config.jobs {
+        for source in &job.sources {
+            if path_within(staging, &source.path) || path_within(&source.path, staging) {
+                report.error(
+                    "settings.containers.staging_dir",
+                    format!(
+                        "the staging folder {} and the folder {} that job {:?} backs up are \
+                         inside one another. What is staged is an unencrypted copy of container \
+                         volumes and distributions; choose a folder no job backs up.",
+                        staging.display(),
+                        source.path.display(),
+                        job.name
+                    ),
+                );
+            }
+        }
+    }
+    for destination in &config.destinations {
+        if let Some(path) = destination.kind.local_path() {
+            if path_within(staging, path) || path_within(path, staging) {
+                report.error(
+                    "settings.containers.staging_dir",
+                    format!(
+                        "the staging folder {} and destination {:?} ({}) are inside one \
+                         another; choose a folder of its own",
+                        staging.display(),
+                        destination.name,
+                        path.display()
+                    ),
+                );
+            }
+        }
     }
 }
 

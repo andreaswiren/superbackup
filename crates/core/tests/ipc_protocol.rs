@@ -53,6 +53,8 @@ use uuid::Uuid;
 fn job() -> Job {
     Job {
         content: superbackup_core::model::JobContent::Files,
+        containers: None,
+        wsl: None,
         id: Uuid::nil(),
         name: "documents".into(),
         project_id: None,
