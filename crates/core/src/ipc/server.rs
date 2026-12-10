@@ -136,6 +136,10 @@ pub struct ServerOptions {
 #[derive(Debug, Clone)]
 pub struct ServerHandle {
     shutdown: Arc<watch::Sender<bool>>,
+    /// The server's own connection slots, shared rather than copied, so that
+    /// what this reports is what `spawn_connection` will decide on.
+    connections: Arc<Semaphore>,
+    max_connections: usize,
 }
 
 impl ServerHandle {
@@ -155,6 +159,25 @@ impl ServerHandle {
     /// Whether shutdown has already been requested.
     pub fn is_shutting_down(&self) -> bool {
         *self.shutdown.borrow()
+    }
+
+    /// How many connections are holding a slot at this instant.
+    ///
+    /// A slot is taken when a connection is accepted and given back when its
+    /// task ends — which is *after* the peer has gone, not when. The peer
+    /// closing its end is something the server finds out about: the close has
+    /// to cross the socket, wake the connection's task, and that task has to
+    /// drain what it had in flight and stop its writer. On Windows the close
+    /// does not even start on the peer's own thread: a named pipe with unsent
+    /// bytes is handed to a background thread to be flushed first.
+    ///
+    /// So "the client has disconnected" and "the slot is free" are different
+    /// moments with nothing but a scheduler between them, and the only way to
+    /// know the second has happened is to ask. That is what this is for. A
+    /// connection that was refused for want of a slot never held one and is
+    /// not counted.
+    pub fn connections(&self) -> usize {
+        self.max_connections.saturating_sub(self.connections.available_permits())
     }
 }
 
@@ -228,7 +251,11 @@ impl<H: Handler> Server<H> {
     /// Take this *before* calling [`serve`](Self::serve), which consumes the
     /// server.
     pub fn handle(&self) -> ServerHandle {
-        ServerHandle { shutdown: Arc::clone(&self.shutdown) }
+        ServerHandle {
+            shutdown: Arc::clone(&self.shutdown),
+            connections: Arc::clone(&self.connections),
+            max_connections: self.limits.max_connections,
+        }
     }
 
     /// Accept connections until shutdown, then wait for them to finish.
