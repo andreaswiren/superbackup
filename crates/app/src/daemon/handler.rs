@@ -1560,7 +1560,7 @@ impl Handler for DaemonHandler {
                 "A {} backup cannot be rehearsed: preparing it is the part that stops things. \
                  Ask for its plan instead (`superbackup {plan} {}`), which says what would be \
                  stopped and for how long without touching anything.",
-                target.content.label().to_lowercase(),
+                target.content.noun(),
                 target.name
             )));
         }

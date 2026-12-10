@@ -449,6 +449,12 @@ impl Handler for MockHandler {
 
     async fn update_job(&self, _ctx: &RequestContext, job: Box<Job>) -> Result<JobReply> {
         let _guard = self.enter("job.update").await?;
+        // Kept, so that a client which edits and reads back sees its edit.
+        if let Ok(mut s) = self.state.lock() {
+            if let Some(stored) = s.jobs.iter_mut().find(|j| j.id == job.id) {
+                *stored = (*job).clone();
+            }
+        }
         Ok(JobReply { job })
     }
 

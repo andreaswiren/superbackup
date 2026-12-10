@@ -488,7 +488,7 @@ async fn a_plan_is_asked_for_one_job_or_one_selection_of_the_right_kind() {
         .request(Request::WslBackupPlan { job: Some("docs".into()), source: None })
         .await
         .expect_err("a files job has no WSL plan");
-    assert!(wrong_kind.to_string().contains("not a wsl distribution backup"), "{wrong_kind}");
+    assert!(wrong_kind.to_string().contains("not a WSL distribution backup"), "{wrong_kind}");
 
     // A selection that could not be saved is not planned either.
     let mut nothing = shop_job(&engine, Vec::new()).containers.expect("a selection");

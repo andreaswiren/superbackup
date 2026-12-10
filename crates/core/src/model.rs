@@ -1815,6 +1815,19 @@ impl JobContent {
         }
     }
 
+    /// The same, for the middle of a sentence: "a containers backup", "a WSL
+    /// distribution backup". Not the label lower-cased, which would write
+    /// "wsl".
+    pub fn noun(self) -> &'static str {
+        match self {
+            Self::Files => "files",
+            Self::Keys => "SSH keys",
+            Self::Vault => "vault",
+            Self::Containers => "containers",
+            Self::Wsl => "WSL distribution",
+        }
+    }
+
     /// True when preparing this job's payload stops or pauses something of
     /// the user's.
     ///

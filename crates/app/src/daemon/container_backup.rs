@@ -781,8 +781,8 @@ async fn job_named(
         return Err(Error::Validation(format!(
             "{} is a {} backup, not a {} backup.",
             job.name,
-            job.content.label().to_lowercase(),
-            wanted.label().to_lowercase()
+            job.content.noun(),
+            wanted.noun()
         )));
     }
     let destinations = job
