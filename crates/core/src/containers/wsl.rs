@@ -533,6 +533,19 @@ pub fn import_in_place(
 }
 
 /// `wsl --terminate`. **Stops the distribution.**
+/// Start a distribution by running `true` in it: it boots, the command
+/// exits, and WSL keeps it up for a while as it does after any command.
+///
+/// What a backup uses to put back a distribution its export stopped. It
+/// starts the distribution and nothing in it — whatever was running there
+/// before is not brought back, and the job says so.
+pub fn start(distro: &DistroName) -> WslCommand {
+    WslCommand::new(
+        Effect::RunsInside,
+        vec![os("--distribution"), os(distro.as_str()), os("--exec"), os("true")],
+    )
+}
+
 pub fn terminate(distro: &DistroName) -> WslCommand {
     WslCommand::new(Effect::StopsDistribution, vec![os("--terminate"), os(distro.as_str())])
 }

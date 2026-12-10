@@ -42,6 +42,7 @@
 //! removed. A distribution name never reaches a command line without passing
 //! the same rule WSL itself applies to names.
 
+pub mod backup;
 pub mod docker;
 pub mod host;
 pub mod journal;
@@ -50,3 +51,4 @@ pub mod plan;
 pub mod term;
 pub mod view;
 pub mod wsl;
+pub mod wsl_backup;
