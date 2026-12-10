@@ -101,7 +101,7 @@ impl App {
                 self.open_modal(Modal::Wizard(Box::new(wizard)));
             }
             if secondary {
-                self.go(Route::Settings(crate::gui::nav::SettingsSection::Remote));
+                self.go_setting(crate::gui::nav::SettingsAnchor::Remote);
             }
             return;
         }

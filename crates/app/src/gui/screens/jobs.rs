@@ -15,7 +15,7 @@ use crate::gui::data::Action;
 use crate::gui::format;
 use crate::gui::icons::Icon;
 use crate::gui::modals::{self, Modal};
-use crate::gui::nav::{Route, SettingsSection};
+use crate::gui::nav::Route;
 use crate::gui::theme::{self, size, space, Type};
 use crate::gui::viewmodel::{self, CardState, ColumnSpec, GroupBy, JobFilter, SortKey};
 use crate::gui::widgets::{self, Button};
@@ -122,7 +122,7 @@ impl App {
                 // pressed. Sharing jobs between machines is the shared-config
                 // repository, so send the user where that is actually set up
                 // rather than leaving the click unanswered.
-                self.go(Route::Settings(SettingsSection::Remote));
+                self.go_setting(crate::gui::nav::SettingsAnchor::Remote);
             }
             return;
         }

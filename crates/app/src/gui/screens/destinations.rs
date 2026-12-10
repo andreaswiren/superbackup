@@ -137,6 +137,29 @@ impl App {
         }
     }
 
+    /// The two tabs of Destinations: the destinations themselves, and the
+    /// storage providers that exist to make S3 destinations
+    /// (`SECTIONS_SPEC.md` §2.2). A tab is not a step in the history, so Back
+    /// leaves the screen rather than returning to the other tab.
+    pub(crate) fn destination_tabs(&mut self, ui: &mut Ui, selected: usize) {
+        use crate::gui::copy_sections::nav as words;
+        let picked = crate::gui::components::tabs(
+            ui,
+            "destinations",
+            &[
+                (words::TAB_DESTINATIONS, Some(self.data.destinations.len())),
+                (words::TAB_PROVIDERS, Some(self.data.providers.len())),
+            ],
+            selected,
+        );
+        ui.add_space(crate::gui::theme::space::L);
+        match picked {
+            Some(0) => self.nav.replace(Route::Destinations),
+            Some(1) => self.nav.replace(Route::Providers),
+            _ => {}
+        }
+    }
+
     pub(crate) fn show_destinations(&mut self, ui: &mut Ui) {
         let t = theme::tokens(ui.ctx());
         let now = Utc::now();

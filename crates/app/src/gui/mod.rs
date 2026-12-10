@@ -13,6 +13,10 @@
 //! * [`data`], [`viewmodel`], [`validation`] — what each screen *says*,
 //!   computed without a rendering context so it can be tested directly.
 //! * [`daemon`] — the IPC link, with a mock transport for development.
+//! * [`components`] — the structural pieces more than one screen is built
+//!   from: group header, sub-navigation, settings card and row, tabs.
+//! * [`sections`], [`sidebar`] — what the grouped sidebar holds, and the
+//!   drawing of it.
 //! * [`app`], [`nav`], [`screens`], [`modals`], [`toasts`] — the window.
 //! * [`render`] — an offscreen rasteriser, for the design review's
 //!   screenshots.
@@ -22,13 +26,15 @@ use std::time::Duration;
 
 use superbackup_core::paths::Paths;
 
-use nav::{Route, SettingsSection};
+use nav::Route;
 
 pub mod app;
 pub mod appearance;
+pub mod components;
 pub mod copy;
 pub mod copy_appearance;
 pub mod copy_gdrive;
+pub mod copy_sections;
 pub mod daemon;
 pub mod data;
 pub mod fixtures;
@@ -41,7 +47,9 @@ pub mod nav;
 pub mod passkey;
 pub mod render;
 pub mod screens;
+pub mod sections;
 pub mod shell;
+pub mod sidebar;
 pub mod terminal;
 pub mod theme;
 pub mod theme_library;
@@ -85,31 +93,24 @@ fn window_icon() -> egui::IconData {
 /// nothing at all. An unknown name gets the dashboard, which is wrong but
 /// visible; refusing gets a window that never appears, which is wrong and
 /// invisible.
-fn route_for(screen: Option<&str>, job: Option<&str>) -> Option<Route> {
-    let job = || job.and_then(|id| uuid::Uuid::parse_str(id).ok());
-    Some(match screen?.trim().to_ascii_lowercase().as_str() {
-        "dashboard" | "home" => Route::Dashboard,
-        // A job named with the screen goes to that job rather than the list,
-        // which is what the tray's per-job entries mean by it.
-        "jobs" => match job() {
-            Some(id) => Route::JobDetail(id),
-            None => Route::Jobs,
-        },
-        "activity" => match job() {
-            Some(id) => Route::JobDetail(id),
-            None => Route::Activity,
-        },
-        "destinations" => Route::Destinations,
-        "providers" | "storage" => Route::Providers,
-        "git" => Route::Git,
-        "credentials" | "keys" => Route::Credentials,
-        "restore" => Route::Restore,
-        "settings" => Route::Settings(SettingsSection::General),
-        // The vault is opened from a modal over whatever is behind it, and
-        // `App` raises that modal itself whenever the vault is locked. So this
-        // needs no special case beyond landing somewhere sensible.
-        "unlock" => Route::Dashboard,
-        _ => return None,
+fn route_for(
+    screen: Option<&str>,
+    job: Option<&str>,
+) -> Option<(Route, Option<nav::SettingsAnchor>)> {
+    let name = screen?.trim().to_ascii_lowercase();
+    // The vault is opened from a modal over whatever is behind it, and `App`
+    // raises that modal itself whenever the vault is locked. So this needs no
+    // special case beyond landing somewhere sensible.
+    if name == "unlock" {
+        return Some((Route::Dashboard, None));
+    }
+    let (route, anchor) = nav::route_named(&name)?;
+    // A job named with the screen goes to that job rather than the list,
+    // which is what the tray's per-job entries mean by it.
+    let job = job.and_then(|id| uuid::Uuid::parse_str(id).ok());
+    Some(match (route, job) {
+        (Route::Jobs | Route::Activity, Some(id)) => (Route::JobDetail(id), None),
+        (route, _) => (route, anchor),
     })
 }
 
@@ -172,7 +173,7 @@ impl Window {
         endpoint: String,
         timeout: Duration,
         paths: Paths,
-        route: Option<Route>,
+        route: Option<(Route, Option<nav::SettingsAnchor>)>,
         launch: Vec<String>,
     ) -> Window {
         let mut app = app::App::new(ctx, endpoint, timeout).with_paths(paths);
@@ -180,8 +181,10 @@ impl Window {
         // After `with_paths`, so a first run still opens onboarding rather
         // than the screen the tray asked for: a window that cannot do
         // anything yet must not pretend otherwise.
-        if let Some(route) = route {
-            app.go(route);
+        match route {
+            Some((_, Some(anchor))) => app.go_setting(anchor),
+            Some((route, None)) => app.go(route),
+            None => {}
         }
         Window { app }
     }

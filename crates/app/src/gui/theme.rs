@@ -1263,10 +1263,13 @@ pub mod size {
     pub const DETAILS_W: f32 = 388.0;
     /// A sidebar section header.
     pub const RAIL_HEADER_H: f32 = 28.0;
-    /// The inner navigation column of Settings.
-    pub const SETTINGS_NAV_W: f32 = 184.0;
-    /// The width at which the rail collapses and tables shed columns.
+    /// The width at which content tightens its padding and tables shed
+    /// columns.
     pub const BREAKPOINT: f32 = 1000.0;
+    /// The width below which the sidebar becomes a strip of icons
+    /// (`SECTIONS_SPEC.md` §3.6). Wider than [`BREAKPOINT`]: sixteen rows of
+    /// labels need the room sooner than a table does.
+    pub const RAIL_BREAKPOINT: f32 = 1100.0;
 
     pub const CONTROL_H: f32 = 30.0;
     pub const CONTROL_H_COMPACT: f32 = 26.0;

@@ -561,6 +561,73 @@ impl Panel {
         self.prefs.close_elevated_on_lock = close;
     }
 
+    // -- for Settings › Terminal ------------------------------------------
+
+    pub fn confirm_multiline_paste(&self) -> bool {
+        self.prefs.confirm_multiline_paste
+    }
+
+    pub fn close_elevated_on_lock(&self) -> bool {
+        self.prefs.close_elevated_on_lock
+    }
+
+    pub fn copy_on_select(&self) -> bool {
+        self.prefs.copy_on_select
+    }
+
+    pub fn set_copy_on_select(&mut self, copy: bool) {
+        self.prefs.copy_on_select = copy;
+    }
+
+    /// The text size, clamped to what the terminal accepts.
+    pub fn set_font_size(&mut self, size: f32) {
+        self.set_font(size);
+    }
+
+    /// The id of the shell a new terminal opens: the one opened last, or
+    /// the platform's first choice when none has been.
+    pub fn default_shell(&self) -> Option<String> {
+        self.default_profile().map(|profile| profile.id)
+    }
+
+    pub fn set_default_shell(&mut self, id: Option<String>) {
+        self.prefs.last_profile = id;
+    }
+
+    /// The shells that have been found, as `(id, name)`. Empty until the
+    /// terminal has been opened once in this sitting: finding them means
+    /// looking at the machine, and a settings page does not start that.
+    pub fn shell_choices(&self) -> Vec<(String, String)> {
+        self.profiles.iter().map(|p| (p.id.clone(), p.name.clone())).collect()
+    }
+
+    /// The top bar's toggle: an icon, raised while the dock is open. It
+    /// mirrors the one in the status bar.
+    pub fn top_toggle(&mut self, ui: &mut Ui) {
+        let t = theme::tokens(ui.ctx());
+        let open = self.prefs.open;
+        let (rect, response) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+        if ui.is_rect_visible(rect) {
+            if open || response.hovered() {
+                ui.painter().rect_filled(rect, radius::CONTROL, t.bg_raised);
+            }
+            if response.has_focus() {
+                widgets::focus_ring(ui, rect, radius::CONTROL);
+            }
+            Icon::SquareTerminal.paint(
+                ui.painter(),
+                Rect::from_center_size(rect.center(), Vec2::splat(16.0)),
+                if open { t.text_primary } else { t.text_secondary },
+            );
+        }
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::Button, true, open, copy::PANEL)
+        });
+        if response.on_hover_text(copy::TOGGLE_TOOLTIP).clicked() {
+            self.toggle();
+        }
+    }
+
     /// How many administrator terminals Windows has yet to answer about.
     pub fn elevations_pending(&self) -> usize {
         self.elevating.len()

@@ -473,6 +473,26 @@ fn screenshots() {
         .expect("the gallery could not be written");
 }
 
+/// Write only the shots whose names start with one of the comma-separated
+/// prefixes in `SUPERBACKUP_SHOTS`, for looking at one screen while working
+/// on it without redrawing all of them:
+/// `SUPERBACKUP_SHOTS=70,72 cargo test -p superbackup --test gui_app -- --ignored shots_named`.
+/// Does nothing when the variable is not set.
+#[test]
+#[ignore = "writes design/screenshots"]
+fn shots_named() {
+    let Ok(wanted) = std::env::var("SUPERBACKUP_SHOTS") else {
+        return;
+    };
+    let wanted: Vec<&str> = wanted.split(',').map(str::trim).filter(|p| !p.is_empty()).collect();
+    for shot in gui::render::gallery() {
+        if wanted.iter().any(|prefix| shot.name.starts_with(prefix)) {
+            let path = format!("../../design/screenshots/{}.png", shot.name);
+            gui::render::capture(&shot).save(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        }
+    }
+}
+
 /// Write only the icon sheets, which takes seconds where the whole gallery
 /// takes minutes.
 ///
@@ -1636,4 +1656,783 @@ fn starting_a_google_sign_in_opens_the_daemons_address_and_forgets_the_secret() 
     assert!(handler.calls("google.sign_in_status") >= 1);
     assert!(!app.screens.busy());
     assert_eq!(app.screens.google_setup.opened.len(), 1, "nothing was opened a second time");
+}
+
+/// The grouped sidebar and the structured Settings screen
+/// (`design/redesign/sections/SECTIONS_SPEC.md` §2, §3, §10, §15.2).
+mod sections_and_settings {
+    use super::*;
+    use egui::{Event, Key, Modifiers};
+    use gui::copy::set as old;
+    use gui::copy_sections as words;
+    use gui::nav::{
+        ContainersPage, Group, Route, Section, SettingsAnchor, SettingsSection, WslPage,
+    };
+    use gui::sections::{self, Visibility};
+    use gui::sidebar;
+
+    const WIDE: egui::Vec2 = egui::vec2(1280.0, 800.0);
+
+    /// A folder of this test's own, removed when the test ends. Never the
+    /// per-user folder of the machine the test runs on.
+    struct Scratch(std::path::PathBuf);
+    impl Scratch {
+        fn new() -> Scratch {
+            let dir = std::env::temp_dir()
+                .join(format!("sb-gui-sections-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&dir).expect("a scratch folder");
+            Scratch(dir)
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn press(key: Key, modifiers: Modifiers) -> Event {
+        Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    fn frame_with(
+        app: &mut App,
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        modifiers: Modifiers,
+        events: Vec<Event>,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            modifiers,
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| app.frame(ctx))
+    }
+
+    /// One key, then a frame for what it did to be drawn.
+    fn key(app: &mut App, ctx: &egui::Context, key: Key) {
+        frame_with(app, ctx, WIDE, Modifiers::NONE, vec![press(key, Modifiers::NONE)]);
+        frame(app, ctx, WIDE);
+    }
+
+    fn collect(shape: &egui::Shape, into: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => into.push(text.galley.text().to_string()),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, into)),
+            _ => {}
+        }
+    }
+
+    /// Every piece of text the window painted, after enough frames for a
+    /// measured row to have been measured.
+    fn painted(app: &mut App, ctx: &egui::Context, size: egui::Vec2) -> Vec<String> {
+        frame(app, ctx, size);
+        frame(app, ctx, size);
+        let output = frame_with(app, ctx, size, Modifiers::NONE, Vec::new());
+        let mut text = Vec::new();
+        for clipped in &output.shapes {
+            collect(&clipped.shape, &mut text);
+        }
+        text
+    }
+
+    fn says(text: &[String], needle: &str) -> bool {
+        text.iter().any(|t| t.contains(needle))
+    }
+
+    fn rail_width(ctx: &egui::Context) -> f32 {
+        egui::containers::panel::PanelState::load(ctx, egui::Id::new("sb-rail"))
+            .expect("the sidebar was drawn")
+            .rect
+            .width()
+    }
+
+    fn focused(ctx: &egui::Context, id: egui::Id) -> bool {
+        ctx.memory(|m| m.has_focus(id))
+    }
+
+    // -- groups, folding and where the fold is kept ---------------------------
+
+    #[test]
+    fn the_sidebar_is_dashboard_then_the_groups_then_settings() {
+        let (mut app, ctx, _handler) = seeded_app();
+        app.found = fixtures::found();
+        let model = app.sidebar_model();
+        let rows: Vec<Section> = model.rows().map(|r| r.section).collect();
+        let mut expected = vec![
+            Section::Dashboard,
+            Section::Jobs,
+            Section::Destinations,
+            Section::Restore,
+            Section::Activity,
+        ];
+        expected.extend(ContainersPage::ALL.iter().map(|p| Section::Containers(*p)));
+        if sections::WSL_PLATFORM {
+            expected.extend(WslPage::ALL.iter().map(|p| Section::Wsl(*p)));
+        }
+        expected.extend([Section::Git, Section::Credentials]);
+        assert_eq!(rows, expected, "the rows, top to bottom");
+        assert_eq!(model.settings.section, Section::Settings, "Settings is pinned, not listed");
+
+        // Storage providers is a tab now, and About a page of Settings.
+        let text = painted(&mut app, &ctx, WIDE);
+        for header in ["BACKUP", "CONTAINERS", "DEVELOPER"] {
+            assert!(says(&text, header), "no {header} header was drawn");
+        }
+        assert!(!says(&text, "Storage providers"), "Storage providers is no longer a sidebar row");
+        assert!(!text.iter().any(|t| t == "About"), "About is no longer a sidebar row");
+    }
+
+    #[test]
+    fn a_folded_group_is_still_folded_in_the_next_window() {
+        let scratch = Scratch::new();
+        let (mut app, ctx, _handler) = seeded_app();
+        app.sections = sections::Store::open_at(scratch.0.clone());
+        assert!(app.sidebar_model().shows(Section::Git));
+
+        app.toggle_group(Group::Developer);
+        frame(&mut app, &ctx, WIDE);
+        assert!(!app.sidebar_model().shows(Section::Git), "a folded group draws no rows");
+        assert!(
+            app.sidebar_model().header(Group::Developer).is_some_and(|h| h.folded),
+            "and keeps its header"
+        );
+        assert!(
+            scratch.0.join(sections::FILE_NAME).is_file(),
+            "the fold is written beside the theme"
+        );
+
+        // Another window, opened on the same per-user folder.
+        let (mut again, ctx, _handler) = seeded_app();
+        again.sections = sections::Store::open_at(scratch.0.clone());
+        frame(&mut again, &ctx, WIDE);
+        assert!(again.sections.prefs.is_folded(Group::Developer));
+        assert!(!again.sidebar_model().shows(Section::Git));
+        assert!(again.sidebar_model().shows(Section::Jobs), "only that group");
+    }
+
+    #[test]
+    fn going_into_a_folded_group_unfolds_it() {
+        let (mut app, ctx, _handler) = seeded_app();
+        app.toggle_group(Group::Developer);
+        frame(&mut app, &ctx, WIDE);
+        app.go(Route::Git);
+        frame(&mut app, &ctx, WIDE);
+        assert!(!app.sections.prefs.is_folded(Group::Developer));
+        assert!(app.sidebar_model().shows(Section::Git));
+    }
+
+    #[test]
+    fn a_window_with_no_home_remembers_a_fold_and_writes_nothing() {
+        let (mut app, ctx, _handler) = seeded_app();
+        app.toggle_group(Group::Backup);
+        frame(&mut app, &ctx, WIDE);
+        assert!(app.sections.prefs.is_folded(Group::Backup));
+        // `seeded_app` has no paths: there is nowhere for it to have written.
+        assert!(app.paths.is_none());
+    }
+
+    // -- which groups there are (§2.5) -----------------------------------------
+
+    #[test]
+    fn the_optional_groups_follow_what_was_found_unless_told_otherwise() {
+        let (mut app, ctx, _handler) = seeded_app();
+        let containers = Section::Containers(ContainersPage::Containers);
+        let distributions = Section::Wsl(WslPage::Distributions);
+
+        // The real window today: nothing has been looked for, so nothing shows.
+        assert!(!app.sidebar_model().shows(containers));
+        assert!(!app.sidebar_model().shows(distributions));
+        let text = painted(&mut app, &ctx, WIDE);
+        assert!(!says(&text, "CONTAINERS") && !says(&text, "WSL"));
+
+        app.found = fixtures::found();
+        assert!(app.sidebar_model().shows(containers));
+        assert_eq!(app.sidebar_model().shows(distributions), sections::WSL_PLATFORM);
+
+        app.sections.prefs.show_containers = Visibility::Never;
+        app.sections.prefs.show_wsl = Visibility::Never;
+        assert!(!app.sidebar_model().shows(containers));
+        assert!(!app.sidebar_model().shows(distributions));
+        frame(&mut app, &ctx, WIDE);
+
+        // Asked for with nothing there: the group, and the honest empty state.
+        app.found = sections::Found::default();
+        app.sections.prefs.show_containers = Visibility::Always;
+        app.sections.prefs.show_wsl = Visibility::Always;
+        assert!(app.sidebar_model().shows(containers));
+        assert_eq!(
+            app.sidebar_model().shows(distributions),
+            sections::WSL_PLATFORM,
+            "WSL exists on Windows only, whatever the setting says"
+        );
+        app.go(Route::Containers(ContainersPage::Containers));
+        let text = painted(&mut app, &ctx, WIDE);
+        assert!(says(&text, words::state::NO_ENGINE_TITLE), "{text:?}");
+        for page in ContainersPage::ALL {
+            app.go(Route::Containers(page));
+            let text = painted(&mut app, &ctx, WIDE);
+            assert!(
+                !text.iter().any(|t| t.to_lowercase().contains("not wired")),
+                "{page:?} must describe the machine, not the program"
+            );
+        }
+    }
+
+    #[test]
+    fn an_engine_that_is_off_says_so_in_the_header_the_card_and_the_screen() {
+        let (mut app, ctx, _handler) = seeded_app();
+        app.found = fixtures::found_engine_off();
+        app.go(Route::Containers(ContainersPage::Containers));
+        let text = painted(&mut app, &ctx, WIDE);
+        assert!(says(&text, words::nav::CHIP_OFF), "the header chip: {text:?}");
+        assert!(says(&text, words::engine::NOT_RUNNING), "the engine card: {text:?}");
+        let model = app.sidebar_model();
+        let row = model.rows().find(|r| r.section == Section::Containers(ContainersPage::Images));
+        assert!(
+            matches!(row.map(|r| &r.trailing), Some(sections::Trailing::Nothing)),
+            "a count nobody can vouch for is not shown"
+        );
+    }
+
+    #[test]
+    fn a_shortcut_to_a_hidden_group_opens_the_setting_that_would_show_it() {
+        let (mut app, ctx, _handler) = seeded_app();
+        frame(&mut app, &ctx, WIDE);
+        frame_with(
+            &mut app,
+            &ctx,
+            WIDE,
+            Modifiers::COMMAND,
+            vec![press(Key::Num6, Modifiers::COMMAND)],
+        );
+        assert_eq!(app.nav.current(), &Route::Settings(SettingsSection::Containers));
+        assert_eq!(app.screens.settings.reveal, Some(SettingsAnchor::ShowContainers));
+
+        app.found = fixtures::found();
+        frame_with(
+            &mut app,
+            &ctx,
+            WIDE,
+            Modifiers::COMMAND,
+            vec![press(Key::Num6, Modifiers::COMMAND)],
+        );
+        assert_eq!(app.nav.current(), &Route::Containers(ContainersPage::Containers));
+    }
+
+    // -- old names, new places (§2.2) ------------------------------------------
+
+    #[test]
+    fn the_old_route_names_still_open_something() {
+        use gui::nav::route_named;
+        let opens =
+            |name: &str| route_named(name).unwrap_or_else(|| panic!("{name} opens nothing"));
+
+        let (providers, _) = opens("providers");
+        assert_eq!(providers, Route::Providers);
+        assert_eq!(providers.section(), Section::Destinations, "a tab of Destinations");
+
+        assert_eq!(opens("about"), (Route::Settings(SettingsSection::About), None));
+        assert_eq!(opens("security").0, Route::Settings(SettingsSection::Security));
+        assert_eq!(opens("kopia").0, Route::Settings(SettingsSection::Kopia));
+        assert_eq!(opens("service").0, Route::Settings(SettingsSection::Service));
+        // Pages that became cards land on the card.
+        assert_eq!(
+            opens("scheduling"),
+            (Route::Settings(SettingsSection::General), Some(SettingsAnchor::Scheduling))
+        );
+        assert_eq!(
+            opens("remote"),
+            (Route::Settings(SettingsSection::Advanced), Some(SettingsAnchor::Remote))
+        );
+        assert_eq!(
+            opens("reset"),
+            (Route::Settings(SettingsSection::Advanced), Some(SettingsAnchor::Reset))
+        );
+        for name in
+            ["dashboard", "jobs", "destinations", "restore", "activity", "git", "credentials"]
+        {
+            opens(name);
+        }
+        assert!(route_named("nonsense").is_none());
+    }
+
+    #[test]
+    fn storage_providers_is_a_tab_of_destinations_and_not_a_step_back() {
+        let (mut app, ctx, _handler) = seeded_app();
+        app.go(Route::Jobs);
+        app.go(Route::Providers);
+        let text = painted(&mut app, &ctx, WIDE);
+        assert!(
+            says(&text, words::nav::TAB_PROVIDERS) && says(&text, words::nav::TAB_DESTINATIONS)
+        );
+        assert_eq!(app.nav.current().section(), Section::Destinations);
+
+        // What a tab does: replace, so Back leaves the screen.
+        app.nav.replace(Route::Destinations);
+        frame(&mut app, &ctx, WIDE);
+        app.go_back();
+        assert_eq!(app.nav.current(), &Route::Jobs);
+    }
+
+    // -- every setting has a home (§10.1) --------------------------------------
+
+    #[test]
+    fn settings_has_twelve_categories_in_four_groups() {
+        assert_eq!(SettingsSection::ALL.len(), 12);
+        let mut groups: Vec<_> = SettingsSection::ALL.iter().map(|s| s.group()).collect();
+        groups.dedup();
+        assert_eq!(groups.len(), 4, "four runs of categories, in order");
+        assert_eq!(SettingsSection::ALL.last(), Some(&SettingsSection::About));
+
+        let (mut app, ctx, _handler) = seeded_app();
+        app.go(Route::Settings(SettingsSection::General));
+        let text = painted(&mut app, &ctx, WIDE);
+        for section in SettingsSection::ALL {
+            assert!(says(&text, section.title()), "the sub-navigation has no {:?}", section);
+        }
+    }
+
+    /// Every setting the old screen had, and the category it lives in now.
+    /// The window is tall enough that nothing is below the fold.
+    #[test]
+    fn every_setting_the_old_screen_had_is_in_its_new_category() {
+        use SettingsSection::*;
+        let homes: Vec<(SettingsSection, Vec<&str>)> = vec![
+            (
+                General,
+                vec![
+                    old::MACHINE_LABEL,
+                    old::OS,
+                    old::ARCH,
+                    old::AUTOSTART,
+                    old::START_MINIMISED,
+                    old::PARALLEL,
+                    old::CATCHUP,
+                    old::WAKE,
+                    old::BATTERY,
+                    old::METERED,
+                    old::PAUSE_TITLE,
+                    old::UPCOMING,
+                    old::QUIT,
+                ],
+            ),
+            (
+                Notifications,
+                vec![
+                    old::NOTIF_ENABLED,
+                    old::NOTIF_ON_FAILURE,
+                    old::NOTIF_ON_SUCCESS,
+                    old::NOTIF_STALE,
+                    old::NOTIF_DEDUPE,
+                    words::settings::NOTIF_TRY,
+                    old::DISK_TITLE,
+                    old::DISK_WATCH,
+                    old::DISK_WARN,
+                    old::DISK_CRITICAL,
+                ],
+            ),
+            (Updates, vec![words::settings::CARD_VERSION, words::settings::RELEASES]),
+            (
+                Security,
+                vec![
+                    words::vault::AUTOLOCK,
+                    words::vault::PASSKEYS,
+                    words::vault::PASSPHRASE,
+                    words::vault::KEYS,
+                    words::vault::BACKUPS,
+                    words::vault::RESET,
+                ],
+            ),
+            (
+                Bandwidth,
+                vec![old::BW_UPLOAD, old::BW_DOWNLOAD, old::BW_WINDOW, old::BW_PER_DESTINATION],
+            ),
+            (Kopia, vec![old::KOPIA_AUTO, old::KOPIA_SPECIFIC]),
+            (
+                Terminal,
+                vec![
+                    words::terminal::SHELL,
+                    words::terminal::FONT,
+                    words::terminal::COPY_ON_SELECT,
+                    words::terminal::CONFIRM_PASTE,
+                ],
+            ),
+            (Service, vec![old::SERVICE, old::SERVICE_PURPOSE]),
+            (
+                Advanced,
+                vec![
+                    old::ADV_LOG_LEVEL,
+                    old::ADV_LOG_DAYS,
+                    old::ADV_LOCATIONS,
+                    old::ADV_DOCTOR,
+                    old::ADV_BUNDLE,
+                    old::ADV_CLEAR_CACHE,
+                    words::settings::REMOTE_CLI,
+                    old::RESET_SETTINGS,
+                    old::RESET_ALL,
+                ],
+            ),
+        ];
+
+        let (mut app, ctx, _handler) = seeded_app();
+        let tall = egui::vec2(1400.0, 6000.0);
+        let mut pages: Vec<(SettingsSection, Vec<String>)> = Vec::new();
+        for section in SettingsSection::ALL {
+            app.go(Route::Settings(section));
+            pages.push((section, painted(&mut app, &ctx, tall)));
+        }
+        let mut missing = Vec::new();
+        for (home, labels) in &homes {
+            let text = &pages.iter().find(|(s, _)| s == home).expect("every category").1;
+            for label in labels {
+                if !says(text, label) {
+                    let elsewhere: Vec<_> =
+                        pages.iter().filter(|(_, t)| says(t, label)).map(|(s, _)| *s).collect();
+                    missing.push(format!("{label:?} is not on {home:?} (found on {elsewhere:?})"));
+                }
+            }
+        }
+        assert!(missing.is_empty(), "{}", missing.join("\n"));
+
+        // And the two pages built against the view-model.
+        app.found = fixtures::found();
+        app.go(Route::Settings(Containers));
+        let text = painted(&mut app, &ctx, tall);
+        for label in [
+            words::containers::SHOW,
+            words::containers::FOLLOW,
+            words::containers::MODE,
+            words::containers::CARD_STAGING,
+        ] {
+            assert!(says(&text, label), "Containers & WSL has no {label:?}");
+        }
+        assert_eq!(
+            says(&text, words::containers::SHOW_WSL),
+            cfg!(windows),
+            "the WSL card is drawn on Windows and nowhere else"
+        );
+    }
+
+    #[test]
+    fn a_page_that_became_a_card_is_marked_once_and_then_left_alone() {
+        let (mut app, ctx, _handler) = seeded_app();
+        app.go_setting(SettingsAnchor::Remote);
+        assert_eq!(app.nav.current(), &Route::Settings(SettingsSection::Advanced));
+        frame(&mut app, &ctx, WIDE);
+        frame(&mut app, &ctx, WIDE);
+        assert_eq!(app.screens.settings.reveal, Some(SettingsAnchor::Remote));
+        // Another category: the mark does not follow.
+        app.go(Route::Settings(SettingsSection::General));
+        frame(&mut app, &ctx, WIDE);
+        frame(&mut app, &ctx, WIDE);
+        assert_eq!(app.screens.settings.reveal, None);
+    }
+
+    #[test]
+    fn changing_category_is_not_a_step_in_the_history() {
+        let (mut app, ctx, _handler) = seeded_app();
+        app.go(Route::Jobs);
+        app.go(Route::Settings(SettingsSection::General));
+        frame(&mut app, &ctx, WIDE);
+        // The sub-navigation, driven as the keyboard drives it.
+        let id = gui::components::Subnav::item_id("settings", 1);
+        ctx.memory_mut(|m| m.request_focus(id));
+        frame(&mut app, &ctx, WIDE);
+        key(&mut app, &ctx, Key::Enter);
+        assert_eq!(app.nav.current(), &Route::Settings(SettingsSection::Appearance));
+        app.go_back();
+        assert_eq!(app.nav.current(), &Route::Jobs, "Back leaves Settings in one step");
+    }
+
+    // -- the keyboard (§15.2) --------------------------------------------------
+
+    #[test]
+    fn the_arrows_walk_the_sidebar_and_fold_its_groups() {
+        let (mut app, ctx, _handler) = seeded_app();
+        app.found = fixtures::found();
+        frame(&mut app, &ctx, WIDE);
+        ctx.memory_mut(|m| m.request_focus(sidebar::row_id(Section::Dashboard)));
+        frame(&mut app, &ctx, WIDE);
+        assert!(focused(&ctx, sidebar::row_id(Section::Dashboard)));
+
+        key(&mut app, &ctx, Key::ArrowDown);
+        assert!(focused(&ctx, sidebar::header_id(Group::Backup)), "Down reaches the header");
+        key(&mut app, &ctx, Key::ArrowDown);
+        assert!(focused(&ctx, sidebar::row_id(Section::Jobs)));
+        key(&mut app, &ctx, Key::ArrowUp);
+        assert!(focused(&ctx, sidebar::header_id(Group::Backup)));
+
+        key(&mut app, &ctx, Key::ArrowLeft);
+        assert!(app.sections.prefs.is_folded(Group::Backup), "Left folds");
+        assert!(focused(&ctx, sidebar::header_id(Group::Backup)), "and the focus stays put");
+        key(&mut app, &ctx, Key::ArrowDown);
+        assert!(
+            focused(&ctx, sidebar::header_id(Group::Containers)),
+            "a folded group's rows are not stops"
+        );
+        key(&mut app, &ctx, Key::ArrowUp);
+        key(&mut app, &ctx, Key::ArrowRight);
+        assert!(!app.sections.prefs.is_folded(Group::Backup), "Right unfolds");
+
+        key(&mut app, &ctx, Key::End);
+        assert!(focused(&ctx, sidebar::row_id(Section::Settings)));
+        key(&mut app, &ctx, Key::ArrowDown);
+        assert!(focused(&ctx, sidebar::row_id(Section::Settings)), "Down stops at the end");
+        key(&mut app, &ctx, Key::Home);
+        assert!(focused(&ctx, sidebar::row_id(Section::Dashboard)));
+
+        // Enter opens a row and toggles a header.
+        key(&mut app, &ctx, Key::ArrowDown);
+        key(&mut app, &ctx, Key::Enter);
+        assert!(app.sections.prefs.is_folded(Group::Backup), "Enter on a header folds it");
+        key(&mut app, &ctx, Key::Enter);
+        assert!(!app.sections.prefs.is_folded(Group::Backup));
+        key(&mut app, &ctx, Key::ArrowDown);
+        key(&mut app, &ctx, Key::Enter);
+        assert_eq!(app.nav.current(), &Route::Jobs, "Enter on a row opens it");
+    }
+
+    #[test]
+    fn back_and_forward_have_keys() {
+        let (mut app, ctx, _handler) = seeded_app();
+        app.go(Route::Jobs);
+        app.go(Route::Activity);
+        frame(&mut app, &ctx, WIDE);
+        frame_with(
+            &mut app,
+            &ctx,
+            WIDE,
+            Modifiers::ALT,
+            vec![press(Key::ArrowLeft, Modifiers::ALT)],
+        );
+        assert_eq!(app.nav.current(), &Route::Jobs);
+        frame_with(
+            &mut app,
+            &ctx,
+            WIDE,
+            Modifiers::ALT,
+            vec![press(Key::ArrowRight, Modifiers::ALT)],
+        );
+        assert_eq!(app.nav.current(), &Route::Activity);
+    }
+
+    // -- a narrow window (§3.6) ------------------------------------------------
+
+    #[test]
+    fn a_narrow_window_has_a_strip_of_icons_and_ctrl_b_overrides_the_width() {
+        let (mut app, ctx, _handler) = seeded_app();
+        app.found = fixtures::found();
+        app.go(Route::Jobs);
+        let narrow = egui::vec2(1000.0, 700.0);
+
+        let text = painted(&mut app, &ctx, WIDE);
+        assert_eq!(rail_width(&ctx), gui::theme::size::RAIL);
+        assert!(says(&text, "BACKUP") && text.iter().any(|t| t == "Restore"));
+
+        let text = painted(&mut app, &ctx, narrow);
+        assert!(app.sidebar_collapsed(narrow.x));
+        assert_eq!(rail_width(&ctx), gui::theme::size::RAIL_COLLAPSED);
+        assert!(!says(&text, "BACKUP"), "headers become hairlines: {text:?}");
+        assert!(!text.iter().any(|t| t == "Restore"), "and labels move into tooltips");
+        // Still every row: the strip is the same list.
+        assert!(app.sidebar_model().shows(Section::Containers(ContainersPage::Volumes)));
+
+        // Ctrl+B, at a width where the sidebar would be open.
+        frame_with(
+            &mut app,
+            &ctx,
+            WIDE,
+            Modifiers::COMMAND,
+            vec![press(Key::B, Modifiers::COMMAND)],
+        );
+        frame(&mut app, &ctx, WIDE);
+        assert!(app.sidebar_collapsed(WIDE.x));
+        assert_eq!(rail_width(&ctx), gui::theme::size::RAIL_COLLAPSED);
+        frame_with(
+            &mut app,
+            &ctx,
+            WIDE,
+            Modifiers::COMMAND,
+            vec![press(Key::B, Modifiers::COMMAND)],
+        );
+        assert!(!app.sidebar_collapsed(WIDE.x));
+        assert_eq!(app.sections.prefs.sidebar_collapsed, None, "back to following the window");
+    }
+
+    #[test]
+    fn the_new_screens_fit_every_supported_width() {
+        let (mut app, ctx, _handler) = seeded_app();
+        app.found = fixtures::found();
+        let mut routes: Vec<Route> =
+            SettingsSection::ALL.iter().map(|s| Route::Settings(*s)).collect();
+        routes.push(Route::Containers(ContainersPage::Containers));
+        routes.push(Route::Wsl(WslPage::Distributions));
+        routes.push(Route::Providers);
+        for size in [egui::vec2(900.0, 600.0), egui::vec2(1100.0, 720.0), egui::vec2(1600.0, 900.0)]
+        {
+            for route in &routes {
+                app.go(route.clone());
+                frame(&mut app, &ctx, size);
+                let widest = widest_x(&mut app, &ctx, size);
+                assert!(widest <= size.x + 0.5, "{route:?} at {}px draws out to {widest}", size.x);
+            }
+        }
+    }
+
+    // -- and it comes to rest ---------------------------------------------------
+
+    #[test]
+    fn the_sidebar_and_the_settings_pages_come_to_rest() {
+        let (mut app, ctx, _handler) = seeded_app();
+        app.found = fixtures::found();
+        if let Some(s) = &mut app.data.snapshot {
+            s.active_runs.clear();
+        }
+        app.toasts.clear();
+        let mut routes: Vec<Route> =
+            SettingsSection::ALL.iter().map(|s| Route::Settings(*s)).collect();
+        routes.push(Route::Containers(ContainersPage::Containers));
+        for route in routes {
+            app.go(route.clone());
+            app.toggle_group(Group::Developer);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut quiet = 0;
+            while quiet < 5 && std::time::Instant::now() < deadline {
+                let output = frame_with(&mut app, &ctx, WIDE, Modifiers::NONE, Vec::new());
+                let idle = output
+                    .viewport_output
+                    .values()
+                    .all(|v| v.repaint_delay >= std::time::Duration::from_secs(1));
+                if idle {
+                    quiet += 1;
+                } else {
+                    quiet = 0;
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+            assert!(quiet >= 5, "{route:?} keeps asking for repaints");
+        }
+    }
+}
+
+/// The components the job editor and the choosers are built on next, driven
+/// with nothing of Settings in sight.
+mod shared_components {
+    use super::*;
+    use egui::{Event, Key, Modifiers};
+    use gui::components::{self, Subnav, SubnavItem};
+    use gui::icons::Icon;
+
+    const SIZE: egui::Vec2 = egui::vec2(900.0, 600.0);
+
+    /// One frame of a two-line sub-navigation, as the job editor will use
+    /// it; returns what was picked.
+    fn subnav_frame(ctx: &egui::Context, selected: usize, events: Vec<Event>) -> Option<usize> {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SIZE)),
+            events,
+            ..Default::default()
+        };
+        let mut picked = None;
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.horizontal_top(|ui| {
+                    picked = Subnav::new("job-editor")
+                        .group("Job")
+                        .item(SubnavItem::new("Sources").icon(Icon::Folder).value("3 folders"))
+                        .item(
+                            SubnavItem::new("Schedule")
+                                .icon(Icon::Clock)
+                                .value("Daily at 02:00")
+                                .dirty(true),
+                        )
+                        .group("After")
+                        .item(SubnavItem::new("Retention").icon(Icon::History).count("7"))
+                        .show(ui, selected);
+                });
+            });
+        });
+        picked
+    }
+
+    fn press(key: Key) -> Event {
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn the_sub_navigation_reports_what_was_picked_and_knows_nothing_else() {
+        // The window's context, for its fonts and theme; nothing of the
+        // window is drawn.
+        let (_app, ctx, _handler) = seeded_app();
+        let id = |index| Subnav::item_id("job-editor", index);
+
+        assert_eq!(subnav_frame(&ctx, 0, Vec::new()), None, "drawing picks nothing");
+        ctx.memory_mut(|m| m.request_focus(id(0)));
+        subnav_frame(&ctx, 0, Vec::new());
+        assert!(ctx.memory(|m| m.has_focus(id(0))));
+
+        // Down crosses the header between the second and third items:
+        // headers are not items and are not stops.
+        subnav_frame(&ctx, 0, vec![press(Key::ArrowDown)]);
+        subnav_frame(&ctx, 0, Vec::new());
+        assert!(ctx.memory(|m| m.has_focus(id(1))));
+        subnav_frame(&ctx, 0, vec![press(Key::End)]);
+        subnav_frame(&ctx, 0, Vec::new());
+        assert!(ctx.memory(|m| m.has_focus(id(2))), "End reaches the last item");
+        subnav_frame(&ctx, 0, vec![press(Key::Home)]);
+        subnav_frame(&ctx, 0, Vec::new());
+        assert!(ctx.memory(|m| m.has_focus(id(0))));
+
+        subnav_frame(&ctx, 0, vec![press(Key::ArrowDown)]);
+        subnav_frame(&ctx, 0, Vec::new());
+        assert_eq!(
+            subnav_frame(&ctx, 0, vec![press(Key::Enter)]),
+            Some(1),
+            "Enter picks the focused item, and the caller decides what that means"
+        );
+        // Picking the one already selected is not reported as a change.
+        ctx.memory_mut(|m| m.request_focus(id(0)));
+        subnav_frame(&ctx, 0, Vec::new());
+        assert_eq!(subnav_frame(&ctx, 0, vec![press(Key::Enter)]), None);
+    }
+
+    #[test]
+    fn tabs_report_the_tab_that_was_chosen() {
+        let (_app, ctx, _handler) = seeded_app();
+        let run = |events: Vec<Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SIZE)),
+                events,
+                ..Default::default()
+            };
+            let mut picked = None;
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    picked = components::tabs(
+                        ui,
+                        "chooser",
+                        &[("Folders", Some(3)), ("Containers", None), ("WSL", Some(2))],
+                        0,
+                    );
+                });
+            });
+            picked
+        };
+        assert_eq!(run(Vec::new()), None);
+        ctx.memory_mut(|m| m.request_focus(components::tab_id("chooser", 2)));
+        run(Vec::new());
+        assert_eq!(run(vec![press(Key::Enter)]), Some(2));
+        // The one that is already showing is not a change.
+        ctx.memory_mut(|m| m.request_focus(components::tab_id("chooser", 0)));
+        run(Vec::new());
+        assert_eq!(run(vec![press(Key::Enter)]), None);
+    }
 }

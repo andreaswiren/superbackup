@@ -384,7 +384,7 @@ pub fn gallery() -> Vec<Shot> {
             size: [1100.0, 720.0],
             dark: true,
             refine: None,
-            setup: |app| app.go(Route::About),
+            setup: |app| app.go(Route::Settings(SettingsSection::About)),
         },
         Shot {
             name: "24-unlock-modal",
@@ -952,6 +952,139 @@ pub fn gallery() -> Vec<Shot> {
                 app.go(Route::Providers);
             },
         },
+        // -- the grouped sidebar and structured Settings (70-79) --------------
+        Shot {
+            name: "70-sidebar-groups",
+            size: [1280.0, 800.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                app.found = fixtures::found();
+                app.go(Route::Dashboard);
+            },
+        },
+        Shot {
+            name: "71-settings-general",
+            size: [1280.0, 800.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                app.found = fixtures::found();
+                app.go(Route::Settings(SettingsSection::General));
+            },
+        },
+        Shot {
+            name: "72-settings-containers-wsl",
+            size: [1280.0, 800.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                app.found = fixtures::found();
+                app.sections.prefs.containers.staging_dir =
+                    Some(std::path::PathBuf::from(r"D:\superbackup-staging"));
+                app.go(Route::Settings(SettingsSection::Containers));
+            },
+        },
+        Shot {
+            name: "72b-settings-containers-wsl-one-column",
+            size: [1100.0, 720.0],
+            dark: false,
+            refine: None,
+            setup: |app| {
+                app.found = fixtures::found();
+                app.go(Route::Settings(SettingsSection::Containers));
+            },
+        },
+        Shot {
+            name: "73-settings-vault",
+            size: [1280.0, 800.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                app.found = fixtures::found();
+                app.screens.settings.passkeys_preview =
+                    Some(vec![("YubiKey on my keyring".into(), "Added 14 Nov 2026".into())]);
+                app.go(Route::Settings(SettingsSection::Security));
+            },
+        },
+        Shot {
+            name: "74-sidebar-narrow",
+            size: [1000.0, 700.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                app.found = fixtures::found();
+                app.go(Route::Jobs);
+            },
+        },
+        Shot {
+            name: "75-sidebar-engine-off",
+            size: [1280.0, 800.0],
+            dark: false,
+            refine: None,
+            setup: |app| {
+                app.found = fixtures::found_engine_off();
+                app.go(Route::Containers(super::nav::ContainersPage::Containers));
+            },
+        },
+        Shot {
+            name: "76-sidebar-folded-and-tabs",
+            size: [1100.0, 720.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                app.found = fixtures::found();
+                app.sections.prefs.set_folded(super::nav::Group::Containers, true);
+                app.sections.prefs.set_folded(super::nav::Group::Wsl, true);
+                app.go(Route::Providers);
+            },
+        },
+        Shot {
+            name: "77-settings-terminal",
+            size: [1100.0, 720.0],
+            dark: false,
+            refine: None,
+            setup: |app| app.go(Route::Settings(SettingsSection::Terminal)),
+        },
+        Shot {
+            name: "78-settings-advanced-remote",
+            size: [1100.0, 720.0],
+            dark: true,
+            refine: None,
+            setup: |app| app.go_setting(super::nav::SettingsAnchor::Remote),
+        },
+        Shot {
+            name: "78b-settings-updates",
+            size: [1100.0, 720.0],
+            dark: true,
+            refine: None,
+            setup: |app| app.go(Route::Settings(SettingsSection::Updates)),
+        },
+        Shot {
+            name: "78c-settings-machine-service",
+            size: [1100.0, 720.0],
+            dark: false,
+            refine: None,
+            setup: |app| app.go(Route::Settings(SettingsSection::Service)),
+        },
+        Shot {
+            name: "78d-settings-notifications",
+            size: [1100.0, 720.0],
+            dark: true,
+            refine: None,
+            setup: |app| app.go(Route::Settings(SettingsSection::Notifications)),
+        },
+        Shot {
+            name: "79-containers-no-engine",
+            size: [1100.0, 720.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                // Nothing found, and the section asked for anyway.
+                app.sections.prefs.show_containers = super::sections::Visibility::Always;
+                app.go(Route::Containers(super::nav::ContainersPage::Containers));
+            },
+        },
     ]
 }
 
@@ -1227,6 +1360,9 @@ fn sample_listing() -> superbackup_core::ipc::protocol::ListingReply {
 
 /// The name of the sheet that shows one screen in every built-in theme.
 pub const THEME_STRIP: &str = "42-theme-strip";
+/// The same for the grouped sidebar and a settings page: every row, header,
+/// chip, card, switch and combo of the sections redesign in every theme.
+pub const SECTIONS_STRIP: &str = "79b-sections-theme-strip";
 
 /// Render every shot into `dir`, with the icon sheets and the theme strip
 /// beside them.
@@ -1242,7 +1378,8 @@ pub fn write_gallery(dir: &Path) -> std::io::Result<()> {
     for (name, pixels_per_point) in ICON_SHEETS {
         save(name, icon_sheet(pixels_per_point))?;
     }
-    save(THEME_STRIP, theme_strip())
+    save(THEME_STRIP, theme_strip())?;
+    save(SECTIONS_STRIP, sections_strip())
 }
 
 /// A custom theme for the Appearance shots: "Graphite Warm", the one the
@@ -1291,16 +1428,36 @@ fn edit_the_custom_theme(app: &mut App, picker: Option<usize>) {
 /// the ten built-in themes, as a single sheet: two columns, five rows, in the
 /// order the themes ship. Each tile carries its theme's name.
 pub fn theme_strip() -> image::RgbaImage {
-    const TILE: [f32; 2] = [1100.0, 720.0];
-    const COLUMNS: u32 = 2;
-    const GAP: u32 = 16;
-    let shot = Shot {
+    strip_of(Shot {
         name: THEME_STRIP,
-        size: TILE,
+        size: STRIP_TILE,
         dark: true,
         refine: None,
         setup: |app| app.go(Route::Dashboard),
-    };
+    })
+}
+
+/// Settings › Containers & WSL, with both optional groups in the sidebar and
+/// the engine not answering on one tile's worth of states, in each theme.
+pub fn sections_strip() -> image::RgbaImage {
+    strip_of(Shot {
+        name: SECTIONS_STRIP,
+        size: STRIP_TILE,
+        dark: true,
+        refine: None,
+        setup: |app| {
+            app.found = fixtures::found();
+            app.go(Route::Settings(SettingsSection::Containers));
+        },
+    })
+}
+
+const STRIP_TILE: [f32; 2] = [1100.0, 720.0];
+
+fn strip_of(shot: Shot) -> image::RgbaImage {
+    const TILE: [f32; 2] = STRIP_TILE;
+    const COLUMNS: u32 = 2;
+    const GAP: u32 = 16;
     let themes = &crate::gui::themes::built_in().themes;
     let (tile_w, tile_h) = (TILE[0] as u32, TILE[1] as u32);
     let rows = (themes.len() as u32).div_ceil(COLUMNS);
@@ -1356,7 +1513,10 @@ fn capture_with(
     // Several frames: fonts, layout and the animation clock all settle.
     let mut refine = shot.refine;
     let mut first = true;
-    rasterise(&ctx, shot.size, pixels_per_point, 4, |ctx| {
+    // A shot that opens Settings on one card is also a shot of the page
+    // having scrolled there, which waits for the layout to hold still.
+    let frames = if app.screens.settings.reveal.is_some() { 8 } else { 4 };
+    rasterise(&ctx, shot.size, pixels_per_point, frames, |ctx| {
         if !first {
             // On the far side of the first frame, which is where an editor
             // has loaded its draft and stopped resetting its own flags.
@@ -1749,6 +1909,11 @@ mod tests {
             "restore",
             "settings",
             "about",
+            "sidebar-groups",
+            "sidebar-narrow",
+            "settings-containers-wsl",
+            "settings-vault",
+            "settings-terminal",
             "onboarding",
             "appearance",
             "theme-editor",
