@@ -126,7 +126,7 @@ pub fn text_capped(ui: &mut Ui, value: &str, ty: Type, color: Color32, max_width
 pub fn elide_to_width(ui: &Ui, value: &str, ty: Type, width: f32, from_left: bool) -> String {
     let font = ty.font();
     let measure = |s: &str| {
-        ui.fonts(|f| f.layout_no_wrap(s.to_owned(), font.clone(), Color32::WHITE).size().x)
+        ui.fonts(|f| f.layout_no_wrap(s.to_owned(), font.clone(), Color32::PLACEHOLDER).size().x)
     };
     if measure(value) <= width {
         return value.to_string();
@@ -305,7 +305,8 @@ impl<'a> Button<'a> {
         let t = theme::tokens(ui.ctx());
         let h = self.size.height();
         let label_style = self.size.label_style();
-        let g = galley(ui, self.label, label_style, Color32::WHITE);
+        // Measured here, painted further down in the colour the state calls for.
+        let g = galley(ui, self.label, label_style, Color32::PLACEHOLDER);
 
         let icon_size = if self.size == ButtonSize::Compact { 14.0 } else { 16.0 };
         let pad = if self.size == ButtonSize::Compact { 10.0 } else { 12.0 };
@@ -409,7 +410,7 @@ impl<'a> Button<'a> {
                 } else {
                     t.danger_fill
                 };
-                (fill, Stroke::new(1.0_f32, t.danger_fill_border), Color32::WHITE)
+                (fill, Stroke::new(1.0_f32, t.danger_fill_border), t.text_ondanger)
             }
             Variant::Secondary => {
                 let fill = if pressed {
@@ -985,7 +986,10 @@ fn paint_check_box(ui: &Ui, rect: Rect, checked: bool, enabled: bool, partial: b
             Stroke::new(1.0_f32, if enabled { t.accent_fill_border } else { t.border_subtle }),
             StrokeKind::Inside,
         );
-        let ink = if enabled { Color32::WHITE } else { t.text_disabled };
+        // The tick sits on the accent fill, so it is the accent's label colour:
+        // near-black on Graphite's copper, white on Paper's. A literal white
+        // here was a 2:1 tick on seven of the ten themes.
+        let ink = if enabled { t.text_oncolor } else { t.text_disabled };
         if partial {
             // A filled square, not a tick: "everything inside" (R-3).
             ui.painter().rect_filled(rect.shrink(4.0), CornerRadius::same(1), ink);
@@ -1128,7 +1132,7 @@ pub fn toggle(
                         ui.painter().circle_filled(
                             Pos2::new(track.right() - 10.0, track.center().y),
                             8.0,
-                            Color32::WHITE,
+                            t.text_oncolor,
                         );
                     } else {
                         let fill =
@@ -1229,7 +1233,7 @@ fn paint_toggle(ui: &Ui, rect: Rect, on: bool, enabled: bool, focused: bool) {
         ui.painter().circle_filled(
             Pos2::new(track.right() - 10.0, track.center().y),
             8.0,
-            Color32::WHITE,
+            t.text_oncolor,
         );
     } else {
         let fill = if enabled { t.bg_raised } else { theme::alpha(t.bg_raised, 0.5) };
@@ -2497,8 +2501,35 @@ pub fn code_block(ui: &mut Ui, content: &str, max_height: f32, severity: Option<
 // ---------------------------------------------------------------------------
 
 /// A `micro` column header in `text.muted`, with a sort chevron when sorted.
+///
+/// The header row has no fill; what separates it from the rows is a 1px
+/// `border.subtle` rule along its foot. Each heading draws its own stretch of
+/// that rule, reaching half-way into the gap on either side, so the stretches
+/// of neighbouring columns meet and the row reads as one line whichever
+/// columns a narrow window has dropped.
 pub fn table_header(ui: &mut Ui, label: &str, sorted: Option<bool>) -> Response {
     let t = theme::tokens(ui.ctx());
+    let cell = ui.max_rect();
+    if cell.width().is_finite() && cell.height().is_finite() {
+        // A table clips a column to its own cell, which would leave the rule
+        // broken at every gap; so this one stroke is allowed across the gap,
+        // and no further — sideways only, never past the header's own height.
+        // A side on which the cell is itself cut short — a table wider than
+        // the pane it is in — is left cut.
+        let reach = ui.spacing().item_spacing.x;
+        let mut clip = ui.clip_rect();
+        if clip.left() <= cell.left() {
+            clip.min.x -= reach;
+        }
+        if clip.right() >= cell.right() {
+            clip.max.x += reach;
+        }
+        egui::Painter::new(ui.ctx().clone(), ui.layer_id(), clip).hline(
+            (cell.left() - reach)..=(cell.right() + reach),
+            cell.bottom() - 0.5,
+            Stroke::new(1.0_f32, t.border_subtle),
+        );
+    }
     let colour = if sorted.is_some() { t.text_primary } else { t.text_muted };
     let mut response = None;
     ui.horizontal(|ui| {
@@ -2870,11 +2901,7 @@ pub fn modal<R>(
                     offset: [0, 10],
                     blur: 40,
                     spread: 0,
-                    color: if t.dark {
-                        Color32::from_black_alpha(140)
-                    } else {
-                        Color32::from_rgba_unmultiplied(0x17, 0x1B, 0x21, 51)
-                    },
+                    color: theme::shadow(&t, 2),
                 }),
         )
         .show(ctx, |ui| {

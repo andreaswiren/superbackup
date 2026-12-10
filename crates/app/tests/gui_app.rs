@@ -138,6 +138,149 @@ fn every_screen_renders_in_both_themes() {
     }
 }
 
+/// Every route, laid out in each of the ten built-in themes, and again under
+/// each accent swatch on the two defaults. A theme is data, so "it renders" is
+/// not in doubt for any one of them — what this catches is a screen that
+/// reaches for a colour the palette does not have, in a theme nobody had on
+/// screen when they wrote it.
+#[test]
+fn every_screen_renders_in_every_built_in_theme() {
+    let built_in = gui::themes::built_in();
+    for theme in &built_in.themes {
+        let (mut app, ctx, _handler) = seeded_app();
+        app.data.settings.theme = if theme.dark {
+            superbackup_core::model::Theme::Dark
+        } else {
+            superbackup_core::model::Theme::Light
+        };
+        // Choosing makes the preference this window's own, so the mode has to be
+        // chosen with it: the old setting above is no longer consulted.
+        app.look.set_mode(app.data.settings.theme).expect("a mode can be chosen");
+        app.look.set_theme(&theme.id).expect("a built-in theme can be chosen");
+        for route in gui::nav::Route::every() {
+            app.go(route.clone());
+            frame(&mut app, &ctx, egui::vec2(1100.0, 720.0));
+        }
+        assert_eq!(app.look.current().theme_id, theme.id);
+        assert_eq!(gui::theme::tokens(&ctx), theme.tokens(None), "{}", theme.id);
+    }
+    for swatch in &built_in.accents {
+        let (mut app, ctx, _handler) = seeded_app();
+        app.look
+            .set_accent(gui::appearance::Accent::Swatch(swatch.id.clone()))
+            .expect("a swatch can be chosen");
+        app.go(gui::nav::Route::Settings(gui::nav::SettingsSection::Appearance));
+        frame(&mut app, &ctx, egui::vec2(1100.0, 720.0));
+        app.go(gui::nav::Route::Dashboard);
+        frame(&mut app, &ctx, egui::vec2(1100.0, 720.0));
+    }
+}
+
+/// The editor, with a theme open: the whole window wears the draft, a change
+/// to a seed is on screen in the next frame, and Cancel puts back exactly the
+/// palette that was there before — nothing about the draft was ever saved.
+#[test]
+fn the_theme_editor_previews_on_the_whole_window_and_cancel_restores_exactly() {
+    let scratch =
+        std::env::temp_dir().join(format!("sb-gui-editor-{}", uuid::Uuid::new_v4().simple()));
+    let (mut app, ctx, _handler) = seeded_app();
+    app.look = gui::appearance::Look::open_at(scratch.clone());
+    app.look.set_mode(superbackup_core::model::Theme::Dark).expect("saved");
+    let size = egui::vec2(1100.0, 720.0);
+    frame(&mut app, &ctx, size);
+    let before = gui::theme::tokens(&ctx);
+    assert_eq!(before, gui::theme::Tokens::dark());
+
+    let id = app.look.library.duplicate("graphite", "Mine").expect("created");
+    app.look.library_changed();
+    app.open_theme_editor(&id);
+    assert_eq!(*app.nav.current(), gui::nav::Route::ThemeEditor);
+    frame(&mut app, &ctx, size);
+    assert_eq!(gui::theme::tokens(&ctx), before, "an unchanged copy looks like its original");
+
+    let canvas = gui::theme::parse_hex("#203040").expect("a colour");
+    app.screens.appearance.editor.as_mut().expect("open").set_seed(1, canvas);
+    frame(&mut app, &ctx, size);
+    assert_eq!(gui::theme::tokens(&ctx).bg_canvas, canvas, "the draft is on the whole window");
+    // …and on disk the theme is still what it was.
+    let on_disk = gui::theme_library::Library::load(scratch.join("themes"));
+    assert_eq!(on_disk.custom(&id).expect("saved").def.seeds, gui::theme::Seeds::graphite());
+
+    app.close_theme_editor();
+    frame(&mut app, &ctx, size);
+    assert_eq!(gui::theme::tokens(&ctx), before, "cancel restores exactly");
+    assert_eq!(
+        *app.nav.current(),
+        gui::nav::Route::Settings(gui::nav::SettingsSection::Appearance)
+    );
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+/// Leaving the editor with unsaved changes — by the sidebar, a shortcut,
+/// anything — brings the window back and asks, once. Saved changes do not.
+#[test]
+fn leaving_the_editor_with_unsaved_changes_asks_before_dropping_them() {
+    let scratch =
+        std::env::temp_dir().join(format!("sb-gui-leave-{}", uuid::Uuid::new_v4().simple()));
+    let (mut app, ctx, _handler) = seeded_app();
+    app.look = gui::appearance::Look::open_at(scratch.clone());
+    let size = egui::vec2(1100.0, 720.0);
+    let id = app.look.library.duplicate("graphite", "Mine").expect("created");
+    app.look.library_changed();
+    app.open_theme_editor(&id);
+    frame(&mut app, &ctx, size);
+
+    let teal = gui::theme::parse_hex("#45B8AC").expect("a colour");
+    app.screens.appearance.editor.as_mut().expect("open").set_seed(7, teal);
+    app.go(gui::nav::Route::Jobs);
+    frame(&mut app, &ctx, size);
+    assert_eq!(*app.nav.current(), gui::nav::Route::ThemeEditor, "brought back");
+    assert_eq!(app.screens.appearance.leaving, Some(gui::nav::Route::Jobs), "and asked");
+    assert!(app.screens.appearance.editor.is_some(), "with the changes intact");
+
+    // Saved, there is nothing to ask about.
+    app.screens.appearance.leaving = None;
+    app.save_theme();
+    let saved = gui::theme_library::Library::load(scratch.join("themes"));
+    assert_eq!(saved.custom(&id).expect("saved").def.seeds.accent, teal);
+    app.go(gui::nav::Route::Jobs);
+    frame(&mut app, &ctx, size);
+    assert_eq!(*app.nav.current(), gui::nav::Route::Jobs);
+    assert!(app.screens.appearance.editor.is_none());
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+/// Import and export through the screen's own paths, in a temp folder: an
+/// exported draft is what was on screen, and importing it opens the editor on
+/// a copy with its own id.
+#[test]
+fn a_theme_exported_from_the_editor_imports_as_a_new_theme() {
+    let scratch =
+        std::env::temp_dir().join(format!("sb-gui-exchange-{}", uuid::Uuid::new_v4().simple()));
+    let (mut app, ctx, _handler) = seeded_app();
+    app.look = gui::appearance::Look::open_at(scratch.clone());
+    let size = egui::vec2(1100.0, 720.0);
+    let id = app.look.library.duplicate("sage", "Sage Mine").expect("created");
+    app.look.library_changed();
+    app.open_theme_editor(&id);
+    let shell = gui::theme::parse_hex("#C9D4C5").expect("a colour");
+    app.screens.appearance.editor.as_mut().expect("open").set_seed(0, shell);
+    let draft = app.screens.appearance.editor.as_ref().expect("open").draft.clone();
+
+    let file = scratch.join("exported.json");
+    app.export_theme_to(&draft, &file);
+    assert_eq!(gui::theme_library::read_theme(&file).expect("a theme file").seeds.shell, shell);
+
+    app.close_theme_editor();
+    app.import_theme_from(&file);
+    frame(&mut app, &ctx, size);
+    let open = app.screens.appearance.editor.as_ref().expect("the import is opened");
+    assert_eq!(open.saved.id, "sage-mine-2", "the id was taken, so it got a suffix");
+    assert_eq!(open.saved.seeds.shell, shell);
+    assert_eq!(app.look.library.custom.len(), 2);
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
 #[test]
 fn the_window_survives_a_daemon_that_refuses_everything() {
     let handler = Arc::new(MockHandler::new());

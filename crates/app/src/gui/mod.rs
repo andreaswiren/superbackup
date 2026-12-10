@@ -6,8 +6,10 @@
 //! # Shape
 //!
 //! * [`theme`], [`widgets`], [`icons`], [`format`], [`copy`] — the design
-//!   system: tokens, the eighteen components, the icon set, the formatting
-//!   rules, and every user-facing string.
+//!   system: tokens and the engine that derives them from a theme's seeds, the
+//!   eighteen components, the icon set, the formatting rules, and every
+//!   user-facing string.
+//! * [`themes`] — the ten themes that ship and the eight accent swatches.
 //! * [`data`], [`viewmodel`], [`validation`] — what each screen *says*,
 //!   computed without a rendering context so it can be tested directly.
 //! * [`daemon`] — the IPC link, with a mock transport for development.
@@ -23,7 +25,9 @@ use superbackup_core::paths::Paths;
 use nav::{Route, SettingsSection};
 
 pub mod app;
+pub mod appearance;
 pub mod copy;
+pub mod copy_appearance;
 pub mod daemon;
 pub mod data;
 pub mod fixtures;
@@ -36,8 +40,11 @@ pub mod nav;
 pub mod passkey;
 pub mod render;
 pub mod screens;
+pub mod shell;
 pub mod terminal;
 pub mod theme;
+pub mod theme_library;
+pub mod themes;
 pub mod toasts;
 pub mod validation;
 pub mod viewmodel;

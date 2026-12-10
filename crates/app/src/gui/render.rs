@@ -598,6 +598,76 @@ pub fn gallery() -> Vec<Shot> {
             },
         },
         Shot {
+            name: "40-settings-appearance",
+            size: [1280.0, 1040.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                with_a_custom_theme(app);
+                app.go(Route::Settings(SettingsSection::Appearance));
+            },
+        },
+        Shot {
+            name: "40b-settings-appearance-paper",
+            size: [1280.0, 1040.0],
+            dark: false,
+            refine: None,
+            setup: |app| {
+                with_a_custom_theme(app);
+                app.go(Route::Settings(SettingsSection::Appearance));
+            },
+        },
+        Shot {
+            name: "40c-settings-appearance-accent",
+            size: [1100.0, 720.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                // An accent override in force, at the default window size:
+                // every miniature, and the window itself, in teal.
+                let _ = app.look.set_accent(crate::gui::appearance::Accent::Swatch("teal".into()));
+                app.go(Route::Settings(SettingsSection::Appearance));
+            },
+        },
+        Shot {
+            name: "41-theme-editor",
+            size: [1440.0, 900.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                with_a_custom_theme(app);
+                edit_the_custom_theme(app, Some(7));
+            },
+        },
+        Shot {
+            name: "41b-theme-editor-adjusted",
+            size: [1440.0, 900.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                // An accent too dark to read on this theme: the Readability
+                // card says which colours were moved, and to what.
+                with_a_custom_theme(app);
+                edit_the_custom_theme(app, None);
+                if let Some(editor) = &mut app.screens.appearance.editor {
+                    if let Ok(brown) = crate::gui::theme::parse_hex("#7A4A2E") {
+                        editor.set_seed(7, brown);
+                    }
+                }
+            },
+        },
+        Shot {
+            name: "41c-theme-editor-900",
+            size: [900.0, 600.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                // The smallest window: one column.
+                with_a_custom_theme(app);
+                edit_the_custom_theme(app, None);
+            },
+        },
+        Shot {
             name: "32-daemon-unreachable",
             size: [1100.0, 720.0],
             dark: true,
@@ -613,7 +683,7 @@ pub fn gallery() -> Vec<Shot> {
         // -- terminal dock. Every terminal here is a scripted one: see
         // `gui::terminal::demo`.
         Shot {
-            name: "40-terminal-dark",
+            name: "50-terminal-dark",
             size: [1100.0, 720.0],
             dark: true,
             refine: None,
@@ -624,7 +694,7 @@ pub fn gallery() -> Vec<Shot> {
             },
         },
         Shot {
-            name: "41-terminal-split-light",
+            name: "51-terminal-split-light",
             size: [1100.0, 720.0],
             dark: false,
             setup: |app| {
@@ -641,7 +711,7 @@ pub fn gallery() -> Vec<Shot> {
             }),
         },
         Shot {
-            name: "42-terminal-empty-dark",
+            name: "52-terminal-empty-dark",
             size: [1100.0, 720.0],
             dark: true,
             refine: None,
@@ -651,7 +721,7 @@ pub fn gallery() -> Vec<Shot> {
             },
         },
         Shot {
-            name: "43-terminal-maximised-dark",
+            name: "53-terminal-maximised-dark",
             size: [1100.0, 720.0],
             dark: true,
             setup: |app| {
@@ -666,7 +736,7 @@ pub fn gallery() -> Vec<Shot> {
         // An administrator pane, and beside it what splitting one gives:
         // an ordinary shell.
         Shot {
-            name: "44-terminal-administrator-dark",
+            name: "54-terminal-administrator-dark",
             size: [1100.0, 720.0],
             dark: true,
             setup: |app| {
@@ -681,7 +751,7 @@ pub fn gallery() -> Vec<Shot> {
             }),
         },
         Shot {
-            name: "45-terminal-administrator-light",
+            name: "55-terminal-administrator-light",
             size: [1100.0, 720.0],
             dark: false,
             refine: None,
@@ -695,7 +765,7 @@ pub fn gallery() -> Vec<Shot> {
         // The menu an administrator shell is chosen from, and the dock
         // waiting for Windows to answer about one.
         Shot {
-            name: "46-terminal-new-menu-dark",
+            name: "56-terminal-new-menu-dark",
             size: [1100.0, 720.0],
             dark: true,
             refine: None,
@@ -935,7 +1005,11 @@ fn sample_listing() -> superbackup_core::ipc::protocol::ListingReply {
     }
 }
 
-/// Render every shot into `dir`, and the icon sheets beside them.
+/// The name of the sheet that shows one screen in every built-in theme.
+pub const THEME_STRIP: &str = "42-theme-strip";
+
+/// Render every shot into `dir`, with the icon sheets and the theme strip
+/// beside them.
 pub fn write_gallery(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let save = |name: &str, image: image::RgbaImage| {
@@ -948,30 +1022,121 @@ pub fn write_gallery(dir: &Path) -> std::io::Result<()> {
     for (name, pixels_per_point) in ICON_SHEETS {
         save(name, icon_sheet(pixels_per_point))?;
     }
-    Ok(())
+    save(THEME_STRIP, theme_strip())
+}
+
+/// A custom theme for the Appearance shots: "Graphite Warm", the one the
+/// mockups show. Put straight into the library's list, with a folder that is
+/// named but never created — the harness draws, it does not click, and
+/// nothing here writes.
+fn with_a_custom_theme(app: &mut App) {
+    use crate::gui::theme::{parse_hex, Seeds};
+    use crate::gui::theme_library::{CustomTheme, Library};
+
+    let colours = [
+        "#181614", "#201E1B", "#292623", "#33302C", "#3E3A35", "#EFEAE4", "#A39C93", "#D9B24C",
+        "#6FC27F", "#E8A33D", "#F26D6D", "#56B9B0",
+    ];
+    let mut seeds = Seeds::graphite().to_array();
+    for (slot, colour) in seeds.iter_mut().zip(colours) {
+        if let Ok(colour) = parse_hex(colour) {
+            *slot = colour;
+        }
+    }
+    let def = crate::gui::themes::ThemeDef {
+        id: "graphite-warm".into(),
+        name: "Graphite Warm".into(),
+        based_on: Some("graphite".into()),
+        description: String::new(),
+        seeds: Seeds::from_array(seeds),
+        ..crate::gui::themes::graphite()
+    };
+    let dir = std::env::temp_dir().join("superbackup-gallery-themes-never-created");
+    let file = dir.join("graphite-warm.json");
+    app.look.library = Library::load(dir);
+    app.look.library.custom.push(CustomTheme { def, file, contrast: Vec::new() });
+    app.look.library_changed();
+}
+
+/// Open the custom theme in the editor, optionally with one seed's colour
+/// popover showing.
+fn edit_the_custom_theme(app: &mut App, picker: Option<usize>) {
+    app.open_theme_editor("graphite-warm");
+    if let Some(editor) = &mut app.screens.appearance.editor {
+        editor.picker = picker;
+    }
+}
+
+/// One representative screen — the dashboard, with a job running — in each of
+/// the ten built-in themes, as a single sheet: two columns, five rows, in the
+/// order the themes ship. Each tile carries its theme's name.
+pub fn theme_strip() -> image::RgbaImage {
+    const TILE: [f32; 2] = [1100.0, 720.0];
+    const COLUMNS: u32 = 2;
+    const GAP: u32 = 16;
+    let shot = Shot {
+        name: THEME_STRIP,
+        size: TILE,
+        dark: true,
+        refine: None,
+        setup: |app| app.go(Route::Dashboard),
+    };
+    let themes = &crate::gui::themes::built_in().themes;
+    let (tile_w, tile_h) = (TILE[0] as u32, TILE[1] as u32);
+    let rows = (themes.len() as u32).div_ceil(COLUMNS);
+    let mut sheet = image::RgbaImage::from_pixel(
+        COLUMNS * tile_w + (COLUMNS + 1) * GAP,
+        rows * tile_h + (rows + 1) * GAP,
+        image::Rgba(crate::gui::theme::BLACK.to_array()),
+    );
+    for (index, theme) in themes.iter().enumerate() {
+        let tile = capture_with(&shot, 1.0, Some(theme));
+        let x = GAP + (index as u32 % COLUMNS) * (tile_w + GAP);
+        let y = GAP + (index as u32 / COLUMNS) * (tile_h + GAP);
+        image::imageops::replace(&mut sheet, &tile, i64::from(x), i64::from(y));
+    }
+    sheet
 }
 
 /// Lay out and rasterise one shot at 2x for a legible screenshot.
 pub fn capture(shot: &Shot) -> image::RgbaImage {
+    capture_with(shot, 2.0, None)
+}
+
+/// The same, at a chosen scale and — for the theme strip — in a named theme,
+/// with that theme's name written across the bottom of the image.
+fn capture_with(
+    shot: &Shot,
+    pixels_per_point: f32,
+    theme: Option<&crate::gui::themes::ThemeDef>,
+) -> image::RgbaImage {
+    let dark = theme.map(|t| t.dark).unwrap_or(shot.dark);
     let ctx = Context::default();
     // `Visuals::dark_mode` is what the window reads as "the OS theme".
-    ctx.set_visuals(if shot.dark { egui::Visuals::dark() } else { egui::Visuals::light() });
+    ctx.set_visuals(if dark { egui::Visuals::dark() } else { egui::Visuals::light() });
 
     let handler = Arc::new(superbackup_core::ipc::testing::MockHandler::new());
     let mut app = App::new_with_daemon(&ctx, Arc::new(MockDaemon::new(handler)));
     fixtures::seed(&mut app.data);
-    app.data.settings.theme = if shot.dark {
+    // The old setting, which a window with no appearance file follows: it
+    // picks dark or light, and so Graphite or Paper.
+    app.data.settings.theme = if dark {
         superbackup_core::model::Theme::Dark
     } else {
         superbackup_core::model::Theme::Light
     };
+    if let Some(theme) = theme {
+        // This window has no paths, so choosing a theme writes nothing.
+        let _ = app.look.set_mode(app.data.settings.theme);
+        let _ = app.look.set_theme(&theme.id);
+    }
     app.preview_mode();
     (shot.setup)(&mut app);
 
     // Several frames: fonts, layout and the animation clock all settle.
     let mut refine = shot.refine;
     let mut first = true;
-    rasterise(&ctx, shot.size, 2.0, 4, |ctx| {
+    rasterise(&ctx, shot.size, pixels_per_point, 4, |ctx| {
         if !first {
             // On the far side of the first frame, which is where an editor
             // has loaded its draft and stopped resetting its own flags.
@@ -981,6 +1146,9 @@ pub fn capture(shot: &Shot) -> image::RgbaImage {
         }
         first = false;
         app.frame(ctx);
+        if let Some(theme) = theme {
+            caption(ctx, &theme.name);
+        }
     })
 }
 
@@ -1022,6 +1190,25 @@ fn rasterise(
     let primitives = ctx.tessellate(output.shapes, pixels_per_point);
     canvas.draw(&primitives, pixels_per_point);
     canvas.into_image()
+}
+
+/// A theme's name, as a tag in the bottom-right corner of its tile.
+fn caption(ctx: &Context, name: &str) {
+    use crate::gui::theme::{self, radius, Type};
+    let t = theme::tokens(ctx);
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Tooltip,
+        egui::Id::new("gallery-theme-caption"),
+    ));
+    let galley = painter.layout_no_wrap(name.to_string(), Type::H2.font(), t.text_oncolor);
+    let size = galley.size() + Vec2::new(24.0, 12.0);
+    let screen = ctx.screen_rect();
+    let rect = Rect::from_min_size(
+        Pos2::new(screen.right() - size.x - 16.0, screen.bottom() - size.y - 40.0),
+        size,
+    );
+    painter.rect_filled(rect, radius::CONTROL, t.accent_fill);
+    painter.galley(rect.min + Vec2::new(12.0, 6.0), galley, t.text_oncolor);
 }
 
 // ---------------------------------------------------------------------------
@@ -1343,6 +1530,8 @@ mod tests {
             "settings",
             "about",
             "onboarding",
+            "appearance",
+            "theme-editor",
         ] {
             assert!(
                 names.iter().any(|n| n.contains(needle)),

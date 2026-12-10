@@ -1906,15 +1906,10 @@ fn show_new_project(
     Some(Modal::NewProject(state))
 }
 
+/// A project's colour, as typed. Hex is parsed in `theme` and nowhere else;
+/// this keeps the name its callers use and hands the work over.
 pub fn parse_hex(hex: &str) -> Option<egui::Color32> {
-    let hex = hex.trim_start_matches('#');
-    if hex.len() != 6 {
-        return None;
-    }
-    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-    Some(egui::Color32::from_rgb(r, g, b))
+    crate::gui::theme::parse_hex_typed(hex).ok()
 }
 
 fn show_cron_help(ctx: &egui::Context) -> Option<Modal> {
