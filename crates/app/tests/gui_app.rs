@@ -338,20 +338,46 @@ fn an_idle_window_asks_for_no_repaints() {
         s.active_runs.clear();
     }
     app.toasts.clear();
-    frame(&mut app, &ctx, egui::vec2(1100.0, 720.0));
-    let output = ctx.run(
-        egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1100.0, 720.0),
-            )),
-            ..Default::default()
-        },
-        |ctx| app.frame(ctx),
-    );
+    let size = egui::vec2(1100.0, 720.0);
+    let idle_after_a_frame = |app: &mut App| {
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            },
+            |ctx| app.frame(ctx),
+        );
+        output
+            .viewport_output
+            .values()
+            .all(|v| v.repaint_delay >= std::time::Duration::from_secs(1))
+    };
+    // What is asserted is that the window *becomes* idle and then stays so,
+    // not that its second frame is already idle.
+    //
+    // It used to be the second frame, and that held only for as long as the
+    // daemon's first replies happened to arrive before the first frame or
+    // after the second. They arrive on another thread, and each one wakes the
+    // window, as it must: a window that did not redraw when its data arrived
+    // would show stale data. When the terminal dock was merged the timing
+    // moved and this failed on the first attempt on both Windows and macOS in
+    // CI, having failed about one run in three on Linux before that.
+    //
+    // A window that really does keep asking — a countdown redrawn every
+    // frame, an animation that never ends — never produces five quiet frames
+    // in a row, so the property the test is named for is still what fails it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut quiet = 0;
+    while quiet < 5 && std::time::Instant::now() < deadline {
+        if idle_after_a_frame(&mut app) {
+            quiet += 1;
+        } else {
+            quiet = 0;
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
     assert!(
-        output.viewport_output.values().all(|v| v.repaint_delay
-            >= std::time::Duration::from_secs(1)),
+        quiet >= 5,
         "an idle window must not schedule a repaint: a laptop should not lose an hour of battery to it"
     );
 }

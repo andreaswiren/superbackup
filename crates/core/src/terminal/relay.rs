@@ -681,6 +681,29 @@ mod tests {
         }
     }
 
+    /// A command whose output is not in the command.
+    ///
+    /// These tests used to type `echo relay-ok` and wait for a line that was
+    /// exactly `relay-ok`. That passed on Windows and macOS and timed out on
+    /// Linux, every time, for a reason that had nothing to do with the relay:
+    /// the command is typed before the shell has started, so the terminal
+    /// echoes it at once, and `dash` then prints its prompt and the answer on
+    /// one line — `$ relay-ok`, which is not a line that equals `relay-ok`. A
+    /// shell with line editing redraws and happens to put it on its own line.
+    ///
+    /// Looking for the text anywhere would pass on the echo of what was
+    /// typed, and prove nothing. So what is typed is spelt so that it does
+    /// not contain what it prints, as `session`'s tests do it.
+    fn echo_relay_ok() -> &'static [u8] {
+        if cfg!(windows) {
+            // `^` escapes the next character and is itself removed.
+            b"echo relay-^ok\r"
+        } else {
+            // Two adjacent words, one of them quoted, are one word.
+            b"echo relay-'ok'\r"
+        }
+    }
+
     fn round_trip(frame: Frame) -> Frame {
         let mut bytes = Vec::new();
         frame.write_to(&mut bytes).expect("written");
@@ -795,9 +818,9 @@ mod tests {
     #[test]
     fn what_the_window_says_first_stays_above_what_the_shell_prints() {
         let relay = connect_after(Size { cols: 100, rows: 30 }, b"said-first\r\n");
-        relay.session.write(b"echo relay-ok\r");
+        relay.session.write(echo_relay_ok());
         wait_until("the echo to come back", || {
-            relay.session.snapshot().text().lines().any(|line| line.trim() == "relay-ok")
+            relay.session.snapshot().text().contains("relay-ok")
         });
         let shown = relay.session.snapshot().text();
         assert_eq!(shown.lines().next().map(str::trim), Some("said-first"), "{shown}");
@@ -811,9 +834,9 @@ mod tests {
     fn a_shell_at_the_far_end_of_a_relay_runs_what_is_typed_and_reports_how_it_ended() {
         let size = Size { cols: 100, rows: 30 };
         let relay = connect(size);
-        relay.session.write(b"echo relay-ok\r");
+        relay.session.write(echo_relay_ok());
         wait_until("the echo to come back", || {
-            relay.session.snapshot().text().lines().any(|line| line.trim() == "relay-ok")
+            relay.session.snapshot().text().contains("relay-ok")
         });
         assert_eq!(*relay.asked.lock().expect("lock"), Some(size));
 
