@@ -298,6 +298,76 @@ the builder accepts a container only by hex id and a distribution only by a
 name that cannot be read as an option, and puts nothing a client sent
 anywhere but in a single argument.
 
+#### Container and WSL backups: what a job can now do
+
+A job can now be "these containers" or "this WSL distribution". Running one
+stops things: a containers job stops or pauses the containers that write to a
+volume while it is copied, and a WSL job's export stops the distribution and
+everything in it. Two requests are involved, and they sit in different tiers:
+
+- **Making or changing such a job** is `job.create` / `job.update`, which
+  need a person — a vault opened with the passphrase, not one opened
+  automatically at login. Nothing a process can do unattended turns a files
+  job into one that stops a database every night.
+- **Running one** is `job.run`, `operational` like every other run. A process
+  that can reach the endpoint can run a containers job that already exists,
+  and so stop what that job stops for as long as the copy takes. As with
+  `containers.stop`, that is nothing the same process could not do to the
+  engine directly.
+
+`containers.backup_plan` and `wsl.backup_plan` read and change nothing. A
+`job.run` with `dry_run` is refused for these jobs rather than rehearsed,
+because the rehearsal would be the stop.
+
+| Bound | Where |
+|---|---|
+| **A job's engine is matched, never dialled.** A job stores an engine's address; a run looks among the engines the daemon itself finds and uses the one at that address. An address nothing was found at is "not here", and the run is skipped or fails. A job cannot make an elevated daemon open a pipe or port of the job's choosing | `daemon::containers::Containers::engine_for` |
+| **Only what the job selects is interrupted.** A container the selection does not include is never stopped or paused, including one that shares a volume with a selected container; that volume is copied as it is and the run says so | `containers::plan::plan_backup`, `containers_backup.rs` |
+| **What is stopped is written down first.** A journal entry is on disk before each stop, pause and export is asked for, and is removed when the container or distribution is running again. At start, before the scheduler, the daemon starts whatever the journal says a dead run left stopped — only what is still stopped or paused when the engine is asked, so that a container a person has since started or removed is left alone | `containers::journal`, `containers::backup::recover_except`, `daemon::container_backup::recover_at_start` |
+| **The journal's engine address is matched too.** Recovery resolves it among discovered engines exactly as a run does. Whoever can write the journal can therefore make the daemon start a stopped container on an engine the user already has, and nothing else; they can also reach that engine themselves | `containers::backup::Engines` |
+| **The only things created on an engine** are one helper container per volume — never started, the volume mounted read-only, labelled `com.superbackup.role=helper` — and one empty image, `superbackup/helper:1`, imported from an empty archive with no registry involved. The helper is removed by id after the engine confirms the label. No volume, image or network is removed by a backup; nothing is pulled; nothing is pruned | `containers::backup`, `docker::client::{ensure_helper_image, remove_labelled_container}` |
+| **`wsl.exe` is run through three entry points, each of which accepts one shape of command**: read-only (`--list`, `--status`, `--version`), export (`--export NAME FILE`), start (`--distribution NAME --exec true`). The check is on the arguments, not on a label the caller attaches. A distribution's name that could be read as an option is refused before a command is built. There is no path to `--unregister`, `--import`, `--terminate` or `--shutdown` | `containers::host::{is_read_only, is_export, is_start}`, `containers::wsl` |
+| **An engine's own distribution is not exported** (`docker-desktop`, `rancher-desktop` and the like): stopping one stops the engine and every container | `containers::wsl_backup::engine_refusal` |
+| **One containers backup stops things at a time.** Two jobs cannot interleave their stops and starts | `daemon::containers::Containers::interrupting` |
+
+**A new secret at rest, for the length of a run.** A container's `inspect`
+document carries its environment, and a WSL export carries a whole home
+directory. Both are written, unencrypted, to the staging folder before Kopia
+reads them. The folder is created with the same hardening as the staging
+folder for key backups, removed when the run ends on every path that returns
+(success, failure, cancellation, timeout, panic), and replaced at the start of
+the next run of the same job. Two cases leave it on disk: a process that is
+killed outright, until that job next runs; and the setting "delete staged
+files after each run" switched off, which is the user's choice and is
+described as such. A destination that does not encrypt (a folder mirror) is
+refused for these jobs, in validation and again in the run, so the staging
+folder is the only place the unencrypted copy exists.
+
+**What is not written anywhere else.** Environment and label values are not
+in any IPC reply, event, log line, journal entry, snapshot description or
+tag, or Kopia argument. `crates/core/tests/containers_backup.rs` and
+`crates/app/tests/daemon_container_backup.rs` plant a marker in a container's
+environment and search every reply, every event and every file under the
+daemon's home for it after a run.
+
+**Archives are stored, not opened.** A volume and an image arrive from the
+engine as tar streams and are written to disk as they arrive; superbackup
+does not unpack them during a backup, so a hostile archive has nothing to
+traverse. Restore, which is not in this release, will be the first code to
+open them and has to treat every entry name as hostile (A9).
+
+**Residual risk.** A run that dies between a stop and its journal entry being
+removed leaves a container down until the daemon next starts, or until the
+engine is reachable again — recovery retries every minute for an hour after
+start, runs before every containers backup, and `doctor --fix` runs it on
+demand, but a machine whose superbackup is not running is not recovering
+anything. A container that will not start again is reported as an error and
+stays in the journal; superbackup does not force it. The export path of WSL
+has been exercised only against a stand-in for `wsl.exe`: no real
+distribution has been exported by this code, and its behaviour on a real one
+(timing, what a cancelled export leaves behind, whether the start-again
+command behaves as documented) is unverified.
+
 ### A8 — A malicious `kopia` binary
 
 **This was out of scope until superbackup started installing Kopia itself.**
@@ -580,4 +650,5 @@ request that returns sensitive data, and at each minor release.
 | 1 | 2026-08-30 | Initial model for 0.1.0. |
 | 2 | 2026-08-31 | Added A8 (Kopia binary integrity) after auto-install moved that verification from the user to this application. Recorded the Windows pid-only peer identity and the transient passphrase copy in serde's buffer under A7. |
 | 4 | 2026-12-10 | Containers and WSL (0.12.0). Under A7: what an IPC client can do to the user's containers, and the bounds on it. Added A9: text from a container and from the engine is hostile input. |
+| 5 | 2026-12-10 | Container and WSL backups (0.12.0). Under A7: what a job can now stop, the journal and its recovery, what is created on an engine, the three `wsl.exe` entry points, and the unencrypted staging folder as a secret at rest for the length of a run. |
 | 3 | 2026-08-31 | Recorded the `vault.export_keys` exception to "no plaintext secret over IPC" under A7, with its bounds and residual risk. The rule was previously stated as absolute and would have stopped being true silently. |
