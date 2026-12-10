@@ -1,9 +1,14 @@
 //! The window: chrome, routing, keyboard, and the frame loop.
 //!
 //! `App::frame` is the whole interface. It drains the daemon bridge, installs
-//! the palette for this frame, draws the rail, the header, any pinned banners,
-//! the current screen, the status strip, the toasts and at most one modal — in
-//! that order — and then decides whether to ask for another frame at all.
+//! the palette for this frame, draws the shell — top bar, status bar, sidebar —
+//! and on it the content panel with its header, any pinned banners and the
+//! current screen, then the toasts and at most one modal, and then decides
+//! whether to ask for another frame at all.
+//!
+//! The shell is one surface (`bg_rail`) with no lines dividing its parts, and
+//! the content is a rounded panel floating on it; see [`shell`](super::shell)
+//! and `design/redesign/SPEC.md` §1.
 
 // The interface is a library-shaped tree inside a binary crate. Its screens
 // and intents are also compiled by `crates/app/tests/gui_app.rs` as a separate
@@ -21,6 +26,7 @@ use superbackup_core::model::Job;
 
 use super::appearance;
 use super::copy;
+use super::copy_appearance;
 use super::daemon::{self, Bridge, Daemon, Incoming, Intent};
 use super::data::{Action, Data, Gate};
 use super::format;
@@ -28,6 +34,7 @@ use super::icons::Icon;
 use super::modals::{self, Confirm, ConfirmAction, Modal};
 use super::nav::{Nav, Route, Section, SettingsSection};
 use super::screens;
+use super::shell;
 use super::theme::{self, radius, size, space, Tokens, Type};
 use super::toasts::{Toast, ToastKind, Toasts};
 use super::validation::OnboardingStep;
@@ -1600,6 +1607,7 @@ impl App {
             self.refresh();
         }
 
+        self.sync_theme_editor();
         self.apply_look(ctx);
 
         if self.onboarding.is_some() {
@@ -1647,47 +1655,66 @@ impl App {
         self.handle_shortcuts(ctx);
 
         let t = self.tokens;
-        egui::TopBottomPanel::bottom("sb-status")
-            .exact_height(size::STATUS_STRIP)
+        let narrow = ctx.screen_rect().width() < size::BREAKPOINT;
+
+        // The shell: three regions on one fill, and no line between any of
+        // them. egui draws a separator at a panel's edge unless told not to.
+        egui::TopBottomPanel::top("sb-topbar")
+            .exact_height(size::TOPBAR)
+            .show_separator_line(false)
             .frame(
                 egui::Frame::new()
                     .fill(t.bg_rail)
                     .stroke(Stroke::NONE)
-                    .inner_margin(egui::Margin::symmetric(12, 0)),
+                    .inner_margin(egui::Margin::symmetric(14, 0)),
             )
-            .show(ctx, |ui| {
-                ui.painter().rect_filled(
-                    Rect::from_min_size(
-                        ui.max_rect().left_top() - Vec2::new(12.0, 0.0),
-                        Vec2::new(ui.max_rect().width() + 24.0, 1.0),
-                    ),
-                    0,
-                    t.border_subtle,
-                );
-                self.status_strip(ui);
-            });
+            .show(ctx, |ui| self.top_bar(ui));
 
-        let narrow = ctx.screen_rect().width() < size::BREAKPOINT;
+        egui::TopBottomPanel::bottom("sb-status")
+            .exact_height(size::STATUS_STRIP)
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(t.bg_rail).stroke(Stroke::NONE).inner_margin(
+                egui::Margin { left: 14, right: size::PANEL_GAP as i8, top: 0, bottom: 0 },
+            ))
+            .show(ctx, |ui| self.status_strip(ui));
+
         let rail_width = if narrow { size::RAIL_COLLAPSED } else { size::RAIL };
         egui::SidePanel::left("sb-rail")
             .exact_width(rail_width)
             .resizable(false)
+            .show_separator_line(false)
             .frame(
                 egui::Frame::new()
                     .fill(t.bg_rail)
-                    .inner_margin(egui::Margin::symmetric(if narrow { 8 } else { 12 }, 16)),
+                    .stroke(Stroke::NONE)
+                    .inner_margin(egui::Margin { left: 8, right: 8, top: 2, bottom: 8 }),
             )
             .show(ctx, |ui| self.rail(ui, narrow));
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(t.bg_canvas).inner_margin(egui::Margin::ZERO))
+            .frame(egui::Frame::new().fill(t.bg_rail).inner_margin(egui::Margin::ZERO))
             .show(ctx, |ui| {
+                // The content panel: everything the main column has, less the
+                // gap at the right. Its top touches the top bar and its
+                // bottom the status bar; the two bars are its margins.
                 let full = ui.max_rect();
-                self.header(ui, narrow);
+                let panel = Rect::from_min_max(
+                    full.min,
+                    egui::Pos2::new(full.right() - size::PANEL_GAP, full.bottom()),
+                );
+                shell::begin(ui.painter(), panel, &t);
+
+                let mut header_ui = ui.new_child(
+                    egui::UiBuilder::new().max_rect(panel).layout(Layout::top_down(Align::Min)),
+                );
+                header_ui.set_clip_rect(panel);
+                self.header(&mut header_ui, narrow);
+
+                // Body: 4 above, `pad` at the sides and below.
                 let pad = if narrow { size::CONTENT_PAD_NARROW } else { size::CONTENT_PAD };
                 let content = Rect::from_min_max(
-                    egui::Pos2::new(full.left() + pad, full.top() + size::HEADER + pad),
-                    egui::Pos2::new(full.right() - pad, full.bottom() - pad),
+                    egui::Pos2::new(panel.left() + pad, panel.top() + size::HEADER + 4.0),
+                    egui::Pos2::new(panel.right() - pad, panel.bottom() - pad),
                 );
                 let mut content_ui = ui.new_child(
                     egui::UiBuilder::new().max_rect(content).layout(Layout::top_down(Align::Min)),
@@ -1702,42 +1729,47 @@ impl App {
                 ));
                 self.banners(&mut content_ui);
                 self.screen(&mut content_ui);
-                self.toasts.show(ui, full);
+
+                // After the contents: the corners back to the shell colour,
+                // and the hairline over everything.
+                shell::finish(ui.painter(), panel, &t);
+                self.toasts.show(ui, panel);
             });
 
         self.show_modal(ctx);
+        self.appearance_dialogs(ctx);
         self.schedule_repaint(ctx);
     }
 
     // -- chrome -------------------------------------------------------------
 
+    /// The bar across the top of the shell.
+    ///
+    /// This is the first of the specification's two stages for the window
+    /// chrome: the operating system's own title bar is kept, and this bar is
+    /// drawn beneath it without the application mark and without the window
+    /// buttons, which the native caption already supplies. What it carries is
+    /// the vault's state, which used to sit at the foot of the rail.
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        let t = self.tokens;
+        ui.horizontal_centered(|ui| {
+            widgets::text(ui, copy::APP_NAME, Type::SmallStrong, t.text_primary);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                self.vault_chip(ui);
+            });
+        });
+    }
+
     fn rail(&mut self, ui: &mut egui::Ui, narrow: bool) {
         let t = self.tokens;
         ui.spacing_mut().item_spacing.y = 0.0;
 
-        // Machine identity.
-        if narrow {
-            let initials: String = self
-                .data
-                .machine_label()
-                .split(|c: char| !c.is_alphanumeric())
-                .filter(|s| !s.is_empty())
-                .take(2)
-                .filter_map(|s| s.chars().next())
-                .collect();
-            let (rect, response) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
-            ui.painter().rect_filled(rect, radius::CONTROL, t.bg_raised);
-            let g =
-                widgets::galley(ui, initials.to_uppercase(), Type::SmallStrong, t.text_secondary);
-            let size = g.size();
-            ui.painter().galley(rect.center() - size / 2.0, g, t.text_secondary);
-            let label = format!("{} ({})", self.data.machine_label(), self.data.machine_slug());
-            if response.on_hover_text(label).clicked() {
-                self.go(Route::Settings(SettingsSection::General));
-            }
-        } else {
-            let (rect, response) =
-                ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::click());
+        // Machine identity: 46px, and nothing at all when collapsed, where
+        // there is no room to say it in.
+        if !narrow {
+            let (block, response) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 46.0), Sense::click());
+            let rect = block.shrink2(Vec2::new(8.0, 4.0));
             let mut child = ui.new_child(
                 egui::UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Min)),
             );
@@ -1769,44 +1801,46 @@ impl App {
             } else {
                 compact.to_string()
             };
-            widgets::elided(&mut child, &secondary, Type::Small, t.text_muted, rect.width(), false);
+            widgets::elided(
+                &mut child,
+                &secondary,
+                Type::MonoSmall,
+                t.text_muted,
+                rect.width(),
+                false,
+            );
             let response = response.on_hover_text(format!("{primary} · {id}"));
             if response.clicked() {
                 self.go(Route::Settings(SettingsSection::General));
             }
         }
-        ui.add_space(space::L);
+        ui.add_space(space::XS);
 
         let current = self.nav.current().section();
         let mut go: Option<Route> = None;
+        // Rows are 2px apart.
+        const ROW_GAP: f32 = 2.0;
         for (index, section) in Section::ALL.iter().enumerate() {
             if section.gap_before() {
-                // The remainder spacer, so Settings and About sit at the foot
-                // of the navigation block rather than floating.
-                ui.add_space(space::L);
+                // Everything from here on is pinned to the foot of the
+                // sidebar: the space between is whatever is left once the
+                // remaining rows have been accounted for.
+                let rest = (Section::ALL.len() - index) as f32;
+                let needed = rest * size::RAIL_ITEM_H + (rest - 1.0) * ROW_GAP;
+                ui.add_space((ui.available_height() - needed).max(space::L));
+            } else if index > 0 {
+                ui.add_space(ROW_GAP);
             }
             let selected = *section == current;
             let attention = self.section_needs_attention(*section);
             if self.rail_item(ui, *section, selected, attention, narrow, index) {
                 go = Some(section.route());
             }
+            if section.gap_before() {
+                // Compensate for the row gap the next row will not add.
+                ui.add_space(ROW_GAP);
+            }
         }
-
-        // Push the vault control to the bottom, with the *same* gap above and
-        // below it. The reserve used to be a bare 44px, which was less than a
-        // divider plus two gaps plus the control once the control learned to
-        // size itself to its own text — so the badge sat hard against the
-        // status bar with a visible gap only above it.
-        let gap = space::L;
-        let reserve = widgets::DIVIDER_H + gap + size::RAIL_ITEM_H + gap;
-        let remaining = ui.available_height() - reserve;
-        if remaining > 0.0 {
-            ui.add_space(remaining);
-        }
-        widgets::divider(ui);
-        ui.add_space(gap);
-        self.vault_control(ui, narrow);
-        ui.add_space(gap);
 
         if let Some(route) = go {
             self.go(route);
@@ -1842,45 +1876,58 @@ impl App {
             Sense::click(),
         );
         if ui.is_rect_visible(rect) {
+            // Selected is a filled row and nothing else: the 3px bar that
+            // used to run down its left edge is gone, and the accent moved
+            // into the icon.
+            let hovered = response.hovered();
             if selected {
                 ui.painter().rect_filled(rect, radius::CONTROL, t.rail_selected_bg);
+            } else if hovered {
                 ui.painter().rect_filled(
-                    Rect::from_min_size(rect.left_top(), Vec2::new(3.0, rect.height())),
-                    egui::CornerRadius::same(2),
-                    t.rail_selected_marker,
+                    rect,
+                    radius::CONTROL,
+                    theme::lerp(t.bg_rail, t.text_primary, 0.05),
                 );
-            } else if response.hovered() {
-                ui.painter().rect_filled(rect, radius::CONTROL, t.bg_raised);
             }
             if response.has_focus() {
                 widgets::focus_ring(ui, rect.shrink(2.0), radius::CONTROL);
             }
-            let colour = if selected { t.text_primary } else { t.text_secondary };
-            let icon_x = if narrow { rect.center().x - 8.0 } else { rect.left() + 12.0 };
+            let label_colour = if selected || hovered { t.text_primary } else { t.text_secondary };
+            let icon_colour = if selected {
+                t.rail_selected_marker
+            } else if hovered {
+                t.text_secondary
+            } else {
+                t.text_muted
+            };
+            let icon_x = if narrow { rect.center().x - 8.0 } else { rect.left() + 8.0 };
             section.icon().paint(
                 ui.painter(),
                 Rect::from_min_size(
                     egui::Pos2::new(icon_x, rect.center().y - 8.0),
                     Vec2::splat(16.0),
                 ),
-                colour,
+                icon_colour,
             );
             if !narrow {
                 let style = if selected { Type::BodyStrong } else { Type::Body };
-                let g = widgets::galley(ui, section.title(), style, colour);
+                let g = widgets::galley(ui, section.title(), style, label_colour);
                 let h = g.size().y;
                 ui.painter().galley(
-                    egui::Pos2::new(rect.left() + 12.0 + 16.0 + 12.0, rect.center().y - h / 2.0),
+                    egui::Pos2::new(rect.left() + 8.0 + 16.0 + 10.0, rect.center().y - h / 2.0),
                     g,
-                    colour,
+                    label_colour,
                 );
             }
             if attention {
-                ui.painter().circle_filled(
-                    egui::Pos2::new(rect.right() - 12.0, rect.center().y),
-                    3.0,
-                    t.danger.mark,
-                );
+                // Collapsed, the dot rides the icon's corner; there is no
+                // right-hand end of a label for it to sit at.
+                let at = if narrow {
+                    egui::Pos2::new(rect.center().x + 9.0, rect.center().y - 8.0)
+                } else {
+                    egui::Pos2::new(rect.right() - 11.0, rect.center().y)
+                };
+                ui.painter().circle_filled(at, 3.0, t.danger.mark);
             }
         }
         let label = if attention {
@@ -1897,83 +1944,75 @@ impl App {
         response.clicked()
     }
 
-    /// The rail's lock badge, sized to whatever it has to say.
+    /// The vault's state, at the right of the top bar: an icon and one line.
+    /// Clicking it locks an open vault, as Ctrl+L does, and offers to unlock
+    /// a closed one.
     ///
-    /// It used to be a fixed 32px tall with two lines of text painted inside
-    /// it, so "Locked / Schedules are blocked" filled the box edge to edge and
-    /// read as clipped. The height and the text measure are now derived from
-    /// the strings themselves, which is what keeps it honest for the longer
-    /// unlocked variant and for a translation.
-    fn vault_control(&mut self, ui: &mut egui::Ui, narrow: bool) {
+    /// It was a two-line badge at the foot of the rail. One line is enough —
+    /// "Unlocked · locks in 30 min" — and the rail's last 60 pixels now belong
+    /// to navigation.
+    fn vault_chip(&mut self, ui: &mut egui::Ui) {
         let t = self.tokens;
         let unlocked = self.data.unlocked();
+        const H: f32 = 26.0;
+        const PAD: f32 = 8.0;
+        const ICON: f32 = 14.0;
+        const GAP: f32 = 6.0;
 
-        // Laid out before the rect is allocated, because the rect's height
-        // depends on how tall the wrapped text turns out to be.
-        const PAD_X: f32 = 10.0;
-        const PAD_Y: f32 = 7.0;
-        const ICON: f32 = 16.0;
-        const GAP: f32 = 8.0;
-        let text_x_offset = PAD_X + ICON + GAP;
-        let full_width = ui.available_width();
-        let text_width = (full_width - text_x_offset - PAD_X).max(40.0);
-
-        let label = if unlocked { copy::vault::UNLOCKED } else { copy::vault::LOCKED };
-        let sub = if unlocked {
-            let minutes = self.data.settings.auto_lock_minutes;
-            (minutes != 0).then(|| copy::vault_locks_in(&format::minutes(minutes)))
+        let line = if unlocked {
+            match self.data.settings.auto_lock_minutes {
+                0 => copy::vault::UNLOCKED.to_string(),
+                minutes => {
+                    // "Locks in 30 min" is a sentence on its own; after the
+                    // dot it is the rest of one.
+                    let locks = copy::vault_locks_in(&format::minutes(minutes));
+                    let mut chars = locks.chars();
+                    let rest = match chars.next() {
+                        Some(first) => first.to_lowercase().chain(chars).collect::<String>(),
+                        None => String::new(),
+                    };
+                    format!("{} · {rest}", copy::vault::UNLOCKED)
+                }
+            }
         } else {
-            Some(copy::vault::LOCKED_SUB.to_string())
+            copy::vault::LOCKED.to_string()
         };
-        let text_colour = if unlocked { t.text_primary } else { t.danger.tint_text };
-        let title = widgets::galley_wrapped(ui, label, Type::BodyStrong, text_colour, text_width);
-        let subtitle = sub
-            .as_ref()
-            .map(|s| widgets::galley_wrapped(ui, s.clone(), Type::Small, t.text_muted, text_width));
-
-        let text_height = title.size().y + subtitle.as_ref().map(|g| g.size().y).unwrap_or(0.0);
-        // Never shorter than a rail item, so the two states and the navigation
-        // above them keep a common rhythm.
-        let height = (text_height + PAD_Y * 2.0).max(size::RAIL_ITEM_H);
-
-        let (rect, response) =
-            ui.allocate_exact_size(Vec2::new(full_width, height), Sense::click());
+        let text_colour = if unlocked { t.text_secondary } else { t.danger.tint_text };
+        let galley = widgets::galley(ui, line, Type::Small, text_colour);
+        let width = PAD + ICON + GAP + galley.size().x + PAD;
+        let (rect, response) = ui.allocate_exact_size(Vec2::new(width, H), Sense::click());
         if ui.is_rect_visible(rect) {
             if !unlocked {
                 ui.painter().rect_filled(rect, radius::CONTROL, t.danger.tint_bg);
             } else if response.hovered() {
-                ui.painter().rect_filled(rect, radius::CONTROL, t.bg_raised);
+                ui.painter().rect_filled(
+                    rect,
+                    radius::CONTROL,
+                    theme::lerp(t.bg_rail, t.text_primary, 0.08),
+                );
             }
             if response.has_focus() {
-                widgets::focus_ring(ui, rect.shrink(2.0), radius::CONTROL);
+                widgets::focus_ring(ui, rect, radius::CONTROL);
             }
             let (icon, colour) = if unlocked {
                 (Icon::LockOpen, t.success.mark)
             } else {
                 (Icon::Lock, t.danger.mark)
             };
-            let icon_x = if narrow { rect.center().x - ICON / 2.0 } else { rect.left() + PAD_X };
             icon.paint(
                 ui.painter(),
                 Rect::from_min_size(
-                    egui::Pos2::new(icon_x, rect.center().y - ICON / 2.0),
+                    egui::Pos2::new(rect.left() + PAD, rect.center().y - ICON / 2.0),
                     Vec2::splat(ICON),
                 ),
                 colour,
             );
-            if !narrow {
-                let x = rect.left() + text_x_offset;
-                let top = rect.center().y - text_height / 2.0;
-                let title_height = title.size().y;
-                ui.painter().galley(egui::Pos2::new(x, top), title, text_colour);
-                if let Some(subtitle) = subtitle {
-                    ui.painter().galley(
-                        egui::Pos2::new(x, top + title_height),
-                        subtitle,
-                        t.text_muted,
-                    );
-                }
-            }
+            let h = galley.size().y;
+            ui.painter().galley(
+                egui::Pos2::new(rect.left() + PAD + ICON + GAP, rect.center().y - h / 2.0),
+                galley,
+                text_colour,
+            );
         }
         let announce = if unlocked {
             copy::a11y_vault_unlocked(&format::minutes(self.data.settings.auto_lock_minutes))
@@ -1991,40 +2030,55 @@ impl App {
         }
     }
 
+    /// The content panel's header: 48px, the screen's title or a breadcrumb
+    /// on the left, its actions on the right. It shares the panel's fill and
+    /// has no rule under it — the header does not scroll, and that is the
+    /// only thing that distinguishes it from what is below.
     fn header(&mut self, ui: &mut egui::Ui, narrow: bool) {
         let t = self.tokens;
         let full = ui.max_rect();
         let rect = Rect::from_min_size(full.left_top(), Vec2::new(full.width(), size::HEADER));
-        ui.painter().rect_filled(
-            Rect::from_min_size(
-                egui::Pos2::new(rect.left(), rect.bottom() - 1.0),
-                Vec2::new(rect.width(), 1.0),
-            ),
-            0,
-            t.border_subtle,
-        );
         let pad = if narrow { size::CONTENT_PAD_NARROW } else { size::CONTENT_PAD };
+        let inner = Rect::from_min_max(
+            egui::Pos2::new(rect.left() + pad, rect.top() + 9.0),
+            egui::Pos2::new(rect.right() - 14.0, rect.bottom() - 9.0),
+        );
         let mut ui = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(rect.shrink2(Vec2::new(pad, 12.0)))
-                .layout(Layout::left_to_right(Align::Center)),
+            egui::UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)),
         );
         ui.spacing_mut().item_spacing.x = space::M;
 
         let route = self.nav.current().clone();
         if route.is_sub_screen() {
-            if widgets::icon_button(&mut ui, Icon::ArrowLeft, copy::action::BACK, true).clicked() {
+            if widgets::icon_button_compact(&mut ui, Icon::ArrowLeft, copy::action::BACK, true)
+                .clicked()
+            {
                 self.nav.back();
             }
-            let parent = route.parent();
-            if widgets::link(&mut ui, parent.section().title()).clicked() {
-                self.go(parent);
+            // Ancestors, nearest last, each a way back to itself.
+            let mut ancestors = vec![route.parent()];
+            if let Some(last) = ancestors.last() {
+                if last.section().route() != *last {
+                    ancestors.insert(0, last.section().route());
+                }
             }
-            widgets::text(&mut ui, "/", Type::Body, t.text_muted);
+            for ancestor in ancestors {
+                let label = match &ancestor {
+                    Route::Settings(section) if *section != SettingsSection::General => {
+                        section.title()
+                    }
+                    other => other.section().title(),
+                };
+                if header_crumb(&mut ui, label).clicked() {
+                    self.go(ancestor);
+                }
+                let (chevron, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+                Icon::ChevronRight.paint(ui.painter(), chevron, t.text_muted);
+            }
             let title = self.screen_title();
-            widgets::elided(&mut ui, &title, Type::H1, t.text_primary, 360.0, false);
+            widgets::elided(&mut ui, &title, Type::H2, t.text_primary, 360.0, false);
         } else {
-            widgets::text(&mut ui, self.screen_title(), Type::H1, t.text_primary);
+            widgets::text(&mut ui, self.screen_title(), Type::H2, t.text_primary);
         }
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2051,6 +2105,7 @@ impl App {
                 .map(|r| copy::run_detail_title(&r.job_name, &format::absolute_zoned(r.started_at)))
                 .unwrap_or_else(|| copy::state::UNKNOWN.to_string()),
             Route::Preview(id) => copy::preview_title(&self.data.job_name(id)),
+            Route::ThemeEditor => copy_appearance::EDITOR_TITLE.to_string(),
             other => other.section().title().to_string(),
         }
     }
@@ -2171,7 +2226,8 @@ impl App {
         let t = self.tokens;
         let mut go: Option<Route> = None;
         ui.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing.x = space::L;
+            // Items are separated by a 12px rule with 10px either side.
+            ui.spacing_mut().item_spacing.x = 10.0;
 
             let running = self.data.link_up;
             let colour = if running { t.success.mark } else { t.danger.mark };
@@ -2191,7 +2247,7 @@ impl App {
                 go = Some(Route::Settings(SettingsSection::Advanced));
             }
 
-            widgets::vertical_rule(ui, 14.0);
+            widgets::vertical_rule(ui, 12.0);
             let service = match &self.data.service {
                 Some(s) if s.installed && s.running => copy::set::SERVICE_INSTALLED_RUNNING,
                 Some(s) if s.installed => copy::set::SERVICE_INSTALLED_STOPPED,
@@ -2201,7 +2257,7 @@ impl App {
 
             // superbackup's own version, next to Kopia's. Showing only Kopia's
             // is what made "0.23.1" look like this application's version.
-            widgets::vertical_rule(ui, 14.0);
+            widgets::vertical_rule(ui, 12.0);
             let build = crate::build::short();
             let colour = if crate::build::is_dirty() { t.warning.mark } else { t.text_muted };
             if widgets::text(ui, format!("superbackup {build}"), Type::Small, colour)
@@ -2211,7 +2267,7 @@ impl App {
                 go = Some(Route::About);
             }
 
-            widgets::vertical_rule(ui, 14.0);
+            widgets::vertical_rule(ui, 12.0);
             match self.data.snapshot.as_ref().and_then(|s| s.kopia_version.clone()) {
                 Some(version) => {
                     widgets::text(ui, format!("Kopia {version}"), Type::Small, t.text_muted);
@@ -2301,6 +2357,7 @@ impl App {
             Route::RunDetail(id) => self.show_run_detail(ui, id),
             Route::Preview(id) => self.show_preview(ui, id),
             Route::Settings(section) => self.show_settings(ui, section),
+            Route::ThemeEditor => self.show_theme_editor(ui),
             Route::About => self.show_about(ui),
         }
     }
@@ -2317,6 +2374,15 @@ impl App {
             Route::Credentials => self.credentials_actions(ui),
             Route::Activity => self.activity_actions(ui),
             Route::Restore => self.restore_actions(ui),
+            Route::Settings(SettingsSection::Appearance) => {
+                widgets::text(
+                    ui,
+                    copy_appearance::APPLIES_IMMEDIATELY,
+                    Type::Small,
+                    self.tokens.text_muted,
+                );
+            }
+            Route::ThemeEditor => self.theme_editor_actions(ui),
             _ => {}
         }
     }
@@ -2433,6 +2499,27 @@ impl SeverityLabel for superbackup_core::state::Event {
             S::Error => "Error",
         }
     }
+}
+
+/// An ancestor in the header's breadcrumb: `Body` in the muted colour, the
+/// text colour under the pointer, and a way back to that page.
+fn header_crumb(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let t = theme::tokens(ui.ctx());
+    let size = widgets::galley(ui, label, Type::Body, t.text_muted).size();
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let colour = if response.hovered() { t.text_primary } else { t.text_muted };
+        let galley = widgets::galley(ui, label, Type::Body, colour);
+        ui.painter().galley(rect.min, galley, colour);
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if response.has_focus() {
+            widgets::focus_ring(ui, rect.expand(2.0), egui::CornerRadius::same(2));
+        }
+    }
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Link, true, label));
+    response
 }
 
 #[cfg(test)]
@@ -2812,6 +2899,11 @@ mod tests {
             .expect("an old config");
 
         let (mut app, ctx) = window_on(&home);
+        // The daemon's word is put into `data` by hand below. Left to itself
+        // the window would also ask the mock daemon on its first frame, and
+        // whether that reply landed before or after the hand-set value was a
+        // race this test sometimes lost.
+        app.preview_mode();
         assert_eq!(app.data.settings.theme, superbackup_core::model::Theme::System);
         one_frame(&mut app, &ctx);
         assert_eq!(theme::tokens(&ctx), Tokens::light(), "Paper, from the old setting");
@@ -2829,6 +2921,8 @@ mod tests {
     fn a_choice_made_here_is_not_undone_by_the_daemons_old_setting() {
         let home = ScratchHome::new("explicit");
         let (mut app, ctx) = window_on(&home);
+        // As above: the hand-set value must be the one the frame sees.
+        app.preview_mode();
         app.look.set_mode(superbackup_core::model::Theme::Light).expect("saved");
         app.look.set_theme("sage").expect("saved");
         one_frame(&mut app, &ctx);

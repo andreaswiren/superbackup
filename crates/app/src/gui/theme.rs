@@ -153,12 +153,12 @@ const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 {
     )
 }
 
-const BLACK: Color32 = rgb(0x00, 0x00, 0x00);
-const WHITE: Color32 = rgb(0xFF, 0xFF, 0xFF);
+pub const BLACK: Color32 = rgb(0x00, 0x00, 0x00);
+pub const WHITE: Color32 = rgb(0xFF, 0xFF, 0xFF);
 /// The dark label colour for bright fills. Not pure black: `#111111` is what
 /// the body text of the light themes is cut from, so a button label and a
 /// paragraph read as the same ink.
-const INK: Color32 = rgb(0x11, 0x11, 0x11);
+pub const INK: Color32 = rgb(0x11, 0x11, 0x11);
 
 impl Tokens {
     /// **Graphite**, the default dark theme, written out (SPEC §3, Appendix A).
@@ -1115,6 +1115,23 @@ pub fn hex(c: Color32) -> String {
     format!("#{:02X}{:02X}{:02X}", c.r(), c.g(), c.b())
 }
 
+/// An opaque colour from hue, saturation and value, each 0–1: the three
+/// numbers a colour picker moves. Here, with the rest of the arithmetic on
+/// colours, so that a screen never builds a `Color32` of its own.
+pub fn from_hsv(hue: f32, saturation: f32, value: f32) -> Color32 {
+    let [r, g, b] = egui::ecolor::Hsva::new(hue, saturation, value, 1.0).to_srgb();
+    rgb(r, g, b)
+}
+
+/// The other way: a colour's hue, saturation and value, each 0–1. Alpha is
+/// ignored. A grey has no hue and a black no saturation, and both come back
+/// as zero — which is why a picker keeps the three numbers it was given
+/// rather than asking again every frame.
+pub fn to_hsv(c: Color32) -> [f32; 3] {
+    let hsv = egui::ecolor::Hsva::from_srgb([c.r(), c.g(), c.b()]);
+    [hsv.h, hsv.s, hsv.v]
+}
+
 // ---------------------------------------------------------------------------
 // Type scale (DESIGN_SYSTEM.md §3.2)
 // ---------------------------------------------------------------------------
@@ -1193,10 +1210,15 @@ pub mod radius {
     pub const CONTROL: CornerRadius = CornerRadius::same(6);
     /// Cards, panels, banners, table containers.
     pub const CARD: CornerRadius = CornerRadius::same(10);
-    /// Modals and popup menus.
+    /// Modals. Popup menus and popovers moved to [`PANEL`] with the redesign.
     pub const MODAL: CornerRadius = CornerRadius::same(14);
     /// Badges and pills.
     pub const BADGE: CornerRadius = CornerRadius::same(5);
+    /// The floating panels of the shell — content, terminal dock, cheatsheet —
+    /// and menus and popovers (`design/redesign/SPEC.md` §1, §2.3).
+    pub const PANEL: CornerRadius = CornerRadius::same(10);
+    /// Restore panes, option cards and theme cards.
+    pub const PANE: CornerRadius = CornerRadius::same(8);
 }
 
 pub mod size {
@@ -1206,27 +1228,58 @@ pub mod size {
     /// 1400 is a letterbox, and the vertical movement is the part that says
     /// whether anything is still happening.
     pub const GRAPH_H: f32 = 72.0;
-    /// Left navigation rail, and its collapsed width below 1000px.
-    pub const RAIL: f32 = 208.0;
-    pub const RAIL_COLLAPSED: f32 = 64.0;
-    pub const HEADER: f32 = 56.0;
-    pub const STATUS_STRIP: f32 = 28.0;
-    // Raised from 24. At 24 the content sat close enough to the rail that
-    // controls read as clipped against it, and a focus ring or a 2px border on
-    // the leftmost widget had nowhere to go.
-    pub const CONTENT_PAD: f32 = 32.0;
-    pub const CONTENT_PAD_NARROW: f32 = 24.0;
+    // The values below are the redesign's (`design/redesign/SPEC.md` §1.1,
+    // §2.2). The names are what they always were, because three other pieces
+    // of work read them; only the numbers moved, and what each was is noted
+    // so that a layout that looks different can be traced to its cause.
+
+    /// The sidebar, and its collapsed width below 1000px. Were 208 and 64.
+    pub const RAIL: f32 = 232.0;
+    pub const RAIL_COLLAPSED: f32 = 56.0;
+    /// The content panel's header. Was 56.
+    pub const HEADER: f32 = 48.0;
+    /// The status bar. Was 28.
+    pub const STATUS_STRIP: f32 = 26.0;
+    /// The content panel's side and bottom padding. Were 32 and 24: the panel
+    /// is its own rounded surface now, so the content no longer needs distance
+    /// from a rail it does not touch.
+    pub const CONTENT_PAD: f32 = 20.0;
+    pub const CONTENT_PAD_NARROW: f32 = 16.0;
+    /// The bar across the top of the shell.
+    pub const TOPBAR: f32 = 40.0;
+    /// Between the floating panels and the window's right edge.
+    pub const PANEL_GAP: f32 = 8.0;
+    /// Between the content panel and the terminal dock or the cheatsheet.
+    pub const DOCK_GAP: f32 = 6.0;
+    /// The terminal dock's tab bar.
+    pub const DOCK_BAR: f32 = 34.0;
+    /// A pane's own header, inside the dock and the restore panes.
+    pub const PANE_HEADER: f32 = 24.0;
+    /// A row of a file list.
+    pub const FILE_ROW: f32 = 28.0;
+    /// The cheatsheet panel.
+    pub const CHEAT_W: f32 = 340.0;
+    /// The details pane of a list screen.
+    pub const DETAILS_W: f32 = 388.0;
+    /// A sidebar section header.
+    pub const RAIL_HEADER_H: f32 = 28.0;
+    /// The inner navigation column of Settings.
+    pub const SETTINGS_NAV_W: f32 = 184.0;
     /// The width at which the rail collapses and tables shed columns.
     pub const BREAKPOINT: f32 = 1000.0;
 
     pub const CONTROL_H: f32 = 30.0;
     pub const CONTROL_H_COMPACT: f32 = 26.0;
     pub const CONTROL_H_ONBOARDING: f32 = 36.0;
-    pub const RAIL_ITEM_H: f32 = 36.0;
-    pub const TABLE_HEADER_H: f32 = 36.0;
-    // Raised from 36: at 36 a row with an icon, a badge and a trailing
-    // menu button read as cramped rather than dense.
-    pub const TABLE_ROW_H: f32 = 42.0;
+    /// A sidebar row. Was 36.
+    pub const RAIL_ITEM_H: f32 = 30.0;
+    /// A table's header row. Was 36, and filled; it is now unfilled with a
+    /// rule beneath.
+    pub const TABLE_HEADER_H: f32 = 30.0;
+    /// A table row. Was 42, raised from 36 because a row with an icon, a
+    /// badge and a trailing menu button read as cramped. The redesign goes
+    /// back to 36 with smaller icon buttons in rows.
+    pub const TABLE_ROW_H: f32 = 36.0;
     pub const TABLE_ROW_H_COMPACT: f32 = 28.0;
     pub const JOB_CARD_H: f32 = 96.0;
     pub const BADGE_H: f32 = 20.0;
@@ -1269,6 +1322,8 @@ pub fn visuals(t: &Tokens) -> egui::Visuals {
     v.window_fill = t.bg_surface;
     v.window_stroke = Stroke::new(1.0_f32, t.border_strong);
     v.window_corner_radius = radius::MODAL;
+    // Popup menus are tighter than modals: radius 10 (SPEC §2.3, §13).
+    v.menu_corner_radius = radius::PANEL;
     v.extreme_bg_color = t.bg_input;
     v.faint_bg_color = t.bg_surface_hover;
     v.code_bg_color = t.bg_code;
@@ -1727,6 +1782,19 @@ pub fn contrast_failures(t: &Tokens, high_contrast: bool) -> Vec<ContrastFailure
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picked_colour_survives_the_trip_through_hue_saturation_and_value() {
+        for colour in ["#E08A5C", "#181614", "#FFFFFF", "#000000", "#56B9B0", "#7A4A2E"] {
+            let colour = parse_hex(colour).expect("a colour");
+            let [h, s, v] = to_hsv(colour);
+            assert_eq!(from_hsv(h, s, v), colour, "{}", hex(colour));
+        }
+        // The corners of the picker are the colours they look like.
+        assert_eq!(from_hsv(0.0, 0.0, 1.0), WHITE);
+        assert_eq!(from_hsv(0.3, 1.0, 0.0), BLACK);
+        assert_eq!(from_hsv(0.0, 1.0, 1.0), rgb(255, 0, 0));
+    }
 
     /// 420 inputs and what the reference implementation makes of each. See
     /// `crates/app/tests/data/theme_vectors.py`, which wrote it.

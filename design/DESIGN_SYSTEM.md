@@ -22,8 +22,11 @@ invent one.
    window must show eight job cards or eighteen table rows without scrolling.
 4. **The destructive path is always slower than the safe path.** Confirmations
    that require typing exist only where data is genuinely unrecoverable.
-5. **One typeface, one accent.** Inter and a single blue. Everything else is
-   grey plus four status hues.
+5. **One typeface, one accent.** Inter and one accent colour per theme —
+   copper in the default theme, Graphite; it was "a single blue" until the
+   redesign. Everything else is grey plus four status hues. The user may
+   replace the accent across every theme (Settings → Appearance), and it is
+   still one.
 
 ---
 
@@ -303,25 +306,45 @@ everything else. Table row hit targets are the full row width.
 
 ### 4.3 Window frame (1100 × 720 default, 900 × 600 minimum)
 
+> **Replaced by `design/redesign/SPEC.md` §1**, and built as written there
+> (`gui/app.rs`, `gui/shell.rs`). The table below is the frame as it now is;
+> the constants are `theme::size::*` under the names they always had.
+
+The window is one shell in `bg.rail` with no lines dividing its parts. The top
+bar, the sidebar and the status bar are drawn straight onto it, and content
+sits in a rounded panel that floats on it.
+
 | Region | Size | Notes |
 |---|---|---|
-| Title bar | 40px | Native OS decorations. No custom chrome. |
-| Left rail | 208px | Collapses to 64px icon-only when window width < 1000px |
-| Rail divider | 1px `border.subtle` | |
-| Header bar | 56px | Screen title (h1), contextual actions right-aligned |
-| Content area | remainder | Padding 24px all sides; 20px when width < 1000px |
-| Status strip | 28px | Bottom. Daemon state · Kopia version · vault state · last event |
+| Title bar | native | OS decorations. The custom title bar (SPEC §1.2 stage 2) is not built |
+| Top bar | 40px (`TOPBAR`) | `bg.rail`. The word "superbackup" left; the vault chip right. No application mark or window buttons while the native title bar supplies them |
+| Sidebar | 232px (`RAIL`) | `bg.rail`, no divider. 56px (`RAIL_COLLAPSED`) icon-only when window width < 1000px. Padding 2 top, 8 sides, 8 bottom |
+| Content panel | remainder, less 8px at the right (`PANEL_GAP`) | `bg.canvas`, 1px `border.subtle`, radius 10 (`radius::PANEL`). Touches the top bar above and the status bar below |
+| Panel header | 48px (`HEADER`) | Screen title in **h2**, or a breadcrumb on a sub-screen; actions right-aligned. No rule beneath it |
+| Panel body | remainder | Padding 4 top, 20 sides and bottom (`CONTENT_PAD`); 16 when width < 1000px |
+| Status bar | 26px (`STATUS_STRIP`) | `bg.rail`, no rule above. Daemon state · service · versions · last event |
 
-At 1100 × 720: content area is **867 × 596** px, giving **819 × 596** inside
+egui clips to rectangles, so a rounded panel is painted twice: `shell::begin`
+fills it before its contents, and `shell::finish` paints the four corners back
+to `bg.rail` and strokes the hairline over everything. Any further panel (the
+terminal dock, the cheatsheet) uses the same two calls.
+
+Not built yet, from SPEC §1 and §13: the custom title bar; the search field,
+the application mark and the `panel-left` toggle in the top bar; the sidebar's
+section headers and count badges; the two panel toggles in the status bar; the
+details pane; the lock and onboarding screens as cards floating on the shell
+(they are restyled by the palette only and still fill the window).
+
+At 1100 × 720: the panel is **860 × 654**, its body **820 × 582** inside
 padding.
-At 900 × 600: rail collapses to 64px, padding drops to 20px, content is
-**835 × 476**, giving **795 × 476** inside padding.
+At 900 × 600: the sidebar collapses to 56px, the panel is **836 × 534**, its
+body **804 × 466**.
 
 ### 4.4 Reflow rules (1100 → 900)
 
-1. Rail collapses to 64px, icon-only, with tooltips carrying the label. Rail
-   labels are still announced to AccessKit.
-2. Content padding 24 → 20.
+1. Sidebar collapses to 56px, icon-only, with tooltips carrying the label. Its
+   labels are still announced to AccessKit. The machine block is not shown.
+2. Panel body padding 20 → 16.
 3. Two-column card grids become one column. The dashboard job grid goes from
    2 × N to 1 × N and each card keeps its 96px height.
 4. Tables drop columns in this documented priority order (per-table lists are in
@@ -341,7 +364,9 @@ At 900 × 600: rail collapses to 64px, padding drops to 20px, content is
 |---|---|
 | Button, input, combo, chip, checkbox container | 6 |
 | Card, panel, banner, table container | 10 |
-| Modal, popup menu | 14 |
+| Floating panel, popover (`radius::PANEL`) | 10 |
+| Pane, option card, theme card (`radius::PANE`) | 8 |
+| Modal | 14 |
 | Badge / pill | 5 |
 | Progress bar | 3 (height 6) / 4 (height 8) |
 | Avatar-free; no circles except status dots (r = 4) and the tray mark |
@@ -778,7 +803,7 @@ radius 10, clipped.
 
 | Part | Spec |
 |---|---|
-| Header row | 32px, `bg.raised`, `micro` in `text.muted`, 1px `border.strong` bottom, sticky |
+| Header row | **30px**, no fill, `micro` in `text.muted`, 1px `border.subtle` rule below, sticky (was 32px on `bg.raised`; SPEC §2.2) |
 | Body row | **36px** standard, **28px** compact (snapshot browser, log) |
 | Row divider | 1px `border.subtle`, inset 12px from both ends |
 | Cell padding | 12px horizontal |
@@ -919,11 +944,19 @@ interactive element.
 
 ### 8.15 Navigation rail item
 
-Height 36px, full rail width, 12px horizontal padding, 16px icon, 12px gap,
-`body` label. Selected: `rail.item.selected.bg`, `body.strong`,
-`rail.item.selected.marker` as a 3px full-height bar on the left edge. Hover:
-`bg.raised`. Focus: 2px ring inset 2px. Collapsed (64px rail): icon centred, no
-label, tooltip mandatory.
+> **Replaced by `design/redesign/SPEC.md` §1.3.** As built:
+
+Height 30px, full sidebar width, radius 6, 8px horizontal padding, 16px icon,
+10px gap, `body` label, 2px between rows. Rest: no fill, label
+`text.secondary`, icon `text.muted`. Hover: fill
+`lerp(bg.rail, text.primary, 5%)`, label `text.primary`. Selected: fill
+`rail.item.selected.bg`, label `body.strong` in `text.primary`, icon in
+`rail.item.selected.marker` — and **no bar on the left edge**; the 3px marker
+is gone. Focus: 2px ring inset 2px. Collapsed (56px sidebar): icon centred in
+a 40 × 30 row, no label, tooltip mandatory.
+
+Settings and About are pinned to the foot of the sidebar. The vault state that
+used to sit there is a one-line chip at the right of the top bar.
 
 A rail item may carry a **status dot** (6px, right-aligned, 12px from the edge)
 when its section needs attention: Destinations shows a `danger` dot when any
@@ -1066,8 +1099,24 @@ tooltip.
   rounds half up in `f32`, is still what hover blends use.
 - `egui::Visuals` is derived from the tokens so that stock widgets
   (`Slider`, `ScrollArea`, `CollapsingHeader`) match without per-widget work.
-- `Theme::System` uses `eframe`'s system-theme reporting; a theme change
-  rebuilds `Visuals` and re-rasterises the icon atlas only if DPI also changed.
+- `Theme::System` uses `eframe`'s system-theme reporting, read every frame
+  (`Context::system_theme`), so the window follows the OS while it is open. A
+  change rebuilds `Visuals` for both of egui's styles and re-rasterises the
+  icon atlas only if DPI also changed.
+- **What is chosen** is four values — mode, a theme for dark, a theme for
+  light, an optional accent (`gui/appearance.rs`, SPEC §4.5) — kept in
+  `appearance.json` in the user's config directory. It is the window's own
+  file and not a daemon setting, because it has to be in force on the first
+  painted frame, on the lock screen, and when no daemon is running, and must
+  never ask for the master passphrase. `Settings::theme` in `config.json`
+  still loads; it is the mode for an installation that has no
+  `appearance.json` yet.
+- **Custom themes** are one JSON file each in `themes/` beside it
+  (`gui/theme_library.rs`, SPEC §4.6): the shape of an entry of `themes.json`
+  plus a `schema` line. A file that is not a theme is reported with a reason
+  and costs none of the others. Writes are atomic.
+- While the theme editor is open, the theme being edited is what the whole
+  window wears. That is a substitution of the derived palette, not a save.
 - This section used to say "colour values are authored as `Color32::from_rgb`
   constants; no runtime hex parsing". Both halves are retired, on purpose:
   themes are files, files are text, and something has to read `#E08A5C`. The

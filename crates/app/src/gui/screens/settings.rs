@@ -1,6 +1,9 @@
-//! `S-1` … `S-9`. Two panes: a 200px section list on the left, the section on
-//! the right. Everything applies immediately and is saved on change, which is
-//! why this screen uses toggles rather than checkboxes.
+//! `S-1` … `S-9`, and Appearance. Two panes: a 184px section list on the left,
+//! the section on the right. Everything applies immediately and is saved on
+//! change, which is why this screen uses toggles rather than checkboxes.
+//!
+//! Appearance is the one section that is not here: it lives in
+//! [`appearance`](super::appearance) with the theme editor it opens.
 
 use egui::{Align, Layout, Sense, Ui, Vec2};
 
@@ -9,7 +12,7 @@ use uuid::Uuid;
 use superbackup_core::ipc::protocol::{
     CheckStatus, DoctorReply, ErrorPayload, KopiaProbeReply, Request,
 };
-use superbackup_core::model::{BandwidthWindow, LogLevel, Theme, UpdatePolicy};
+use superbackup_core::model::{BandwidthWindow, LogLevel, UpdatePolicy};
 
 use crate::gui::app::App;
 use crate::gui::copy;
@@ -19,7 +22,7 @@ use crate::gui::format;
 use crate::gui::icons::Icon;
 use crate::gui::modals::{self, Modal};
 use crate::gui::nav::{Route, SettingsSection};
-use crate::gui::theme::{self, radius, space, Type};
+use crate::gui::theme::{self, radius, size, space, Type};
 use crate::gui::widgets::{self, Button, StepState};
 
 /// How long to keep looking for the elevated install's note.
@@ -96,20 +99,27 @@ impl App {
 
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(
-                Vec2::new(200.0, ui.available_height()),
+                Vec2::new(size::SETTINGS_NAV_W, ui.available_height()),
                 Layout::top_down(Align::Min),
                 |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     for candidate in SettingsSection::ALL {
                         let selected = candidate == section;
+                        // Rows as in the sidebar; the selected one is filled
+                        // with the card colour, since this column sits on the
+                        // panel and not on the shell.
                         let (rect, response) = ui.allocate_exact_size(
-                            Vec2::new(ui.available_width(), 32.0),
+                            Vec2::new(ui.available_width(), size::RAIL_ITEM_H),
                             Sense::click(),
                         );
                         if selected {
-                            ui.painter().rect_filled(rect, radius::CONTROL, t.rail_selected_bg);
+                            ui.painter().rect_filled(rect, radius::CONTROL, t.bg_surface);
                         } else if response.hovered() {
-                            ui.painter().rect_filled(rect, radius::CONTROL, t.bg_surface_hover);
+                            ui.painter().rect_filled(
+                                rect,
+                                radius::CONTROL,
+                                theme::lerp(t.bg_canvas, t.text_primary, 0.05),
+                            );
                         }
                         if response.has_focus() {
                             widgets::focus_ring(ui, rect.shrink(2.0), radius::CONTROL);
@@ -144,6 +154,7 @@ impl App {
                 widgets::scroll_area(ui, ("settings", section), |ui| {
                     match section {
                         SettingsSection::General => self.settings_general(ui),
+                        SettingsSection::Appearance => self.settings_appearance(ui),
                         SettingsSection::Scheduling => self.settings_scheduling(ui),
                         SettingsSection::Bandwidth => self.settings_bandwidth(ui),
                         SettingsSection::Notifications => self.settings_notifications(ui),
@@ -226,26 +237,9 @@ impl App {
             false,
         );
 
-        widgets::form_group(ui, copy::set::THEME, None);
-        let mut theme_index = match self.data.settings.theme {
-            Theme::System => 0,
-            Theme::Light => 1,
-            Theme::Dark => 2,
-        };
-        let before = theme_index;
-        widgets::segmented(
-            ui,
-            &mut theme_index,
-            &[copy::set::THEME_SYSTEM, copy::set::THEME_LIGHT, copy::set::THEME_DARK],
-        );
-        if theme_index != before {
-            self.data.settings.theme = match theme_index {
-                1 => Theme::Light,
-                2 => Theme::Dark,
-                _ => Theme::System,
-            };
-            changed = true;
-        }
+        // The Light / Dark / System control that used to be here is the Mode
+        // card of Settings → Appearance now, with the themes it chooses
+        // between.
 
         widgets::form_group(ui, "At each destination", None);
         let mut manifest = self.data.settings.write_machine_manifest;

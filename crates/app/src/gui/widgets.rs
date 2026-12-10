@@ -2501,8 +2501,35 @@ pub fn code_block(ui: &mut Ui, content: &str, max_height: f32, severity: Option<
 // ---------------------------------------------------------------------------
 
 /// A `micro` column header in `text.muted`, with a sort chevron when sorted.
+///
+/// The header row has no fill; what separates it from the rows is a 1px
+/// `border.subtle` rule along its foot. Each heading draws its own stretch of
+/// that rule, reaching half-way into the gap on either side, so the stretches
+/// of neighbouring columns meet and the row reads as one line whichever
+/// columns a narrow window has dropped.
 pub fn table_header(ui: &mut Ui, label: &str, sorted: Option<bool>) -> Response {
     let t = theme::tokens(ui.ctx());
+    let cell = ui.max_rect();
+    if cell.width().is_finite() && cell.height().is_finite() {
+        // A table clips a column to its own cell, which would leave the rule
+        // broken at every gap; so this one stroke is allowed across the gap,
+        // and no further — sideways only, never past the header's own height.
+        // A side on which the cell is itself cut short — a table wider than
+        // the pane it is in — is left cut.
+        let reach = ui.spacing().item_spacing.x;
+        let mut clip = ui.clip_rect();
+        if clip.left() <= cell.left() {
+            clip.min.x -= reach;
+        }
+        if clip.right() >= cell.right() {
+            clip.max.x += reach;
+        }
+        egui::Painter::new(ui.ctx().clone(), ui.layer_id(), clip).hline(
+            (cell.left() - reach)..=(cell.right() + reach),
+            cell.bottom() - 0.5,
+            Stroke::new(1.0_f32, t.border_subtle),
+        );
+    }
     let colour = if sorted.is_some() { t.text_primary } else { t.text_muted };
     let mut response = None;
     ui.horizontal(|ui| {

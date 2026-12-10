@@ -115,10 +115,13 @@ impl Section {
     }
 }
 
-/// The nine settings sections (`UX_SPEC.md` §12).
+/// The settings sections: the nine of `UX_SPEC.md` §12, and Appearance,
+/// which the redesign added (`design/redesign/SPEC.md` §6) directly after
+/// General. Nothing else was moved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SettingsSection {
     General,
+    Appearance,
     Scheduling,
     Bandwidth,
     Notifications,
@@ -130,8 +133,9 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 9] = [
+    pub const ALL: [SettingsSection; 10] = [
         SettingsSection::General,
+        SettingsSection::Appearance,
         SettingsSection::Scheduling,
         SettingsSection::Bandwidth,
         SettingsSection::Notifications,
@@ -145,6 +149,7 @@ impl SettingsSection {
         use copy::settings as s;
         match self {
             SettingsSection::General => s::SECTION_GENERAL,
+            SettingsSection::Appearance => super::copy_appearance::TITLE,
             SettingsSection::Scheduling => s::SECTION_SCHEDULING,
             SettingsSection::Bandwidth => s::SECTION_BANDWIDTH,
             SettingsSection::Notifications => s::SECTION_NOTIFICATIONS,
@@ -186,6 +191,11 @@ pub enum Route {
     /// screen survives a preview being started twice.
     Preview(Uuid),
     Settings(SettingsSection),
+    /// The custom-theme editor, pushed over Settings → Appearance. Which theme
+    /// is open is the screen's own state, not part of the route: a route is
+    /// somewhere the window can be sent, and an editor with half-typed colours
+    /// is not something a link can reconstruct.
+    ThemeEditor,
     About,
 }
 
@@ -206,7 +216,7 @@ impl Route {
             Route::Credentials => Section::Credentials,
             Route::Restore => Section::Restore,
             Route::Activity | Route::RunDetail(_) => Section::Activity,
-            Route::Settings(_) => Section::Settings,
+            Route::Settings(_) | Route::ThemeEditor => Section::Settings,
             Route::About => Section::About,
         }
     }
@@ -223,12 +233,18 @@ impl Route {
                 | Route::NewProvider
                 | Route::RunDetail(_)
                 | Route::Preview(_)
+                | Route::ThemeEditor
         )
     }
 
     /// Where the back button goes.
     pub fn parent(&self) -> Route {
-        self.section().route()
+        match self {
+            // Two levels down: back is the page it was opened from, not the
+            // first page of Settings.
+            Route::ThemeEditor => Route::Settings(SettingsSection::Appearance),
+            _ => self.section().route(),
+        }
     }
 
     /// Every route the interface can be in, for the render smoke tests. The
@@ -259,6 +275,8 @@ impl Route {
             Route::Preview(super::fixtures::JOB_DEV),
             Route::Preview(Uuid::nil()),
             Route::About,
+            // With no theme open: the editor's own "nothing is open" state.
+            Route::ThemeEditor,
         ];
         routes.extend(SettingsSection::ALL.iter().map(|s| Route::Settings(*s)));
         routes

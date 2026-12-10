@@ -7,6 +7,7 @@
 
 pub mod about;
 pub mod activity;
+pub mod appearance;
 pub mod credentials;
 pub mod dashboard;
 pub mod destination_editor;
@@ -44,6 +45,7 @@ pub struct Screens {
     pub run_detail: run_detail::State,
     pub job_detail: job_detail::State,
     pub about: about::State,
+    pub appearance: appearance::State,
 }
 
 /// The six `keep_*` values plus the maintenance interval, shared by the job

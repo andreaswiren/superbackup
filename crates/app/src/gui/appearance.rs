@@ -417,6 +417,9 @@ pub struct Look {
     /// A theme being edited, shown in place of the chosen one so the whole
     /// window previews it. Never saved from here.
     preview: Option<ThemeDef>,
+    /// An accent is being shown that has not been saved. See
+    /// [`Look::set_accent_live`].
+    uncommitted: bool,
     dirty: bool,
     system_dark: Option<bool>,
     current: Resolved,
@@ -439,6 +442,7 @@ impl Look {
             legacy_seen: Theme::System,
             problem: None,
             preview: None,
+            uncommitted: false,
             dirty: true,
             system_dark: None,
             current,
@@ -469,6 +473,7 @@ impl Look {
             legacy_seen: Theme::System,
             problem: loaded.problem,
             preview: None,
+            uncommitted: false,
             dirty: true,
             system_dark: None,
             current,
@@ -598,6 +603,29 @@ impl Look {
             return Ok(());
         }
         self.prefs.accent = accent;
+        self.changed()
+    }
+
+    /// Show an accent without writing it down yet.
+    ///
+    /// A colour picker reports a new colour on every frame of a drag. Each one
+    /// should be *seen* at once and none of them is the choice until the
+    /// pointer lets go, so the file is not rewritten sixty times a second:
+    /// the caller shows them with this and calls [`Look::commit`] at the end.
+    pub fn set_accent_live(&mut self, accent: Accent) {
+        if self.prefs.accent != accent {
+            self.prefs.accent = accent;
+            self.dirty = true;
+            self.uncommitted = true;
+        }
+    }
+
+    /// Write down what [`Look::set_accent_live`] has been showing.
+    pub fn commit(&mut self) -> Result<(), String> {
+        if !self.uncommitted {
+            return Ok(());
+        }
+        self.uncommitted = false;
         self.changed()
     }
 
@@ -1117,6 +1145,31 @@ mod tests {
         // Nothing about the draft reached the preference.
         assert_eq!(look.prefs, Appearance::default());
         assert!(!look.is_explicit());
+    }
+
+    #[test]
+    fn a_colour_being_dragged_is_shown_at_once_and_written_once() {
+        let scratch = Scratch::new("drag");
+        let mut look = Look::open_at(scratch.0.clone());
+        look.refresh(true);
+        for step in 0..30_u8 {
+            let colour = Color32::from_rgb(200, 100 + step, 60);
+            look.set_accent_live(Accent::Custom(colour));
+            look.refresh(true);
+            // On screen at once: the palette is the one this colour gives.
+            // (Compared with the derivation rather than with the previous
+            // step, because two neighbouring colours that both have to be
+            // nudged can land on the same readable one.)
+            assert_eq!(look.current().tokens, themes::graphite().tokens(Some(colour)), "{step}");
+            assert!(!scratch.0.join(FILE_NAME).exists(), "and none of them is on disk");
+        }
+        look.commit().expect("saved");
+        let saved = load(&scratch.0).appearance.accent;
+        assert_eq!(saved, Accent::Custom(Color32::from_rgb(200, 129, 60)));
+        // Committing again, with nothing new shown, writes nothing.
+        std::fs::remove_file(scratch.0.join(FILE_NAME)).expect("removed");
+        look.commit().expect("nothing to do");
+        assert!(!scratch.0.join(FILE_NAME).exists());
     }
 
     #[test]

@@ -595,6 +595,13 @@ pub fn theme_json(def: &ThemeDef) -> String {
     text
 }
 
+/// Write a theme to a file of the caller's choosing. What the editor's
+/// Export uses, so that what is exported is what is on screen rather than
+/// what was last saved.
+pub fn export_theme(def: &ThemeDef, to: &Path) -> Result<(), LibraryError> {
+    write_theme(to, def)
+}
+
 fn write_theme(file: &Path, def: &ThemeDef) -> Result<(), LibraryError> {
     write_atomic(file, theme_json(def).as_bytes()).map_err(|e| LibraryError::Io {
         doing: "saving",
