@@ -138,29 +138,43 @@ impl State {
                 self.replacing_secret = false;
                 self.show_errors = true;
             }
-            None => {
-                let id = Uuid::new_v4();
-                self.draft = Some(StorageProvider {
-                    id,
-                    name: String::new(),
-                    kind: ProviderKind::S3 {
-                        endpoint: S3Flavour::Storj.default_endpoint().unwrap_or("").to_string(),
-                        region: S3Flavour::Storj.default_region().unwrap_or("").to_string(),
-                        credentials: S3Credentials::for_provider(&id),
-                        tls: true,
-                        path_style: S3Flavour::Storj.wants_path_style(),
-                        flavour: S3Flavour::Storj,
-                        admin_url: S3Flavour::Storj.default_admin_url().map(str::to_string),
-                    },
-                    notes: String::new(),
-                    created_at: Utc::now(),
-                    last_verified_at: None,
-                });
-                self.original = None;
-                self.replacing_secret = true;
-                self.show_errors = false;
-            }
+            None => self.fresh(S3Flavour::Storj),
         }
+        self.clear_session();
+    }
+
+    /// Start a new provider of a known flavour: what a preset on the
+    /// New-destination page leads to. The same form as `New provider`, with
+    /// the flavour's endpoint and region already in it.
+    pub fn begin(&mut self, flavour: S3Flavour) {
+        self.fresh(flavour);
+        self.clear_session();
+    }
+
+    fn fresh(&mut self, flavour: S3Flavour) {
+        let id = Uuid::new_v4();
+        self.draft = Some(StorageProvider {
+            id,
+            name: String::new(),
+            kind: ProviderKind::S3 {
+                endpoint: flavour.default_endpoint().unwrap_or("").to_string(),
+                region: flavour.default_region().unwrap_or("").to_string(),
+                credentials: S3Credentials::for_provider(&id),
+                tls: true,
+                path_style: flavour.wants_path_style(),
+                flavour,
+                admin_url: flavour.default_admin_url().map(str::to_string),
+            },
+            notes: String::new(),
+            created_at: Utc::now(),
+            last_verified_at: None,
+        });
+        self.original = None;
+        self.replacing_secret = true;
+        self.show_errors = false;
+    }
+
+    fn clear_session(&mut self) {
         self.access_key.clear();
         self.secret_key.clear();
         // Never carry one provider's keys into the next one's save.
@@ -221,7 +235,7 @@ impl App {
                     Some(did) if self.data.destination(&did).is_some() => {
                         self.go(Route::DestinationEditor(did))
                     }
-                    Some(_) => self.go(Route::NewDestination),
+                    Some(_) => self.go(Route::DestinationDraft),
                     None => self.go(Route::Destinations),
                 }
                 return;

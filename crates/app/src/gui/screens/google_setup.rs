@@ -409,7 +409,7 @@ impl App {
         state.sign_in = SignIn::Idle;
         state.client_secret.clear();
         match state.return_to {
-            ReturnTo::NewDestination => self.go(Route::NewDestination),
+            ReturnTo::NewDestination => self.go(Route::DestinationDraft),
             ReturnTo::Destination(id) => self.go(Route::DestinationEditor(id)),
             ReturnTo::Account(id) => self.go(Route::ProviderEditor(id)),
         }

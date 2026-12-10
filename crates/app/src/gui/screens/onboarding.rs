@@ -12,7 +12,7 @@ use egui::{Align, Layout, Sense, Ui, Vec2};
 use crate::gui::app::App;
 use crate::gui::copy;
 use crate::gui::icons::{self, Icon};
-use crate::gui::screens::wizard::Template;
+use crate::gui::screens::new_job::Template;
 use crate::gui::theme::{self, radius, space, Type};
 use crate::gui::validation::{self, OnboardingStep};
 use crate::gui::widgets::{self, Button};
@@ -369,8 +369,8 @@ fn apply_setup_choices(app: &mut App, state: &Onboarding) {
     let job = state
         .template
         .map(|template| {
-            let mut job = super::wizard::blank_job();
-            super::wizard::apply_template(&mut job, template, &app.data);
+            let mut job = super::new_job::blank_job();
+            super::new_job::apply_template(&mut job, template, &app.data);
             if job.name.trim().is_empty() {
                 job.name = "Backup".to_string();
             }

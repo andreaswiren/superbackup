@@ -25,8 +25,10 @@ use superbackup_core::ipc::protocol::{ConflictPolicy, Reply, Request, SecretStri
 use superbackup_core::model::Job;
 
 use super::appearance;
+use super::components;
 use super::copy;
 use super::copy_appearance;
+use super::copy_choosers;
 use super::copy_sections as words;
 use super::daemon::{self, Bridge, Daemon, Incoming, Intent};
 use super::data::{Action, Data, Gate};
@@ -285,6 +287,15 @@ impl App {
         self.data.link_up = true;
         // A screenshot or a render test must never start a browser.
         self.screens.google_setup.dry_browser = true;
+        // Nor look at the disks, the user's folders or the Drive app of the
+        // machine it runs on: the choosers are told what there is.
+        if self.screens.new_job.machine.is_none() {
+            self.screens.new_job.machine = Some(Default::default());
+        }
+        if self.screens.new_destination.machine.is_none() {
+            self.screens.new_destination.with_machine(Default::default());
+        }
+        self.screens.destination_editor.gdrive.get_or_insert_with(Vec::new);
     }
 
     pub fn begin_onboarding(&mut self) {
@@ -581,7 +592,7 @@ impl App {
                         let id = draft.id;
                         let is_new = self.data.destination(&id).is_none();
                         self.go(if is_new {
-                            Route::NewDestination
+                            Route::DestinationDraft
                         } else {
                             Route::DestinationEditor(id)
                         });
@@ -1686,6 +1697,8 @@ impl App {
         }
 
         self.sync_theme_editor();
+        self.sync_job_editor();
+        self.sync_new_destination();
         self.apply_look(ctx);
 
         if self.onboarding.is_some() {
@@ -2033,14 +2046,61 @@ impl App {
                 Icon::ChevronRight.paint(ui.painter(), chevron, t.text_muted);
             }
             let title = self.screen_title();
-            widgets::elided(&mut ui, &title, Type::H2, t.text_primary, 360.0, false);
+            let on_job = matches!(route, Route::JobEditor(_) | Route::JobDraft);
+            if on_job || route == Route::NewJob {
+                // Only as wide as the name: a chip and the steps come after.
+                let title_w = if narrow { 200.0 } else { 360.0 };
+                widgets::text_capped(&mut ui, &title, Type::H2, t.text_primary, title_w);
+            } else {
+                widgets::elided(&mut ui, &title, Type::H2, t.text_primary, 360.0, false);
+            }
+            // What the job is of, beside its name.
+            if on_job && !narrow {
+                let chip = self.screens.job_editor.draft.as_ref().map(|job| {
+                    let (icon, label) = screens::job_editor::content_chip(job);
+                    match self.screens.job_editor.template {
+                        Some(screens::new_job::Template::Development) => {
+                            (Icon::FolderCode, copy_choosers::job::CHIP_DEV)
+                        }
+                        _ => (icon, label),
+                    }
+                });
+                if let Some((icon, label)) = chip {
+                    components::chip(&mut ui, Some(icon), label);
+                }
+            }
         } else {
             widgets::text(&mut ui, self.screen_title(), Type::H2, t.text_primary);
         }
 
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            self.header_actions(ui);
-        });
+        let left_end = ui.min_rect().right();
+        let actions_start = ui
+            .with_layout(Layout::right_to_left(Align::Center), |ui| {
+                self.header_actions(ui);
+                ui.min_rect().left()
+            })
+            .inner;
+
+        // The steps of making a job, in the room between the title and the
+        // actions — when there is room.
+        let step = match route {
+            Route::NewJob => Some(0),
+            Route::JobDraft if self.screens.job_editor.creating => Some(self.job_draft_step()),
+            _ => None,
+        };
+        if let Some(step) = step {
+            let labels = copy_choosers::new_job::STEPS;
+            let width = components::steps_width(&ui, &labels);
+            let room = actions_start - left_end - 2.0 * space::XL;
+            if width <= room {
+                let left = left_end + space::XL + (room - width) / 2.0;
+                let rect = Rect::from_min_size(
+                    egui::Pos2::new(left, inner.top()),
+                    Vec2::new(width, inner.height()),
+                );
+                components::steps(&mut ui, rect, &labels, step);
+            }
+        }
     }
 
     fn screen_title(&self) -> String {
@@ -2048,6 +2108,23 @@ impl App {
             Route::JobEditor(id) => self.data.job_name(id),
             Route::DestinationEditor(id) => self.data.destination_name(id),
             Route::NewDestination => copy::dest::NEW.to_string(),
+            Route::DestinationDraft => self
+                .screens
+                .destination_editor
+                .draft
+                .as_ref()
+                .map(|d| d.name.trim().to_string())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| copy::dest::NEW.to_string()),
+            Route::NewJob => copy_choosers::new_job::TITLE.to_string(),
+            Route::JobDraft => self
+                .screens
+                .job_editor
+                .draft
+                .as_ref()
+                .map(|d| d.name.trim().to_string())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| copy_choosers::new_job::TITLE.to_string()),
             Route::GoogleSetup => crate::gui::copy_gdrive::frame::TITLE.to_string(),
             Route::ProviderEditor(id) => self
                 .data
@@ -2316,13 +2393,16 @@ impl App {
             Route::Jobs => self.show_jobs(ui),
             Route::JobDetail(id) => self.show_job_detail(ui, id),
             Route::JobEditor(id) => self.show_job_editor(ui, id),
+            Route::NewJob => self.show_new_job(ui),
+            Route::JobDraft => self.show_job_draft(ui),
             // One screen with two tabs; the second was a sidebar row.
             Route::Destinations => {
                 self.destination_tabs(ui, 0);
                 self.show_destinations(ui)
             }
             Route::DestinationEditor(id) => self.show_destination_editor(ui, Some(id)),
-            Route::NewDestination => self.show_destination_editor(ui, None),
+            Route::NewDestination => self.show_new_destination(ui),
+            Route::DestinationDraft => self.show_destination_editor(ui, None),
             Route::GoogleSetup => self.show_google_setup(ui),
             Route::Providers => {
                 self.destination_tabs(ui, 1);
@@ -2349,6 +2429,9 @@ impl App {
             Route::Jobs => self.jobs_actions(ui),
             Route::JobDetail(id) => self.job_detail_actions(ui, id),
             Route::JobEditor(id) => self.job_editor_actions(ui, id),
+            Route::NewJob => self.new_job_actions(ui),
+            Route::JobDraft => self.job_draft_actions(ui),
+            Route::NewDestination => self.new_destination_actions(ui),
             Route::Destinations => self.destinations_actions(ui),
             Route::Providers => self.providers_actions(ui),
             Route::Git => self.git_actions(ui),
@@ -2375,6 +2458,36 @@ impl App {
         if self.modal.is_some() {
             return;
         }
+        // The page's own keys first (`SECTIONS_SPEC.md` §15.4): they take
+        // what they use, so `Ctrl+S` is not also something else below.
+        match self.nav.current().clone() {
+            Route::NewJob => self.new_job_keys(ctx),
+            Route::NewDestination => self.new_destination_keys(ctx),
+            Route::JobEditor(_) | Route::JobDraft => self.job_editor_keys(ctx),
+            Route::Settings(section) => {
+                // `Ctrl+Up` and `Ctrl+Down` move between the categories.
+                let step = ctx.input_mut(|i| {
+                    use egui::{Key, Modifiers};
+                    if i.consume_key(Modifiers::COMMAND, Key::ArrowDown) {
+                        1
+                    } else if i.consume_key(Modifiers::COMMAND, Key::ArrowUp) {
+                        -1
+                    } else {
+                        0
+                    }
+                });
+                if step != 0 {
+                    let all = SettingsSection::ALL;
+                    let at = all.iter().position(|s| *s == section).unwrap_or(0) as i32;
+                    let to = (at + step).clamp(0, all.len() as i32 - 1) as usize;
+                    if to as i32 != at {
+                        self.nav.replace(Route::Settings(all[to]));
+                    }
+                }
+            }
+            _ => {}
+        }
+
         let mut go: Option<Route> = None;
         let mut refresh = false;
         let mut lock = false;
@@ -2452,7 +2565,7 @@ impl App {
             self.lock();
         }
         if new_job {
-            self.modal = Some(Modal::Wizard(Box::new(modals::WizardState::new(&self.data))));
+            self.begin_new_job();
         }
         if run {
             // `Ctrl+R` runs the job the user is looking at, or every job from

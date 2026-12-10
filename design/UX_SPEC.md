@@ -85,7 +85,7 @@ authority for it; this is the shape as built.
 | Group | Row | Icon | Shortcut | Contains |
 |---|---|---|---|---|
 | — | Dashboard | `layout-dashboard` | `Ctrl+1` | Health, next run, job cards, live progress |
-| **Backup** | Jobs | `repeat` | `Ctrl+2` | Job table, job editor, new-job wizard |
+| **Backup** | Jobs | `repeat` | `Ctrl+2` | Job table, job editor, the New-job page |
 | | Destinations | `hard-drive` | `Ctrl+3` | Two tabs: the destination table and its editors; **Storage providers**, their editors and key rotation |
 | | Restore | `history` | `Ctrl+4` | Snapshot browse and restore |
 | | Activity | `list` | `Ctrl+5` | Run history, event log |
@@ -725,15 +725,51 @@ Filtered-to-nothing state: `empty.jobs.filtered` with a `Clear filters` ghost.
 
 ### 6.2 Job editor `J-2`
 
-Reached from a card, a row, or the wizard's `Advanced` exit. Breadcrumb header
-`Jobs / <name>`, header actions `Run now` (secondary), `⋯`, `Cancel` (ghost),
-`Save changes` (primary, disabled until dirty).
+Reached from a card or a row, and — over a job that does not exist yet — from
+`Continue` on the New-job page (§7). `design/redesign/sections/SECTIONS_SPEC.md`
+§11.2 is the authority for its layout; this is the shape as built.
 
-Layout: a 30px segmented control (design system §8.5) directly under the header,
-five tabs, then the tab body in a `ScrollArea`. A dirty tab shows a 6px `accent`
-dot after its label.
+Header: breadcrumb `Jobs › <name>`, a chip saying what the job is of
+(`Folders`, `Dev workspace`, `Superbackup's vault`, `SSH keys`), then `Run now`
+(secondary), `Preview`, `⋯`. `Discard` and `Save changes` (primary) appear in
+the header only while there is something to save.
 
-Leaving with unsaved changes opens a small modal: `Save`, `Discard`, `Cancel`.
+Layout: a 232px list of six sections on the left — **Sources**,
+**Destinations**, **Schedule**, **Exclusions**, **Retention**, **Retry** — each
+a two-line row whose second line says what the section holds (`3 folders`,
+`Local repo · OneDrive · 1 more`, `Daily at 02:00`, `10 presets`,
+`30 daily · 12 monthly`, `4 more tries, 30 min apart`). A section with unsaved
+changes has a 6px `accent` dot after its name. Under a rule at the foot of the
+list: `Delete job…` in the danger colour, which is the only place a job is
+deleted from inside the editor. The chosen section's page is on the right: its
+name, one line saying what is on it, then its fields in a `ScrollArea`.
+Below 1000px of window the list becomes one combo box above the page.
+
+What the old five tabs held is all still here: `Sources` and `Destinations`
+are the tabs of those names, `Schedule` is the schedule and the run
+conditions, `Exclusions` is unchanged, `Retention` was the first group of
+`Advanced`, and `Retry` holds the rest of `Advanced` — retries, the time
+limit, bandwidth and hooks. `During work hours`, which only the wizard
+offered, is a schedule of the editor now.
+
+While anything is unsaved a bar is pinned under the page: `accent` border,
+accent-tinted fill, `N unsaved changes in <Section>: <what changed>`, then
+`Discard` and `Save changes  Ctrl+S`. `Ctrl+S` saves from anywhere on the
+screen; `Ctrl+Up` and `Ctrl+Down` move between the sections.
+
+Leaving with unsaved changes — by the sidebar, a shortcut, Back, anything —
+brings the window back to the job and opens a small modal: `Save`, `Discard`,
+`Cancel`. Going to make a destination, or to rehearse a run, is not leaving:
+the job waits, and making the destination ends back at the job.
+
+**Over a new job** the header has `Cancel` and `Create job` in place of the
+run controls, and the three steps of §7 with the second or third lit. There is
+no `Delete job…`. The bar is always there: `Before this job can be created:
+<what is missing>` or `Ready to create.`, a `Run it once created` tick box,
+and `Create job`. A new Folders job has one more control at the top of
+Sources, `Start from`: `Folders I choose`, `Documents and Desktop`,
+`My whole user folder`, `Superbackup's own vault` — the wizard's templates.
+A new job that nothing was changed in is let go of without a question.
 
 Form geometry throughout: label column is above the field (not beside), fields
 are 400px wide unless stated, groups are separated by a 1px `border.subtle`
@@ -975,7 +1011,41 @@ Rendered identically in the job list, cards, and the wizard:
 
 ---
 
-## 7. New job wizard
+## 7. New job
+
+**The wizard below is no longer built.** `New job`, `Ctrl+N` and every other
+control that starts a job open a page, "What do you want to back up?"
+(`design/redesign/sections/SECTIONS_SPEC.md` §11.1, mockup S15), and `Continue`
+there opens the job editor of §6.2 over a job that is created only when
+`Create job` is pressed. As built:
+
+- Cards in groups, two to a row. **Files on this PC**: `Folders` and
+  `Dev workspace`, always. **Containers · Docker on <context>**:
+  `Docker containers` and `Docker volumes`. **WSL**: `WSL distribution`.
+  The last tile is dashed, `Not listed here?`, and links to
+  Settings › Containers & WSL and to the Jobs list.
+- The Containers and WSL groups are drawn when the sidebar's own groups are
+  (§1): something was found, or the setting says always. With the engine
+  stopped or refusing, or nothing installed, the cards stay, dashed, with the
+  reason on their found line, and cannot be chosen.
+- Each card ends in a found line written from what the PC reported: the
+  source folder that was found and the job it is already in, or counts.
+- A 340px column on the right previews the selected kind: the three steps that
+  follow, and what was found. Under about 880px of room it goes below the
+  cards.
+- `Folders` continues to the editor with an empty job on the default daily
+  schedule; `Dev workspace` to the editor with the folder that was found and
+  the developer presets ticked.
+- **Containers and WSL jobs cannot be made yet.** Choosing one of those cards
+  and pressing `Continue` opens that section (Containers, Containers ›
+  Volumes, WSL › Distributions), which shows what was found; the preview
+  column says so before the button is pressed. One function,
+  `screens::new_job::continues_to`, decides where each kind leads.
+- Keys: `Alt+1`…`Alt+5` pick a card in the order drawn, `Enter` and
+  double-click continue, `Ctrl+Enter` continues from anywhere, `Esc` cancels.
+
+The rest of this section describes the six-step modal that this replaced, and
+is kept for the reasoning in it.
 
 Reached from `New job`, `Ctrl+N`, the dashboard empty state, and the tray menu.
 A **large modal** (760px wide, height `min(620, window_height − 96)`), six
@@ -1109,13 +1179,45 @@ Empty state: `empty.destinations.*`, primary `Add a destination`.
 ### 8.2 Destination editor `T-2`
 
 A pushed full screen (breadcrumb `Destinations / <name>`), not a modal, because
-repository creation inside it needs room. When entered from the job editor or
-the wizard, it renders inside that modal at 712px and the breadcrumb becomes a
-back link.
+repository creation inside it needs room.
+
+**A new destination starts on a page of its own**, "Where should backups go?"
+(`design/redesign/sections/SECTIONS_SPEC.md` §12, mockup S17), which every
+`New destination` control opens. As built:
+
+- Rows in groups, the group's name and a line about it at the left.
+  **On this PC**: a folder or an external drive. **Cloud drive**: OneDrive;
+  Google Drive, with two chips for its two routes. **Object storage**:
+  S3-compatible storage, with a chip for each preset. **Second copy**: a copy
+  of another destination, with a chip for each destination that can be
+  copied; and a plain copy of the files (a mirror), which is not in the
+  mockup, is last, and says in amber that it is the one kind that is not
+  encrypted.
+- Each row says what has to be in hand first (`Before you start`) and ends in
+  a found line: the free space on the disks in use, the OneDrive folder, the
+  Google Drive app, the saved providers. In a wide row these are a column at
+  the right; in a narrow one they are under the sentence.
+- A 316px column at the right lists the destinations there already are, each
+  with its kind, its free space or what it is a copy of, and whether it has
+  been verified; under it one piece of advice about where the copies are.
+  Without the room it goes below the rows.
+- `Continue` opens this editor over a new destination of the chosen kind.
+  An S3 preset nobody has saved a key for goes to `New provider` first, with
+  that provider's endpoint and region filled in, and comes back. Google Drive
+  by sign-in goes to the setup when no account is saved, and to this editor's
+  account chooser when one is; by the Drive app's folder it is an ordinary
+  repository in that folder. A copy is chosen in two steps: what to copy,
+  then this page again for where the copy goes.
+- Keys: `Alt+1`…`Alt+6` pick a row, `Enter` and double-click continue,
+  `Ctrl+Enter` continues from anywhere, `Esc` cancels.
 
 **Common fields** (all kinds), in one card:
-- `Name` (400px, required, unique, max 64).
-- `Kind` — a 4-segment control on create; **read-only** on edit, rendered as a
+- `Name` (400px, required, unique, max 64). What the empty field suggests
+  fits the kind: `External drive`, `OneDrive`, `Google Drive`,
+  `Offsite bucket`, `Plain copy`.
+- `Kind` — on create, a chip naming the kind chosen on the page before, and a
+  link `Choose another kind` that goes back to it; **read-only** on edit,
+  rendered as a
   disabled chip with a tooltip explaining that changing the kind would orphan
   the repository, and that the way to change it is to create a new destination.
 - `Enabled` toggle (`Destination.enabled`), with `small` explaining a disabled
@@ -2553,7 +2655,7 @@ Full rules are in `DESIGN_SYSTEM.md` §9. Screen-specific requirements:
 | Dashboard | Each job card is a single focusable element announcing name, status, last run, next run and destination count (design system §9.3.3). The health ring announces `Health::title()` plus the reason line. |
 | Running job | Progress announcements are throttled to one per 10 seconds per run and phrased as complete sentences. |
 | Tables | `Role::Table` with row and column counts; every row announces its cells in reading order; sort state is announced on change. |
-| Job editor | Tabs are a `Role::TabList`; the dirty dot is announced as `, has unsaved changes`. Save announces the error count while invalid. |
+| Job editor | The sections are a list of buttons, each announced with its value line; a section with unsaved changes is announced as `, has unsaved changes`. Save announces the error count while invalid. |
 | Exclusions | Each preset row announces title, ticked state, rationale and pattern count; risky presets append `, may lose data`. |
 | Encryption panel | Each radio announces its option, its `kopia_id()` and its helper text. The passphrase-source radio additionally announces the recovery consequence. |
 | Write this down | The passphrase block is focusable and readable by a screen reader (it must be — a blind user has to be able to hear it); it announces once, in character-by-character mode, and only on explicit focus, never automatically. |

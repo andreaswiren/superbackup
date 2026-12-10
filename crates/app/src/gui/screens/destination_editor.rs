@@ -15,6 +15,7 @@ use superbackup_core::platform::identity::MachineRecord;
 
 use crate::gui::app::App;
 use crate::gui::copy;
+use crate::gui::copy_choosers::new_destination as words;
 use crate::gui::daemon::Intent;
 use crate::gui::data::{Action, Gate};
 use crate::gui::icons::Icon;
@@ -24,6 +25,17 @@ use crate::gui::screens::destinations::{index_for_kind, kind_for_index, KIND_CHO
 use crate::gui::theme::{self, radius, space, Type};
 use crate::gui::validation::{self, Field};
 use crate::gui::widgets::{self, Button, StepState};
+
+/// What the Name field suggests for a destination of this kind.
+pub fn name_placeholder(kind: &DestinationKind) -> &'static str {
+    match kind {
+        DestinationKind::LocalRepository { .. } => words::NAME_LOCAL,
+        DestinationKind::OneDrive { .. } => words::NAME_ONEDRIVE,
+        DestinationKind::S3 { .. } => words::NAME_S3,
+        DestinationKind::LocalMirror { .. } => words::NAME_MIRROR,
+        DestinationKind::GoogleDrive { .. } => words::NAME_GOOGLE,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CreationPhase {
@@ -165,58 +177,84 @@ impl State {
         matches!(self.creation, Some(CreationPhase::Running(_))) || self.key_check_running.is_some()
     }
 
-    fn load(&mut self, destination: Option<&Destination>, machine_slug: &str) {
-        let same = match (&self.original, destination) {
-            (Some(o), Some(d)) => o.id == d.id,
-            (None, None) => self.draft.is_some(),
-            _ => false,
-        };
-        if same {
+    /// Open a destination that exists.
+    fn load(&mut self, d: &Destination) {
+        if self.original.as_ref().is_some_and(|o| o.id == d.id) {
             return;
         }
-        match destination {
-            Some(d) => {
-                self.draft = Some(d.clone());
-                self.original = Some(d.clone());
-                // Stored values are real, so a problem with them is worth
-                // showing straight away.
-                self.show_errors = true;
-                self.path_input = d
-                    .kind
-                    .local_path()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                if let DestinationKind::S3 { bucket, prefix, credential_override, .. } = &d.kind {
-                    self.bucket_input = bucket.clone();
-                    self.prefix_input = prefix.clone();
-                    self.own_credentials = credential_override.is_some();
-                }
-            }
-            None => {
-                let fresh = Destination {
-                    shared: false,
-                    id: Uuid::new_v4(),
-                    name: String::new(),
-                    kind: DestinationKind::LocalRepository { path: Default::default() },
-                    encryption: Some(EncryptionSettings::default()),
-                    passphrase_ref: None,
-                    retention: RetentionPolicy::default(),
-                    enabled: true,
-                    auto_discovered: false,
-                    bandwidth: None,
-                    replicate_from: None,
-                    created_at: Utc::now(),
-                    last_verified_at: None,
-                };
-                self.draft = Some(fresh);
-                self.original = None;
-                self.show_errors = false;
-                self.path_input.clear();
-                self.bucket_input.clear();
-                self.prefix_input = default_s3_prefix(machine_slug);
-                self.own_credentials = false;
-            }
+        self.draft = Some(d.clone());
+        self.original = Some(d.clone());
+        // Stored values are real, so a problem with them is worth showing
+        // straight away.
+        self.show_errors = true;
+        self.path_input =
+            d.kind.local_path().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        if let DestinationKind::S3 { bucket, prefix, credential_override, .. } = &d.kind {
+            self.bucket_input = bucket.clone();
+            self.prefix_input = prefix.clone();
+            self.own_credentials = credential_override.is_some();
         }
+        self.reset_session();
+    }
+
+    /// Start a destination that has not been saved, of the kind the chooser
+    /// was left on (`kind` is an index into `KIND_CHOICES`).
+    ///
+    /// Always a fresh one. The editor used to make its own draft the first
+    /// time it was opened with nothing to edit and then keep it, so the
+    /// second "New destination" of a session opened on the first one's
+    /// leftovers.
+    pub fn begin(
+        &mut self,
+        kind: usize,
+        path: std::path::PathBuf,
+        provider: Option<Uuid>,
+        replicate_from: Option<Uuid>,
+        machine_slug: &str,
+    ) {
+        self.path_input = path.to_string_lossy().into_owned();
+        let fresh = Destination {
+            shared: false,
+            id: Uuid::new_v4(),
+            name: String::new(),
+            kind: kind_for_index(kind, path, provider),
+            // A mirror is plain files: there is nothing to encrypt it with.
+            encryption: (kind != 3).then(EncryptionSettings::default),
+            passphrase_ref: None,
+            retention: RetentionPolicy::default(),
+            enabled: true,
+            auto_discovered: false,
+            bandwidth: None,
+            replicate_from,
+            created_at: Utc::now(),
+            last_verified_at: None,
+        };
+        self.draft = Some(fresh);
+        self.original = None;
+        self.show_errors = false;
+        self.bucket_input.clear();
+        self.prefix_input = default_s3_prefix(machine_slug);
+        self.own_credentials = false;
+        self.awaiting_new_provider = false;
+        self.reset_session();
+    }
+
+    /// A destination that has not been saved is open.
+    pub fn creating(&self) -> bool {
+        self.draft.is_some() && self.original.is_none()
+    }
+
+    /// Let go of what is open: it was saved, or it was given up.
+    pub fn close(&mut self) {
+        self.draft = None;
+        self.original = None;
+        self.path_input.clear();
+        self.bucket_input.clear();
+        self.reset_session();
+    }
+
+    /// What belongs to one sitting with one destination.
+    fn reset_session(&mut self) {
         self.creation = None;
         self.creation_error = None;
         self.encryption_open = false;
@@ -310,8 +348,30 @@ impl App {
             );
             return;
         }
-        let slug = self.data.machine_slug().to_string();
-        self.screens.destination_editor.load(existing.as_ref(), &slug);
+        match &existing {
+            Some(destination) => self.screens.destination_editor.load(destination),
+            None if !self.screens.destination_editor.creating() => {
+                // Reached by Back after the destination was saved or given
+                // up: there is nothing here to edit.
+                let mut start = false;
+                widgets::banner(
+                    ui,
+                    widgets::BannerKind::Info,
+                    words::NOTHING_OPEN,
+                    Some(words::NOTHING_OPEN_BODY),
+                    |ui| {
+                        if Button::secondary(copy::dest::NEW).compact().show(ui).clicked() {
+                            start = true;
+                        }
+                    },
+                );
+                if start {
+                    self.go(Route::NewDestination);
+                }
+                return;
+            }
+            None => {}
+        }
 
         let report = self.destination_report();
         // Two reports, and the difference is the whole point.
@@ -462,15 +522,18 @@ impl App {
 
     fn destination_common(&mut self, ui: &mut Ui, report: &validation::Report, creating: bool) {
         let t = theme::tokens(ui.ctx());
-        let mut kind_change: Option<usize> = None;
+        let mut choose_again = false;
         let Some(draft) = &mut self.screens.destination_editor.draft else {
             return;
         };
+        // What the field suggests fits the kind: "Local repo" under a Google
+        // Drive destination read as a mistake.
+        let placeholder = name_placeholder(&draft.kind);
         widgets::card(ui, |ui| {
             ui.set_width(ui.available_width());
             widgets::Field::new()
                 .label(copy::dest::NAME)
-                .placeholder(copy::dest::NAME_PLACEHOLDER)
+                .placeholder(placeholder)
                 .char_limit(64)
                 .error(report.for_field(Field::Name))
                 .show(ui, &mut draft.name);
@@ -479,16 +542,19 @@ impl App {
             widgets::text(ui, copy::dest::KIND, Type::H3, t.text_primary);
             ui.add_space(space::S);
             if creating {
-                let labels: Vec<&str> = KIND_CHOICES.iter().map(|(label, _)| *label).collect();
-                let mut index = index_for_kind(&draft.kind);
-                let before = index;
-                widgets::segmented(ui, &mut index, &labels);
-                if index != before {
-                    kind_change = Some(index);
-                }
+                // Chosen on the page before, and changed there: the kind
+                // decides what the rest of this form is.
+                let index = index_for_kind(&draft.kind);
+                ui.horizontal(|ui| {
+                    widgets::count_pill(ui, draft.kind.label());
+                    ui.add_space(space::M);
+                    if widgets::link(ui, words::CHANGE_KIND).clicked() {
+                        choose_again = true;
+                    }
+                });
                 ui.add_space(space::M);
-                // The trade-off at the point of choice, including the one that
-                // matters most: a mirror is not encrypted.
+                // The trade-off, including the one that matters most: a
+                // mirror is not encrypted.
                 let (_, trade_off) = KIND_CHOICES[index];
                 let colour = if index == 3 { t.warning.tint_text } else { t.text_muted };
                 widgets::paragraph_at(ui, trade_off, Type::Small, colour, 560.0);
@@ -528,15 +594,8 @@ impl App {
             }
         });
 
-        if let Some(index) = kind_change {
-            let path = std::path::PathBuf::from(self.screens.destination_editor.path_input.clone());
-            // The first *bucket* provider: a Google account is in the same
-            // list now, and is not something a bucket can live in.
-            let provider = self.data.providers.iter().find(|p| p.s3().is_some()).map(|p| p.id);
-            if let Some(draft) = &mut self.screens.destination_editor.draft {
-                draft.kind = kind_for_index(index, path, provider);
-                draft.encryption = (index != 3).then(EncryptionSettings::default);
-            }
+        if choose_again {
+            self.go(Route::NewDestination);
         }
     }
 
@@ -2012,7 +2071,13 @@ impl App {
                     Intent::SaveDestination(name)
                 };
                 self.ask(intent, request);
-                self.go(Route::Destinations);
+                if existing.is_none() {
+                    // Made: Back must not find the form still filled in, ready
+                    // to make it a second time.
+                    self.screens.destination_editor.close();
+                }
+                let next = self.after_destination_errand();
+                self.go(next);
             }
         }
         if clear {

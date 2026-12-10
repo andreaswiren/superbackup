@@ -1082,7 +1082,7 @@ pub fn job_unsaved_title(job: &str) -> String {
     format!("Save your changes to {job}?")
 }
 pub fn job_unsaved_body(tabs: &str) -> String {
-    format!("You have unsaved changes on the {tabs} tab.")
+    format!("You have unsaved changes in {tabs}.")
 }
 
 // ---------------------------------------------------------------------------
