@@ -378,6 +378,15 @@ impl App {
                 widget = widget.chip(&chip_text, ChipTone::Neutral);
                 Some(words::nav::CHIP_CONTEXT_TOOLTIP)
             }
+            // An engine that answers and says no is not off, and starting
+            // it would change nothing.
+            Some(Chip::Off)
+                if self.found.docker.as_ref().map(|d| d.state)
+                    == Some(EngineState::PermissionDenied) =>
+            {
+                widget = widget.chip(words::nav::CHIP_REFUSED, ChipTone::Danger);
+                Some(words::engine::REFUSED)
+            }
             Some(Chip::Off) => {
                 widget = widget.chip(words::nav::CHIP_OFF, ChipTone::Danger);
                 Some(words::nav::CHIP_OFF_TOOLTIP)
@@ -465,20 +474,28 @@ impl App {
                 Some(view) if view.is_running() => (
                     Some(components::MarkKind::Running),
                     view.context.as_str(),
-                    words::engine::running(view.running, view.containers),
+                    if view.counted {
+                        words::engine::running(view.running, view.containers)
+                    } else {
+                        words::engine::READING.to_string()
+                    },
                 ),
                 Some(view) => (
                     Some(components::MarkKind::Failed),
                     view.context.as_str(),
                     match view.state {
-                        EngineState::PermissionDenied => words::engine::REFUSED.to_string(),
+                        EngineState::PermissionDenied => words::engine::REFUSED_SHORT.to_string(),
                         _ => words::engine::NOT_RUNNING.to_string(),
                     },
                 ),
                 None => (
                     Some(components::MarkKind::Stopped),
                     "",
-                    words::engine::NO_ENGINE_SHORT.to_string(),
+                    if self.engines.service_account {
+                        words::engine::UNSEEN_SHORT.to_string()
+                    } else {
+                        words::engine::NO_ENGINE_SHORT.to_string()
+                    },
                 ),
             };
             if let Some(kind) = kind {
@@ -557,7 +574,11 @@ impl App {
                         self.request_engine_start();
                     }
                 } else {
-                    let g = widgets::galley(ui, words::engine::START_IT, Type::Small, t.text_muted);
+                    let hint = match view.state {
+                        EngineState::PermissionDenied => words::engine::NOT_ALLOWED,
+                        _ => words::engine::START_IT,
+                    };
+                    let g = widgets::galley(ui, hint, Type::Small, t.text_muted);
                     let h = g.size().y;
                     ui.painter().galley(
                         Pos2::new(inner.left() + 16.0, slot.center().y - h / 2.0),
@@ -762,10 +783,10 @@ impl App {
                 }
             };
         }
-        let summary = card.summary();
+        let summary = card.summary_for(self.engines.service_account);
         response
             .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &summary));
-        response.on_hover_text(card.summary()).clicked().then(|| {
+        response.on_hover_text(&summary).clicked().then(|| {
             if card.docker.is_some() {
                 Route::Containers(ContainersPage::Containers)
             } else {
@@ -802,8 +823,12 @@ pub(crate) fn status_segments(app: &App, ui: &mut Ui, room_for_wsl: bool) -> Opt
     let mut go = None;
     if let Some(Some(docker)) = &card.docker {
         widgets::vertical_rule(ui, 12.0);
-        let (colour, line) = if docker.is_running() {
+        let (colour, line) = if docker.is_running() && !docker.counted {
+            (t.success.mark, words::engine::status_docker_reading(&docker.context))
+        } else if docker.is_running() {
             (t.success.mark, words::engine::status_docker(&docker.context, docker.running))
+        } else if docker.state == EngineState::PermissionDenied {
+            (t.danger.mark, words::engine::status_docker_refused(&docker.context))
         } else {
             (t.danger.mark, words::engine::status_docker_off(&docker.context))
         };

@@ -26,6 +26,7 @@ pub mod nav {
 
     /// On the CONTAINERS header while the engine is not answering.
     pub const CHIP_OFF: &str = "off";
+    pub const CHIP_REFUSED: &str = "refused";
     pub const CHIP_OFF_TOOLTIP: &str = "Engine is not running";
     pub const CHIP_CONTEXT_TOOLTIP: &str = "Docker context";
 
@@ -65,8 +66,20 @@ pub mod engine {
     pub const NOT_RUNNING: &str = "Engine is not running";
     pub const REFUSED: &str = "The engine refused the connection";
     pub const START_IT: &str = "Start it, then try again";
+    pub const REFUSED_SHORT: &str = "Refused the connection";
+    pub const NOT_ALLOWED: &str = "This account is not allowed";
+    /// Between an engine being found and its first listing arriving.
+    pub const READING: &str = "Reading the engine…";
+    pub fn status_docker_reading(context: &str) -> String {
+        format!("Docker: {context}")
+    }
+    pub fn tooltip_docker_reading(context: &str) -> String {
+        format!("Docker: {context}")
+    }
     pub const NO_ENGINE: &str = "No Docker engine was found";
     pub const NO_ENGINE_SHORT: &str = "No engine was found";
+    pub const UNSEEN: &str = "Docker: the background service cannot see your engines";
+    pub const UNSEEN_SHORT: &str = "Not visible to the service";
     pub const NO_WSL: &str = "WSL is not installed";
     pub const NO_WSL_SHORT: &str = "not installed";
     pub const MENU_FOLLOW: &str = "Follow the docker command's context";
@@ -94,6 +107,9 @@ pub mod engine {
     /// The status bar.
     pub fn status_docker(context: &str, running: u32) -> String {
         format!("Docker: {context} · {running} running")
+    }
+    pub fn status_docker_refused(context: &str) -> String {
+        format!("Docker: {context} · refused the connection")
     }
     pub fn status_docker_off(context: &str) -> String {
         format!("Docker: {context} · not running")
@@ -139,6 +155,16 @@ pub mod state {
         }
     }
     pub const TRY_AGAIN: &str = "Try again";
+    /// Under an engine that is off: the window keeps trying.
+    pub const OFF_RETRY: &str =
+        "It is tried again every 5 seconds, and the list comes back by itself.";
+    pub fn denied_fix() -> &'static str {
+        if cfg!(windows) {
+            "Add your account to the docker-users group, then sign out and in again"
+        } else {
+            "Add your account to the docker group, then sign out and in again"
+        }
+    }
     pub const OPEN_TERMINAL: &str = "Open a terminal";
 
     pub const DENIED_TITLE_WINDOWS: &str = "Windows will not let superbackup talk to Docker";
@@ -326,13 +352,9 @@ pub mod vault {
             "Looking at jobs and snapshots · opening a terminal · editing a job"
         }
     }
-    pub fn needs_unlock(engines: bool) -> &'static str {
-        if engines {
-            "Running a backup · restoring · testing a destination · showing a hidden environment value"
-        } else {
-            "Running a backup · restoring · testing a destination"
-        }
-    }
+    /// The same with and without an engine: a container's environment is
+    /// shown as names only, so there is no hidden value for a lock to guard.
+    pub const NEEDS_UNLOCK_LIST: &str = "Running a backup · restoring · testing a destination";
 
     pub const RESET: &str = "Reset the vault";
     pub const RESET_BODY: &str = "Destroys every stored secret. Repositories whose passphrase was generated here cannot be opened again without an export.";
@@ -351,7 +373,12 @@ pub mod containers {
     pub const FOLLOW_BODY: &str = "When docker context use changes it, superbackup follows.";
     pub const NO_CONTEXTS: &str =
         "No Docker engine was found on this PC, so there are no contexts to choose between.";
-    pub const JOBS_REMEMBER: &str = "Jobs remember the context they were made on.";
+    /// Above the settings nothing reads yet.
+    pub const PARKED_BACKUPS: &str = "Not in use yet. These are the defaults a job will start from when it backs containers up, which this version cannot do. They cannot be changed until then.";
+    pub const PARKED_WSL: &str = "Not in use yet. The two below are for backing a distribution up, which this version cannot do.";
+    pub const PARKED_STAGING: &str = "Not in use yet. Nothing is exported, so nothing is staged; the folder is chosen when exports are.";
+    pub const PARKED_TOOLTIP: &str =
+        "Not in use yet: this version does not back up containers or distributions";
 
     pub const CARD_BACKUPS: &str = "Container backups";
     pub const MODE: &str = "While a container's volumes are copied";
@@ -439,4 +466,393 @@ pub mod terminal {
     pub const CLOSE_ON_LOCK: &str = "Close administrator terminals when the vault locks";
     pub const CLOSE_ON_LOCK_BODY: &str =
         "Ordinary terminals are never closed by a lock; they only stop taking input.";
+}
+
+/// The list pattern (`SECTIONS_SPEC.md` §4): what every list says.
+pub mod list {
+    pub const SELECT_ALL: &str = "Select every row";
+    pub const SELECT_ROW: &str = "Select this row";
+    pub const CLEAR: &str = "Clear  Esc";
+    pub const FILTER: &str = "Filter";
+    pub fn selected(count: usize) -> String {
+        format!("{count} selected")
+    }
+    /// `6 containers · refreshed 14:02:07`. A time and not "2 s ago": a
+    /// counter that ticks would redraw an idle window once a second.
+    pub fn refreshed(what: &str, at: &str) -> String {
+        format!("{what} · refreshed {at}")
+    }
+    pub fn not_refreshed(what: &str, at: &str) -> String {
+        format!("{what} · not refreshed since {at} — F5 tries again")
+    }
+    pub fn waiting(what: &str, context: &str) -> String {
+        format!("{what} · waiting for {context}…")
+    }
+    pub fn failed(what: &str, reason: &str) -> String {
+        format!("{what} · could not be refreshed: {reason}")
+    }
+    pub const KEYS: &str = "Space selects · Shift+click selects a range · Enter opens";
+    /// Under a list whose rows open nothing.
+    pub const KEYS_READ: &str = "↑ ↓ move · Esc clears the filter";
+    pub const KEYS_PLAIN: &str = "↑ ↓ move · Enter opens";
+    pub fn nothing_matches(query: &str) -> String {
+        format!("Nothing matches \u{201c}{query}\u{201d}")
+    }
+    /// `No stopped containers`.
+    pub fn none_in_filter(filter: &str, what: &str) -> String {
+        format!("No {} {what}", filter.to_lowercase())
+    }
+    pub const CLEAR_FILTER: &str = "Clear the filter";
+    pub const TRUNCATED: &str =
+        "There are more than the background service lists at once. The filter only sees these.";
+    pub const NEVER: &str = "\u{2014}";
+}
+
+/// The Containers screens (`SECTIONS_SPEC.md` §5, frames S2 to S6).
+pub mod docker {
+    pub fn running_on(running: usize, context: &str) -> String {
+        format!("{running} running · context {context}")
+    }
+    pub fn on_context(context: &str) -> String {
+        format!("context {context}")
+    }
+    pub fn count(n: usize, one: &str, many: &str) -> String {
+        match n {
+            1 => format!("1 {one}"),
+            n => format!("{n} {many}"),
+        }
+    }
+
+    pub const ALL: &str = "All";
+    pub const RUNNING: &str = "Running";
+    pub const STOPPED: &str = "Stopped";
+    pub const IN_USE: &str = "In use";
+    pub const UNUSED: &str = "Unused";
+
+    pub const GROUP_PROJECT: &str = "Group: Compose project";
+    pub const GROUP_NONE: &str = "Group: None";
+    pub const GROUP_TOOLTIP: &str = "Group the containers by Compose project, or list them as one";
+    pub const NOT_IN_PROJECT: &str = "Not in a Compose project";
+    pub fn project_note(path: &str) -> String {
+        format!("Compose project · {path}")
+    }
+    pub const PROJECT_NOTE: &str = "Compose project";
+
+    pub const NAME: &str = "Name";
+    pub const IMAGE: &str = "Image";
+    pub const STATE: &str = "State";
+    pub const PORTS: &str = "Ports";
+    pub const VOLUMES: &str = "Volumes";
+    pub const ACTIONS: &str = "Actions";
+    pub const COMPOSE: &str = "Compose";
+    pub const REPOSITORY: &str = "Repository";
+    pub const TAG: &str = "Tag";
+    pub const USED_BY: &str = "Used by";
+    pub const ID: &str = "ID";
+    pub const SIZE: &str = "Size";
+    pub const DRIVER: &str = "Driver";
+    pub const SCOPE: &str = "Scope";
+    pub const SUBNET: &str = "Subnet";
+    pub const CONTAINERS: &str = "Containers";
+    pub const CREATED: &str = "Created";
+    pub const FOLDER: &str = "Folder";
+    pub const SERVICES: &str = "Services";
+
+    pub const START: &str = "Start";
+    pub const STOP: &str = "Stop";
+    pub const RESTART: &str = "Restart";
+    pub const LOGS: &str = "Logs";
+    pub const OPEN_TERMINAL: &str = "Open terminal";
+    pub const START_KEY: &str = "Start  (S)";
+    pub const STOP_KEY: &str = "Stop  (S)";
+    pub const RESTART_KEY: &str = "Restart  (Shift+R)";
+    pub const LOGS_KEY: &str = "Logs  (L)";
+    pub const TERMINAL_KEY: &str = "Open terminal  (Ctrl+T)";
+    pub const START_FOR_TERMINAL: &str = "Start it to open a terminal";
+    pub const START_TO_RESTART: &str = "It is not running: start it instead";
+    pub const NO_DOCKER_CLI: &str = "The docker command was not found on this PC, and a terminal in a container is the docker command";
+    pub const WORKING: &str = "Working…";
+    pub const NONE_TO_START: &str = "None of these is stopped";
+    pub const NONE_TO_STOP: &str = "None of these is running";
+
+    pub fn started(name: &str) -> String {
+        format!("Started {name}")
+    }
+    pub fn stopped(name: &str) -> String {
+        format!("Stopped {name}")
+    }
+    pub fn restarted(name: &str) -> String {
+        format!("Restarted {name}")
+    }
+    pub fn already_running(name: &str) -> String {
+        format!("{name} was already running")
+    }
+    pub fn already_stopped(name: &str) -> String {
+        format!("{name} was not running")
+    }
+    /// A container made with `--rm` is deleted by its engine when it stops.
+    pub fn stopped_and_gone(name: &str) -> String {
+        format!("Stopped {name}. It was created with --rm, so its engine has removed it.")
+    }
+    pub fn could_not(verb: &str, name: &str) -> String {
+        format!("Could not {verb} {name}")
+    }
+    pub fn failed_tooltip(verb: &str, reason: &str) -> String {
+        format!("Could not {verb} it: {reason}")
+    }
+    pub const VERB_START: &str = "start";
+    pub const VERB_STOP: &str = "stop";
+    pub const VERB_RESTART: &str = "restart";
+    pub fn gone(name: &str, context: &str) -> String {
+        format!("{name} no longer exists on {context}")
+    }
+    pub fn terminal_failed(name: &str) -> String {
+        format!("Could not open a terminal in {name}")
+    }
+
+    pub fn stop_title(count: usize) -> String {
+        format!("Stop {count} containers?")
+    }
+    pub const STOP_BODY: &str = "Each is asked to exit, and is killed if it has not after its own timeout. Nothing is removed, and each can be started again.";
+    pub const STOP_RM: &str = "created with --rm: its engine deletes it when it stops";
+    pub fn restart_title(count: usize) -> String {
+        format!("Restart {count} containers?")
+    }
+    pub fn restart_count(count: usize) -> String {
+        format!("Restart {count}")
+    }
+    pub fn stop_count(count: usize) -> String {
+        format!("Stop {count}")
+    }
+    pub const CANCEL: &str = "Cancel";
+    pub fn selection(running: usize, total: usize) -> String {
+        let stopped = total - running;
+        match (running, stopped) {
+            (r, 0) => format!("{r} running"),
+            (0, s) => format!("{s} stopped"),
+            (r, s) => format!("{r} running · {s} stopped"),
+        }
+    }
+
+    pub fn empty_title(context: &str) -> String {
+        format!("No containers on {context} yet")
+    }
+    pub fn empty_body(images: usize, volumes: usize) -> String {
+        format!(
+            "Containers made with docker run or docker compose up appear here within a second or two. {} and {} are on this engine.",
+            count(images, "image", "images"),
+            count(volumes, "volume", "volumes"),
+        )
+    }
+    pub const GO_VOLUMES: &str = "Go to Volumes";
+    pub fn empty_kind(what: &str, context: &str) -> String {
+        format!("No {what} on {context}")
+    }
+    pub const EMPTY_COMPOSE_BODY: &str = "A project appears here while it has containers. One that is fully down has none, so its engine does not report it.";
+
+    pub const BUILT_HERE: &str = "Built here";
+    pub const BUILT_HERE_TOOLTIP: &str =
+        "It has no registry digest, so it was built on this PC and cannot be pulled again";
+    pub const NOT_IN_USE: &str = "not in use";
+    pub const NO_TAG: &str = "<none>";
+    pub const BUILT_IN: &str = "Built in";
+    pub const ANONYMOUS: &str = "anonymous";
+    pub const NETWORKS_NOTE: &str = "A network holds no data of its own: its engine makes it again from the container and Compose configuration.";
+    pub fn services_running(running: usize, total: usize) -> String {
+        format!("{running} of {total} running")
+    }
+    pub const OPEN_PROJECT: &str = "Show this project's containers";
+
+    pub const MEASURE: &str = "Measure sizes";
+    pub const MEASURE_AGAIN: &str = "Measure again";
+    pub const MEASURE_TOOLTIP: &str = "Has the engine walk every volume. On a large one that takes minutes, so it is done only when asked for";
+    pub const MEASURING: &str = "Measuring…";
+    pub const UNMEASURED: &str = "\u{2014}";
+    pub fn measured(at: &str) -> String {
+        format!("sizes measured {at}")
+    }
+    pub fn measure_failed(reason: &str) -> String {
+        format!("The sizes could not be measured: {reason}")
+    }
+    pub const UNMEASURED_TOOLTIP: &str = "Not measured yet";
+
+    // -- the container page (S3) -------------------------------------------
+    pub const TAB_OVERVIEW: &str = "Overview";
+    pub const TAB_MOUNTS: &str = "Mounts & volumes";
+    pub const TAB_ENV: &str = "Environment";
+    pub const TAB_LOGS: &str = "Logs";
+    pub const CARD_DETAILS: &str = "Details";
+    pub const CARD_ENV: &str = "Environment";
+    pub const STARTED: &str = "Started";
+    pub const COMMAND: &str = "Command";
+    pub const NETWORK: &str = "Network";
+    pub const RESTART_POLICY: &str = "Restart policy";
+    pub const PLATFORM: &str = "Platform";
+    pub const WRITTEN: &str = "Written outside volumes";
+    pub const DATABASE: &str = "Database";
+    pub const NONE: &str = "none";
+    pub const NEVER_STARTED: &str = "never";
+    pub const AUTO_REMOVE: &str = "Created with --rm: its engine deletes it when it stops.";
+    pub const COPY_ID: &str = "Copy the ID";
+    pub const COPY_NAME: &str = "Copy the name";
+    pub const COPIED: &str = "Copied";
+    pub const TYPE: &str = "Type";
+    pub const SOURCE: &str = "Source";
+    pub const MOUNTED_AT: &str = "Mounted at";
+    pub const ACCESS: &str = "Access";
+    pub const READ_WRITE: &str = "read and write";
+    pub const READ_ONLY: &str = "read only";
+    pub const KIND_VOLUME: &str = "Volume";
+    pub const KIND_FOLDER: &str = "Folder";
+    pub const KIND_TMPFS: &str = "tmpfs";
+    pub const NO_MOUNTS: &str = "This container mounts nothing: all it has written is inside it.";
+    pub const ENV_NOTE: &str = "Only the names are shown. The values never leave the background service — a container's environment is where its passwords are — so there is nothing here to reveal.";
+    pub const ENV_SECRET: &str = "looks like a secret";
+    pub const NO_ENV: &str = "This container has no environment variables.";
+    pub fn env_summary(total: usize, secret: usize) -> String {
+        match secret {
+            0 => count(total, "variable", "variables"),
+            n => format!("{} · {n} look like secrets", count(total, "variable", "variables")),
+        }
+    }
+    pub fn env_more(more: usize) -> String {
+        format!("and {more} more")
+    }
+    pub const REFRESH: &str = "Refresh";
+    pub const TIMESTAMPS: &str = "Timestamps";
+    pub const COPY_ALL: &str = "Copy all";
+    pub fn logs_read(lines: usize, at: &str) -> String {
+        format!("The last {} · read {at}", count(lines, "line", "lines"))
+    }
+    pub const LOGS_OLDER: &str = "Older lines are not shown.";
+    pub const LOGS_EMPTY: &str = "Nothing has been written to this container's log.";
+    pub const LOGS_READING: &str = "Reading the log…";
+    pub const LOGS_NOTE: &str =
+        "A tail, not a stream: it is read when this tab opens and when you ask again.";
+    pub fn logs_failed(reason: &str) -> String {
+        format!("The log could not be read: {reason}")
+    }
+    pub const PAGE_GONE_TITLE: &str = "This container no longer exists";
+    pub fn page_gone_body(context: &str) -> String {
+        format!("It was removed from {context}, or it was on another engine.")
+    }
+    pub const BACK_TO_LIST: &str = "Back to Containers";
+    pub const READING: &str = "Reading the container…";
+    pub fn detail_failed(reason: &str) -> String {
+        format!("The container could not be read: {reason}")
+    }
+
+    // -- states the spec's §13 does not word ---------------------------------
+    pub const LOOKING: &str = "Looking for a Docker engine…";
+    pub const LOOK_AGAIN: &str = "Look again";
+    pub const UNKNOWN_TITLE: &str = "The background service could not look for an engine";
+    pub fn unusable_title(name: &str) -> String {
+        format!("superbackup cannot talk to {name}")
+    }
+    pub fn unusable_body(endpoint: &str, reason: &str) -> String {
+        format!(
+            "The engine at {endpoint} was found, but it is not one this version can use. {reason}"
+        )
+    }
+    pub const SERVICE_TITLE: &str = "The background service cannot see your Docker engines";
+    pub const SERVICE_BODY: &str = "It is running as the machine service, under an account that does not have your Docker contexts. It looked at the usual addresses and found no engine there. Yours may well be running.";
+    pub const SERVICE_FOOT: &str =
+        "Run superbackup as yourself rather than as the service and they are found.";
+    pub const SERVICE_SETTINGS: &str = "Machine service settings";
+    pub const OTHER_ENGINES: &str = "The other engines on this PC:";
+    pub fn use_engine(name: &str) -> String {
+        format!("Use {name}")
+    }
+    pub const OFF_NO_START: &str = "superbackup cannot start an engine for you";
+    pub fn listing_failed(context: &str) -> String {
+        format!("{context} stopped answering")
+    }
+    pub const READING_ENGINE: &str = "Reading the engine…";
+
+    pub const SNAPSHOTS_TITLE: &str = "No snapshots of containers";
+    pub const SNAPSHOTS_BODY: &str = "A snapshot is made when a job backs a container up, and this version cannot do that yet. None have been hidden: there are none.";
+    pub const SNAPSHOTS_BACK: &str = "Go to Containers";
+}
+
+/// The WSL screens (`SECTIONS_SPEC.md` §9, frame S10).
+pub mod wsl {
+    pub fn version_line(version: Option<&str>, kernel: Option<&str>) -> String {
+        match (version, kernel) {
+            (Some(v), Some(k)) => format!("WSL {v} · kernel {k}"),
+            (Some(v), None) => format!("WSL {v}"),
+            (None, Some(k)) => format!("kernel {k}"),
+            (None, None) => String::new(),
+        }
+    }
+    pub const NAME: &str = "Name";
+    pub const VERSION: &str = "Version";
+    pub const STATE: &str = "State";
+    pub const ON_DISK: &str = "On disk";
+    pub const ACTIONS: &str = "Actions";
+    pub const DEFAULT: &str = "Default";
+    pub const DEFAULT_TOOLTIP: &str = "What a bare wsl command starts";
+    pub fn wsl_n(version: u8) -> String {
+        format!("WSL {version}")
+    }
+    pub const RUNNING: &str = "Running";
+    pub const STOPPED: &str = "Stopped";
+    pub const BUSY: &str = "Busy";
+    pub const UNKNOWN: &str = "Unknown";
+    pub const TERMINAL: &str = "Open terminal  (Ctrl+T)";
+    pub const TERMINAL_STARTS: &str = "Open terminal — starts it, because it is stopped  (Ctrl+T)";
+    pub const NAME_UNUSABLE: &str =
+        "Its name is not one superbackup will put on a command line, so it cannot be opened from here";
+    pub const MANAGED_TITLE: &str = "Managed by other apps";
+    pub const OPEN_PAGE: &str = "Open the distribution's page  (Enter)";
+    pub const KEYS: &str = "↑ ↓ move · Enter opens · Ctrl+T opens a terminal";
+    pub const MANAGED_SUB: &str = "listed only";
+    pub fn managed_count(count: usize) -> String {
+        match count {
+            1 => "1 managed by another app".to_string(),
+            n => format!("{n} managed by other apps"),
+        }
+    }
+    pub fn managed_row(by: &str) -> String {
+        format!("Managed by {by} — its containers are listed under Containers")
+    }
+    pub const MANAGED_UNKNOWN: &str = "a container engine";
+    pub const MANAGED_NOTE: &str = "These hold a container engine's own files and are rebuilt by reinstalling it. Show them as ordinary distributions in Settings → Containers & WSL.";
+    pub fn terminal_failed(name: &str) -> String {
+        format!("Could not open a terminal in {name}")
+    }
+
+    pub const LOOKING: &str = "Asking WSL for its distributions…";
+    pub const NONE_TITLE: &str = "No distributions yet";
+    pub const NONE_BODY: &str = "Install one with wsl --install -d Ubuntu.";
+    pub const ONLY_MANAGED: &str = "None of your own. What is below belongs to a container engine.";
+    pub const NOT_WINDOWS_TITLE: &str = "WSL is part of Windows";
+    pub const NOT_WINDOWS_BODY: &str =
+        "This computer is not running Windows, so there are no WSL distributions on it.";
+    pub const SERVICE_TITLE: &str = "The background service cannot see your distributions";
+    pub const SERVICE_BODY: &str = "It is running as the machine service. A WSL distribution belongs to the account that installed it, and that is not the service's account — so it sees none, which is not the same as there being none.";
+    pub const FAILED_TITLE: &str = "WSL did not answer";
+    pub const UNKNOWN_TITLE: &str = "The background service could not ask WSL";
+
+    pub const CARD_DETAILS: &str = "Details";
+    pub const SYSTEM: &str = "System";
+    pub const DEFAULT_USER: &str = "Default user";
+    pub fn uid(uid: u32) -> String {
+        format!("uid {uid}")
+    }
+    pub const DISK: &str = "On disk";
+    pub const DISK_NOTE: &str = "The size of its virtual disk file. That is an upper bound on what it holds: the file does not shrink when files inside it are deleted.";
+    pub const LOCATION: &str = "Location";
+    pub const DEFAULT_ROW: &str = "Default distribution";
+    pub const YES: &str = "Yes";
+    pub const NO: &str = "No";
+    pub const MANAGED_BY: &str = "Managed by";
+    pub const NOT_SAID: &str = "WSL does not say";
+    pub const PAGE_GONE_TITLE: &str = "This distribution is no longer registered";
+    pub const PAGE_GONE_BODY: &str = "It was unregistered, or renamed, outside superbackup.";
+    pub const BACK_TO_LIST: &str = "Back to Distributions";
+    pub const PAGE_NOTE: &str = "Starting and stopping a distribution is WSL's to do: opening a terminal starts it, and wsl --terminate in any terminal stops it.";
+
+    pub const SNAPSHOTS_TITLE: &str = "No snapshots of distributions";
+    pub const SNAPSHOTS_BODY: &str = "A snapshot is made when a job backs a distribution up, and this version cannot do that yet. None have been hidden: there are none.";
+    pub const SNAPSHOTS_BACK: &str = "Go to Distributions";
 }

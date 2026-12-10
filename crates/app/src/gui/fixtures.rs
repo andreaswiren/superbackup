@@ -663,78 +663,513 @@ pub fn corrupt(data: &mut Data) {
 // Containers and WSL
 // ---------------------------------------------------------------------------
 
-/// A PC with Docker Desktop running and WSL 2 installed: the example data of
-/// `SECTIONS_SPEC.md`, mockup S1. The window is drawn from this in the gallery
-/// and in tests; the real application has nothing to put here until the
-/// daemon reports what it found.
-pub fn found() -> super::sections::Found {
-    use super::sections::{DockerContext, DockerView, EngineState, Found, StagingView, WslView};
-    const GB: u64 = 1024 * 1024 * 1024;
-    Found {
-        docker: Some(DockerView {
-            engine: "Docker Desktop".into(),
-            context: "desktop-linux".into(),
-            endpoint: "npipe:////./pipe/dockerDesktopLinuxEngine".into(),
-            state: EngineState::Running,
-            running: 5,
-            containers: 6,
-            compose: 1,
-            images: 10,
-            volumes: 10,
-            networks: 4,
-            snapshots: 14,
-            can_start: true,
-            contexts: vec![
-                DockerContext {
-                    name: "default".into(),
-                    endpoint: "npipe:////./pipe/docker_engine".into(),
-                    state: EngineState::NotRunning,
-                    containers: 0,
-                },
-                DockerContext {
-                    name: "desktop-linux".into(),
-                    endpoint: "npipe:////./pipe/dockerDesktopLinuxEngine".into(),
-                    state: EngineState::Running,
-                    containers: 6,
-                },
-                DockerContext {
-                    name: "podman".into(),
-                    endpoint: "npipe:////./pipe/podman-machine-default".into(),
-                    state: EngineState::NotRunning,
-                    containers: 0,
-                },
-            ],
-        }),
-        wsl: Some(WslView {
-            version: 2,
-            running: 1,
-            distributions: 2,
-            snapshots: 5,
-            managed: vec!["docker-desktop".into()],
-        }),
-        staging: Some(StagingView {
-            largest_bytes: 312 * GB / 10,
-            largest_name: "Ubuntu".into(),
-            free_bytes: 412 * GB,
-            total_bytes: 931 * GB,
-            drive: "D:".into(),
-        }),
+/// The engine the fixture machine's contexts point at.
+pub const ENGINE: &str = "npipe:////./pipe/dockerDesktopLinuxEngine";
+/// `proxyman-dev-1`: the container the container page is drawn for.
+pub const CONTAINER_DEV: &str = "4c1f09a2b7d34c1f09a2b7d34c1f09a2b7d34c1f09a2b7d34c1f09a2b7d34c1f";
+/// The distribution the distribution page is drawn for.
+pub const DISTRO: &str = "Ubuntu";
+
+/// Sixty-four hex digits that begin with `short`.
+fn long_id(short: &str) -> String {
+    short.chars().cycle().take(64).collect()
+}
+
+fn port(host: u16, container: u16) -> superbackup_core::containers::view::PortRow {
+    superbackup_core::containers::view::PortRow {
+        ip: "0.0.0.0".into(),
+        container_port: container,
+        host_port: Some(host),
+        protocol: "tcp".into(),
     }
+}
+
+fn mount(
+    kind: &str,
+    name: Option<&str>,
+    source: Option<&str>,
+    destination: &str,
+) -> superbackup_core::containers::view::MountRow {
+    superbackup_core::containers::view::MountRow {
+        kind: kind.into(),
+        name: name.map(str::to_string),
+        source: source.map(str::to_string),
+        destination: destination.into(),
+        rw: true,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn container(
+    id: &str,
+    name: &str,
+    image: &str,
+    state: &str,
+    status: &str,
+    ports: &[(u16, u16)],
+    project: Option<(&str, &str)>,
+    volumes: &[(&str, &str)],
+) -> superbackup_core::containers::view::ContainerRow {
+    superbackup_core::containers::view::ContainerRow {
+        id: long_id(id),
+        name: name.into(),
+        image: image.into(),
+        image_id: format!("sha256:{}", long_id(id)),
+        command: String::new(),
+        state: state.into(),
+        status: status.into(),
+        created: 1_796_850_000,
+        ports: ports.iter().map(|(host, inside)| port(*host, *inside)).collect(),
+        project: project.map(|(p, _)| p.to_string()),
+        service: project.map(|(_, s)| s.to_string()),
+        mounts: volumes.iter().map(|(v, at)| mount("volume", Some(v), None, at)).collect(),
+        networks: vec![project.map_or("bridge".to_string(), |(p, _)| format!("{p}_default"))],
+        database: None,
+    }
+}
+
+pub fn engine_summary(
+    context: &str,
+    endpoint: &str,
+    product: superbackup_core::containers::docker::endpoint::EngineProduct,
+    status: superbackup_core::containers::view::EngineStatus,
+    current: bool,
+) -> superbackup_core::containers::view::EngineSummary {
+    use superbackup_core::containers::docker::endpoint::Source;
+    use superbackup_core::containers::view::EngineStatus;
+    let ok = status == EngineStatus::Ok;
+    superbackup_core::containers::view::EngineSummary {
+        endpoint: endpoint.into(),
+        context: Some(context.into()),
+        label: context.into(),
+        description: None,
+        product,
+        product_label: product.label().to_string(),
+        source: if current { Source::CurrentContext } else { Source::OtherContext },
+        current,
+        status,
+        reason: (!ok).then(|| "Nothing is listening at this address.".to_string()),
+        version: ok.then(|| "28.5.1".to_string()),
+        api_version: ok.then(|| "1.51".to_string()),
+        os: ok.then(|| "linux".to_string()),
+        arch: ok.then(|| "amd64".to_string()),
+        same_as: None,
+    }
+}
+
+fn distro(
+    name: &str,
+    running: bool,
+    default: bool,
+    managed_by: Option<&str>,
+    gigabytes_tenths: u64,
+) -> superbackup_core::containers::view::DistroRow {
+    use superbackup_core::containers::view::{DistroKind, DistroRunState};
+    const GB: u64 = 1024 * 1024 * 1024;
+    superbackup_core::containers::view::DistroRow {
+        name: name.into(),
+        state: if running { DistroRunState::Running } else { DistroRunState::Stopped },
+        state_text: None,
+        version: Some(2),
+        default,
+        kind: if managed_by.is_some() { DistroKind::Engine } else { DistroKind::User },
+        managed_by: managed_by.map(str::to_string),
+        flavor: managed_by.is_none().then(|| "Ubuntu".to_string()),
+        os_version: managed_by.is_none().then(|| "24.04".to_string()),
+        disk_path: Some(format!(
+            "C:\\Users\\Andreas\\AppData\\Local\\Packages\\{name}\\LocalState\\ext4.vhdx"
+        )),
+        disk_bytes: Some(gigabytes_tenths * GB / 10),
+        default_uid: Some(if managed_by.is_some() { 0 } else { 1000 }),
+        name_usable: true,
+    }
+}
+
+/// The three engines the fixture machine has contexts for: one running.
+fn fixture_engines(running: bool) -> Vec<superbackup_core::containers::view::EngineSummary> {
+    use superbackup_core::containers::docker::endpoint::EngineProduct;
+    use superbackup_core::containers::view::EngineStatus;
+    vec![
+        engine_summary(
+            "default",
+            "npipe:////./pipe/docker_engine",
+            EngineProduct::DockerEngine,
+            EngineStatus::NotRunning,
+            false,
+        ),
+        engine_summary(
+            "desktop-linux",
+            ENGINE,
+            EngineProduct::DockerDesktop,
+            if running { EngineStatus::Ok } else { EngineStatus::NotRunning },
+            true,
+        ),
+        engine_summary(
+            "podman",
+            "npipe:////./pipe/podman-machine-default",
+            EngineProduct::Podman,
+            EngineStatus::NotRunning,
+            false,
+        ),
+    ]
+}
+
+fn fixture_wsl() -> superbackup_core::ipc::protocol::WslDistrosReply {
+    superbackup_core::ipc::protocol::WslDistrosReply {
+        availability: superbackup_core::containers::view::WslAvailability::Ok,
+        reason: None,
+        version: Some("2.6.1".into()),
+        kernel: Some("6.6.87".into()),
+        capabilities: None,
+        distros: vec![
+            distro("Ubuntu", true, true, None, 384),
+            distro("proxyman-dev", false, false, None, 62),
+            distro("docker-desktop", true, false, Some("Docker Desktop"), 41),
+        ],
+        truncated: false,
+    }
+}
+
+/// A PC with Docker Desktop running and WSL 2 installed: the example data of
+/// `SECTIONS_SPEC.md`, mockups S1 to S10. The gallery and the tests draw the
+/// Containers and WSL sections from this. It is frozen: it asks the daemon
+/// nothing and keeps what is here whatever the daemon says.
+pub fn engines() -> super::engines::Engines {
+    use superbackup_core::containers::view::{
+        ContainerDetail, EnvName, ImageRow, LogLine, LogStreamKind, NetworkAttachment, NetworkRow,
+        ProjectRow, VolumeRow,
+    };
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * 1024;
+    let mut e = super::engines::Engines::frozen();
+    e.set_wsl_platform(true);
+    e.engines = super::engines::fold(&fixture_engines(true));
+    e.docker_cli = true;
+    e.listed = Some(ENGINE.to_string());
+
+    let proxyman = |service: &'static str| Some(("proxyman", service));
+    e.containers = vec![
+        container(
+            "4c1f09a2b7d3",
+            "proxyman-dev-1",
+            "proxyman-dev:latest",
+            "running",
+            "Up 2 hours",
+            &[(8080, 8080), (8443, 8443)],
+            proxyman("dev"),
+            &[("proxyman_data", "/var/lib/proxyman"), ("proxyman_certs", "/etc/proxyman/certs")],
+        ),
+        container(
+            "483f62025c61",
+            "proxyman-haproxy-1",
+            "haproxy:3.0",
+            "running",
+            "Up 2 hours",
+            &[(80, 80), (443, 443)],
+            proxyman("haproxy"),
+            &[("proxyman_haproxy-run", "/var/run/haproxy")],
+        ),
+        container(
+            "8e3911ad8bb6",
+            "proxyman-pebble-1",
+            "ghcr.io/letsencrypt/pebble:latest",
+            "running",
+            "Up 2 hours",
+            &[(14000, 14000), (15000, 15000)],
+            proxyman("pebble"),
+            &[],
+        ),
+        container(
+            "776950312230",
+            "proxyman-challtestsrv-1",
+            "ghcr.io/letsencrypt/pebble-challtestsrv:latest",
+            "running",
+            "Up 2 hours",
+            &[(8055, 8055)],
+            proxyman("challtestsrv"),
+            &[],
+        ),
+        container(
+            "5b1c8e44a0d7",
+            "pg-scratch",
+            "postgres:17-alpine",
+            "running",
+            "Up 41 minutes",
+            &[(5432, 5432)],
+            None,
+            &[("pg-scratch_data", "/var/lib/postgresql/data")],
+        ),
+        container(
+            "9f50a25ba492",
+            "node-build",
+            "node:24-trixie-slim",
+            "exited",
+            "Exited (0) 6 hours ago",
+            &[],
+            None,
+            &[
+                ("node-build_cache", "/root/.npm"),
+                (
+                    "8f3a1c07d2b64e0f9a1c7d3e5b2f8a6c4d0e1f2a3b4c5d6e7f8091a25be9b0d2",
+                    "/src/node_modules",
+                ),
+            ],
+        ),
+    ];
+    e.containers[4].database =
+        Some(superbackup_core::containers::docker::types::DatabaseKind::Postgres);
+    e.projects = vec![ProjectRow {
+        name: "proxyman".into(),
+        working_dir: Some("C:\\Users\\Andreas\\workspace\\proxyman".into()),
+        config_files: vec!["C:\\Users\\Andreas\\workspace\\proxyman\\compose.yaml".into()],
+        services: vec!["dev".into(), "haproxy".into(), "pebble".into(), "challtestsrv".into()],
+        container_ids: e.containers[..4].iter().map(|c| c.id.clone()).collect(),
+        running: 4,
+    }];
+
+    let volume = |name: &str, bytes: u64, used_by: &[&str], project: Option<&str>| VolumeRow {
+        name: name.into(),
+        driver: "local".into(),
+        anonymous: name.len() == 64,
+        project: project.map(str::to_string),
+        label_keys: Vec::new(),
+        created_at: Some("2026-11-21T09:12:44Z".into()),
+        size: Some(bytes),
+        used_by: used_by.iter().map(|s| s.to_string()).collect(),
+    };
+    e.volumes = vec![
+        volume("proxyman_data", 1126 * MB, &["proxyman-dev-1"], Some("proxyman")),
+        volume("buildx_buildkit_default_state", 941 * MB, &[], None),
+        volume("playwright-browsers", 688 * MB, &[], None),
+        volume("node-build_cache", 412 * MB, &["node-build"], None),
+        volume("pg-scratch_data", 186 * MB, &["pg-scratch"], None),
+        volume("toolbox_home", 38 * MB, &[], None),
+        volume("proxyman_haproxy-run", 212 * KB, &["proxyman-haproxy-1"], Some("proxyman")),
+        volume("proxyman_certs", 84 * KB, &["proxyman-dev-1"], Some("proxyman")),
+        volume(
+            "8f3a1c07d2b64e0f9a1c7d3e5b2f8a6c4d0e1f2a3b4c5d6e7f8091a25be9b0d2",
+            12 * KB,
+            &["node-build"],
+            None,
+        ),
+        volume("c41be0d96a7b3c2d1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f0377a2f1", 0, &[], None),
+    ];
+
+    let image =
+        |id: &str, reference: &str, tenths_mb: u64, used_by: &[&str], pullable: bool| ImageRow {
+            id: format!("sha256:{}", long_id(id)),
+            refs: vec![reference.to_string()],
+            size: tenths_mb * MB / 10,
+            shared_size: None,
+            pullable,
+            used_by: used_by.iter().map(|s| s.to_string()).collect(),
+        };
+    e.images = vec![
+        image("e2cad1601112", "mcr.microsoft.com/playwright:v1.65.2-noble", 9931, &[], true),
+        image("adbca09bef12", "proxyman-toolbox:24", 2359, &[], false),
+        image("236f4daf67fb", "proxyman-dev:latest", 1273, &["proxyman-dev-1"], false),
+        image("5b1c8e44a0d7", "postgres:17-alpine", 964, &["pg-scratch"], true),
+        image("9f50a25ba492", "node:24-trixie-slim", 859, &["node-build"], true),
+        image("483f62025c61", "haproxy:3.0", 411, &["proxyman-haproxy-1"], true),
+        image("cf7c9dcedc05", "debian:trixie-slim", 298, &[], true),
+        image("444018b91268", "alpine:latest", 39, &[], true),
+        image(
+            "8e3911ad8bb6",
+            "ghcr.io/letsencrypt/pebble:latest",
+            38,
+            &["proxyman-pebble-1"],
+            true,
+        ),
+        image(
+            "776950312230",
+            "ghcr.io/letsencrypt/pebble-challtestsrv:latest",
+            33,
+            &["proxyman-challtestsrv-1"],
+            true,
+        ),
+    ];
+
+    let network =
+        |id: &str, name: &str, driver: &str, subnet: Option<&str>, members: &[&str]| NetworkRow {
+            id: long_id(id),
+            name: name.into(),
+            driver: driver.into(),
+            scope: Some("local".into()),
+            builtin: matches!(name, "bridge" | "host" | "none"),
+            subnets: subnet.map(|s| vec![s.to_string()]).unwrap_or_default(),
+            project: name.strip_suffix("_default").map(str::to_string),
+            containers: members.iter().map(|s| s.to_string()).collect(),
+        };
+    e.networks = vec![
+        network("a1b2c3d4e5f6", "bridge", "bridge", Some("172.17.0.0/16"), &["pg-scratch"]),
+        network("b2c3d4e5f6a1", "host", "host", None, &[]),
+        network("c3d4e5f6a1b2", "none", "null", None, &[]),
+        network(
+            "d4e5f6a1b2c3",
+            "proxyman_default",
+            "bridge",
+            Some("172.20.0.0/16"),
+            &[
+                "proxyman-dev-1",
+                "proxyman-haproxy-1",
+                "proxyman-pebble-1",
+                "proxyman-challtestsrv-1",
+            ],
+        ),
+    ];
+    e.loaded = [true; 4];
+    e.refreshed_at = Some(Utc.with_ymd_and_hms(2026, 12, 10, 13, 2, 11).unwrap());
+    e.sizes.measured_at = Some(Utc.with_ymd_and_hms(2026, 12, 10, 12, 58, 0).unwrap());
+    e.sizes.layers = Some(1_600 * MB);
+
+    let dev = &e.containers[0];
+    let mut mounts = dev.mounts.clone();
+    mounts.push(mount("bind", None, Some("C:\\Users\\Andreas\\workspace\\proxyman"), "/src"));
+    mounts.push(mount("tmpfs", None, None, "/tmp"));
+    let env = |name: &str, secret_like: bool| EnvName { name: name.into(), secret_like };
+    let detail = ContainerDetail {
+        id: dev.id.clone(),
+        name: dev.name.clone(),
+        image: dev.image.clone(),
+        image_id: format!("sha256:{}", long_id("236f4daf67fb")),
+        platform: Some("linux/amd64".into()),
+        command: "proxyman serve --config /etc/proxyman/proxyman.toml".into(),
+        created: Some("2026-12-09T20:14:03Z".into()),
+        state: "running".into(),
+        running: true,
+        paused: false,
+        started_at: Some("2026-12-10T01:01:22Z".into()),
+        restart_policy: Some("unless-stopped".into()),
+        auto_remove: false,
+        tty: false,
+        stop_timeout_secs: None,
+        project: Some("proxyman".into()),
+        service: Some("dev".into()),
+        ports: dev.ports.clone(),
+        mounts,
+        networks: vec![NetworkAttachment {
+            name: "proxyman_default".into(),
+            ip_address: Some("172.20.0.2".into()),
+            aliases: vec!["dev".into()],
+        }],
+        network_mode: Some("proxyman_default".into()),
+        label_keys: vec!["com.docker.compose.project".into()],
+        env: vec![
+            env("PROXYMAN_ENV", false),
+            env("ACME_DIRECTORY", false),
+            env("PROXYMAN_ADMIN_TOKEN", true),
+            env("DATABASE_URL", true),
+            env("PATH", false),
+            env("TZ", false),
+        ],
+        database: None,
+        size_rw: Some(212 * KB),
+    };
+    e.details.insert(CONTAINER_DEV.to_string(), detail);
+    let line =
+        |text: &str, stream: LogStreamKind| LogLine { stream, time: None, text: text.to_string() };
+    e.logs.insert(
+        CONTAINER_DEV.to_string(),
+        super::engines::Logs {
+            lines: vec![
+                line("proxyman 0.9.2 starting", LogStreamKind::Stdout),
+                line("config: /etc/proxyman/proxyman.toml", LogStreamKind::Stdout),
+                line("store: /var/lib/proxyman/proxyman.db (14 hosts)", LogStreamKind::Stdout),
+                line("acme: directory https://pebble:14000/dir", LogStreamKind::Stdout),
+                line(
+                    "warn: certificate for dev.localtest.me expires in 9 days",
+                    LogStreamKind::Stderr,
+                ),
+                line("listening on :8080 (http) and :8443 (https)", LogStreamKind::Stdout),
+                line("GET /healthz 200 0.4ms", LogStreamKind::Stdout),
+                line("GET /api/hosts 200 2.1ms", LogStreamKind::Stdout),
+            ],
+            truncated: false,
+            loading: false,
+            loaded: true,
+            error: None,
+            at: Some(Utc.with_ymd_and_hms(2026, 12, 10, 13, 2, 40).unwrap()),
+            timestamps: false,
+        },
+    );
+
+    e.wsl = Some(fixture_wsl());
+    e.wsl_refreshed_at = e.refreshed_at;
+    e
+}
+
+/// The same PC with Docker Desktop installed and not started.
+pub fn engines_off() -> super::engines::Engines {
+    let mut e = super::engines::Engines::frozen();
+    e.set_wsl_platform(true);
+    e.engines = super::engines::fold(&fixture_engines(false));
+    e.docker_cli = true;
+    e.wsl = Some(fixture_wsl());
+    e
+}
+
+/// A PC with nothing on it but an engine holding `count` containers: what
+/// the list is measured against. Every third is stopped, and they are spread
+/// over ten Compose projects and none.
+pub fn engines_with(count: usize) -> super::engines::Engines {
+    let mut e = super::engines::Engines::frozen();
+    e.set_wsl_platform(true);
+    e.engines = super::engines::fold(&fixture_engines(true));
+    e.docker_cli = true;
+    e.listed = Some(ENGINE.to_string());
+    e.containers = (0..count)
+        .map(|n| {
+            let project = format!("stack-{:02}", n % 11);
+            let service = format!("svc-{n:03}");
+            let name = format!("{project}-{service}-1");
+            let up = n % 3 != 0;
+            let mut row = container(
+                &format!("{:012x}", 0x5eed_0000_0000_u64 + n as u64),
+                &name,
+                "registry.example.internal/platform/services/worker:2026.12.1",
+                if up { "running" } else { "exited" },
+                if up { "Up 3 days" } else { "Exited (0) 2 days ago" },
+                &[(8000 + n as u16, 8000)],
+                None,
+                &[],
+            );
+            if n % 11 != 10 {
+                row.project = Some(project);
+                row.service = Some(service);
+            } else {
+                row.name = format!("loose-{n:03}");
+            }
+            row
+        })
+        .collect();
+    e.projects = (0..10)
+        .map(|n| {
+            let name = format!("stack-{n:02}");
+            let members: Vec<_> =
+                e.containers.iter().filter(|c| c.project.as_deref() == Some(&name)).collect();
+            superbackup_core::containers::view::ProjectRow {
+                working_dir: Some(format!("/srv/{name}")),
+                config_files: vec![format!("/srv/{name}/compose.yaml")],
+                services: members.iter().filter_map(|c| c.service.clone()).collect(),
+                container_ids: members.iter().map(|c| c.id.clone()).collect(),
+                running: members.iter().filter(|c| c.state == "running").count(),
+                name,
+            }
+        })
+        .collect();
+    e.loaded = [true; 4];
+    e
+}
+
+/// What the sidebar, the engine card and the status bar draw of
+/// [`engines`].
+pub fn found() -> super::sections::Found {
+    engines().found(&super::sections::ContainerPrefs::default())
 }
 
 /// The same PC with Docker Desktop installed and not started.
 pub fn found_engine_off() -> super::sections::Found {
-    use super::sections::EngineState;
-    let mut found = found();
-    if let Some(docker) = found.docker.as_mut() {
-        docker.state = EngineState::NotRunning;
-        docker.running = 0;
-        for context in &mut docker.contexts {
-            context.state = EngineState::NotRunning;
-            context.containers = 0;
-        }
-    }
-    found
+    engines_off().found(&super::sections::ContainerPrefs::default())
 }
 
 #[cfg(test)]

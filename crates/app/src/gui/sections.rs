@@ -8,9 +8,11 @@
 //!   It is a view-model and nothing more. **The window does not look for
 //!   engines itself**: an engine that is switched off blocks on its pipe for
 //!   seconds, and the interface thread must never be the one waiting. The
-//!   daemon side fills this in; until it does, [`Found::default`] is "nothing
-//!   was found", which under the `Auto` setting hides both groups. The
-//!   gallery and the tests fill it from `fixtures`.
+//!   daemon looks, [`engines::Engines`](super::engines::Engines) keeps what
+//!   it said, and this is made from that
+//!   ([`Engines::found`](super::engines::Engines::found)). Until the daemon
+//!   has answered, [`Found::default`] is "nothing was found", which under
+//!   the `Auto` setting hides both groups.
 //! * [`Prefs`] — the per-user choices: which groups are folded, whether the
 //!   sidebar was forced open or shut, whether the two optional groups are
 //!   shown `Auto`, `Always` or `Never`, and the defaults of the Containers &
@@ -73,6 +75,10 @@ pub struct DockerView {
     pub context: String,
     pub endpoint: String,
     pub state: EngineState,
+    /// The numbers below have been counted. `false` between an engine being
+    /// found and its first listing arriving, when they are all zero and
+    /// none of them means "none".
+    pub counted: bool,
     pub running: u32,
     pub containers: u32,
     pub compose: u32,
@@ -80,9 +86,12 @@ pub struct DockerView {
     pub volumes: u32,
     pub networks: u32,
     /// Snapshots of containers. Known whether or not the engine is running:
-    /// they are in the repository, not in the engine.
+    /// they are in the repository, not in the engine. Nothing counts them
+    /// yet — backing containers up is not built — so this is zero and the
+    /// sidebar has no Snapshots row to show it on.
     pub snapshots: u32,
-    /// superbackup knows how to start this engine.
+    /// superbackup knows how to start this engine. It does not, for any
+    /// engine: the daemon offers no such thing.
     pub can_start: bool,
     /// Every context on this machine, the current one included.
     pub contexts: Vec<DockerContext>,
@@ -93,13 +102,14 @@ impl DockerView {
         self.state == EngineState::Running
     }
 
-    /// The count beside a Containers row, or nothing while the engine is off:
-    /// a stale number is worse than none.
+    /// The count beside a Containers row, or nothing while the engine is off
+    /// or has not been listed yet: a stale number is worse than none, and so
+    /// is a zero that only means "not counted".
     pub fn count(&self, page: ContainersPage) -> Option<u32> {
         if page == ContainersPage::Snapshots {
             return Some(self.snapshots);
         }
-        if !self.is_running() {
+        if !self.is_running() || !self.counted {
             return None;
         }
         Some(match page {
@@ -588,12 +598,26 @@ impl EngineCard {
 
     /// The card as one line, for the collapsed sidebar's tooltip.
     pub fn summary(&self) -> String {
+        self.summary_for(false)
+    }
+
+    /// The same, where finding no engine may only mean that the daemon is a
+    /// service account that cannot see the person's: then it does not say
+    /// that there is none.
+    pub fn summary_for(&self, service_account: bool) -> String {
         let mut parts = Vec::new();
         match &self.docker {
+            Some(Some(d)) if d.is_running() && !d.counted => {
+                parts.push(words::engine::tooltip_docker_reading(&d.context))
+            }
             Some(Some(d)) if d.is_running() => {
                 parts.push(words::engine::tooltip_docker(&d.context, d.running, d.containers))
             }
+            Some(Some(d)) if d.state == EngineState::PermissionDenied => {
+                parts.push(words::engine::status_docker_refused(&d.context))
+            }
             Some(Some(d)) => parts.push(words::engine::tooltip_docker_off(&d.context)),
+            Some(None) if service_account => parts.push(words::engine::UNSEEN.to_string()),
             Some(None) => parts.push(words::engine::NO_ENGINE.to_string()),
             None => {}
         }
@@ -657,27 +681,22 @@ mod tests {
             .collect();
         assert_eq!(
             counts,
-            [6, 1, 10, 10, 4, 14].map(Trailing::Count),
-            "Containers, Compose, Images, Volumes, Networks, Snapshots"
+            [6, 1, 10, 10, 4].map(Trailing::Count),
+            "Containers, Compose, Images, Volumes, Networks"
         );
-        assert_eq!(sections(&side).len(), 15, "every row but Settings");
+        assert_eq!(sections(&side).len(), 13, "every row but Settings");
     }
 
     /// Installed but off does not hide the group: its rows stay, their
-    /// counts go, and the header says `off`. Snapshots keep their count —
-    /// they are in the repository, and can still be restored.
+    /// counts go, and the header says `off`.
     #[test]
     fn an_engine_that_is_off_keeps_its_group_and_loses_its_counts() {
         let side =
             sidebar(&Prefs::default(), &fixtures::found_engine_off(), &Counts::default(), true);
         assert_eq!(side.header(Group::Containers).expect("the group").chip, Some(Chip::Off));
         for row in side.rows() {
-            match row.section {
-                Section::Containers(ContainersPage::Snapshots) => {
-                    assert_eq!(row.trailing, Trailing::Count(14))
-                }
-                Section::Containers(_) => assert_eq!(row.trailing, Trailing::Nothing),
-                _ => {}
+            if let Section::Containers(_) = row.section {
+                assert_eq!(row.trailing, Trailing::Nothing);
             }
         }
     }

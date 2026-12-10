@@ -17,6 +17,24 @@
 //! thing that wakes the UI when nothing local changed: the worker calls
 //! `Context::request_repaint()` after it posts a message, and at no other time.
 //! An idle window with no running job therefore reaches zero frames per second.
+//!
+//! # The second subscription
+//!
+//! The daemon holds a connection open to every container engine it can find
+//! for as long as anybody is subscribed to the `containers` topic, and for no
+//! longer. So that topic is not part of the subscription above: it is a
+//! second one, opened by [`Bridge::watch_engines`] while a screen that shows
+//! containers is in front of somebody and dropped the moment it is not. What
+//! arrives on it reaches the interface as [`Incoming::EnginesChanged`] and as
+//! nothing else — it is never an activity-log line.
+//!
+//! # Requests that take longer than the others
+//!
+//! Stopping a container can take most of two minutes: the daemon allows the
+//! engine a hundred seconds. The connection's own timeout would report "the
+//! daemon did not answer" about a stop that then succeeds, so [`wait_for`]
+//! gives those requests longer, and [`IpcDaemon`] sends each of them on a
+//! connection of its own that waits that long.
 
 // The interface is a library-shaped tree inside a binary crate. Its components,
 // view models and fixtures are also compiled by `crates/app/tests/gui_app.rs`
@@ -31,7 +49,7 @@ use std::time::Duration;
 
 use superbackup_core::error::{Error, ErrorCode};
 use superbackup_core::ipc::protocol::{
-    ErrorPayload, Reply, Request, RequestContext, StreamItem, Topic,
+    ContainerVerb, ErrorPayload, Reply, Request, RequestContext, StreamItem, Topic,
 };
 
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
@@ -156,8 +174,76 @@ pub enum Intent {
     /// "Does this Google sign-in still work?", asked of one account.
     GoogleAccountTest(uuid::Uuid),
     SecretRefs,
+    /// Which Docker engines there are, and which of them answer.
+    Engines,
+    /// One listing of one engine. The reply says which by its own shape; the
+    /// kind is carried for the case where there is no reply.
+    EngineList(EngineListKind),
+    /// How much room an engine's volumes, images and containers take.
+    EngineSizes,
+    /// The WSL distributions.
+    Wsl,
+    /// One container in detail, by id.
+    ContainerInspect(String),
+    /// The end of one container's log, by id.
+    ContainerLogs(String),
+    /// A start, stop or restart of one container, by id.
+    ContainerAction(String, ContainerVerb),
+    /// The command that is a shell inside one container, by id.
+    ContainerTerminal(String),
+    /// The command that is a shell in one distribution, by name.
+    WslTerminal(String),
     /// Anything whose reply the interface does not need to route.
     Fire,
+}
+
+/// The four listings an engine has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EngineListKind {
+    Containers,
+    Volumes,
+    Images,
+    Networks,
+}
+
+impl EngineListKind {
+    pub const ALL: [EngineListKind; 4] = [
+        EngineListKind::Containers,
+        EngineListKind::Volumes,
+        EngineListKind::Images,
+        EngineListKind::Networks,
+    ];
+
+    pub fn index(self) -> usize {
+        match self {
+            EngineListKind::Containers => 0,
+            EngineListKind::Volumes => 1,
+            EngineListKind::Images => 2,
+            EngineListKind::Networks => 3,
+        }
+    }
+}
+
+/// How long a start, stop or restart is waited for.
+///
+/// The daemon gives the engine a hundred seconds, and a stop with a long
+/// grace period really does take most of that. The same floor the command
+/// line uses (`cli/commands/containers.rs`).
+pub const LIFECYCLE_WAIT: Duration = Duration::from_secs(110);
+
+/// How long a log tail is waited for. The same floor the command line uses.
+pub const LOG_WAIT: Duration = Duration::from_secs(60);
+
+/// How long to wait for the answer to `request`, when `usual` is what every
+/// other request is given. Never shorter than `usual`.
+pub fn wait_for(request: &Request, usual: Duration) -> Duration {
+    match request {
+        Request::ContainersStart { .. }
+        | Request::ContainersStop { .. }
+        | Request::ContainersRestart { .. } => usual.max(LIFECYCLE_WAIT),
+        Request::ContainersLogs { .. } => usual.max(LOG_WAIT),
+        _ => usual,
+    }
 }
 
 /// One message from the worker to the UI thread.
@@ -177,6 +263,14 @@ pub enum Incoming {
     /// which is a worse version of the same interaction.
     Failed(Intent, ErrorPayload, Box<Request>),
     Stream(Box<StreamItem>),
+    /// A container engine's listing is no longer what it was: the reaction is
+    /// to ask again. `Some` is the engine's address; `None` means announcements
+    /// were dropped on the way, so any engine may have changed.
+    ///
+    /// Only ever produced by the subscription [`Bridge::watch_engines`] opens.
+    /// It is not an [`Incoming::Stream`] item on purpose: nothing that keeps
+    /// an activity list may ever be handed one.
+    EnginesChanged(Option<String>),
     /// The link came up or went down. Drives the `DaemonUnreachable` banner.
     Link {
         up: bool,
@@ -187,6 +281,13 @@ pub enum Incoming {
 struct Call {
     intent: Intent,
     request: Request,
+}
+
+/// What the UI thread asks of the worker.
+enum Ask {
+    Call(Box<Call>),
+    /// Open or drop the `containers` subscription.
+    Watch(bool),
 }
 
 /// The transport the worker drives.
@@ -213,8 +314,10 @@ pub trait Daemon: Send + Sync + 'static {
 
 /// The UI thread's handle on the worker.
 pub struct Bridge {
-    to_worker: Sender<Call>,
+    to_worker: Sender<Ask>,
     from_worker: Receiver<Incoming>,
+    /// Whether the `containers` subscription has been asked for.
+    watching: bool,
     /// Set once the first request succeeds or fails, so the interface can tell
     /// "not asked yet" from "asked and the daemon is not there".
     pub link_up: bool,
@@ -223,7 +326,7 @@ pub struct Bridge {
 impl Bridge {
     /// Start a worker for `daemon`, subscribed to every topic.
     pub fn spawn(daemon: Arc<dyn Daemon>, ctx: egui::Context) -> Bridge {
-        let (to_worker, calls) = std::sync::mpsc::channel::<Call>();
+        let (to_worker, calls) = std::sync::mpsc::channel::<Ask>();
         let (results, from_worker) = std::sync::mpsc::channel::<Incoming>();
 
         std::thread::Builder::new()
@@ -231,13 +334,30 @@ impl Bridge {
             .spawn(move || worker(daemon, calls, results, ctx))
             .ok();
 
-        Bridge { to_worker, from_worker, link_up: false }
+        Bridge { to_worker, from_worker, watching: false, link_up: false }
+    }
+
+    /// Hold the `containers` subscription open, or let it go.
+    ///
+    /// While it is open the daemon keeps a connection to every engine it can
+    /// find, so this is `true` only while a screen that shows containers is
+    /// in front of somebody. Saying the same thing twice costs nothing.
+    pub fn watch_engines(&mut self, watch: bool) {
+        if self.watching != watch {
+            self.watching = watch;
+            let _ = self.to_worker.send(Ask::Watch(watch));
+        }
+    }
+
+    /// Whether the `containers` subscription has been asked for.
+    pub fn watching_engines(&self) -> bool {
+        self.watching
     }
 
     /// Ask the daemon for something. Dropping the worker is not an error the
     /// interface reports twice — the link banner already says so.
     pub fn send(&self, intent: Intent, request: Request) {
-        let _ = self.to_worker.send(Call { intent, request });
+        let _ = self.to_worker.send(Ask::Call(Box::new(Call { intent, request })));
     }
 
     /// Everything that arrived since the last frame.
@@ -264,7 +384,7 @@ impl Bridge {
 
 fn worker(
     daemon: Arc<dyn Daemon>,
-    calls: Receiver<Call>,
+    calls: Receiver<Ask>,
     results: Sender<Incoming>,
     ctx: egui::Context,
 ) {
@@ -293,6 +413,12 @@ fn worker(
         });
     }
 
+    // The second subscription, held only while it is asked for. Aborting the
+    // task drops the subscription, which is what tells the daemon to let go
+    // of the engines.
+    let (watch_tx, mut watch_rx) = tokio::sync::mpsc::unbounded_channel::<StreamItem>();
+    let mut watch: Option<tokio::task::JoinHandle<()>> = None;
+
     let (reply_tx, mut reply_rx) =
         tokio::sync::mpsc::unbounded_channel::<(Intent, superbackup_core::Result<Reply>, Request)>(
         );
@@ -301,7 +427,22 @@ fn worker(
         // Block briefly on the UI thread's queue so this thread is asleep
         // whenever nothing is happening.
         match calls.recv_timeout(Duration::from_millis(25)) {
-            Ok(call) => {
+            Ok(Ask::Watch(wanted)) => {
+                if let Some(task) = watch.take() {
+                    task.abort();
+                }
+                if wanted {
+                    let daemon = daemon.clone();
+                    let sink = watch_tx.clone();
+                    watch = Some(runtime.spawn(async move {
+                        // A failure here is not reported: the link banner is
+                        // the other subscription's to raise, and the lists
+                        // fall back on asking again by the clock.
+                        let _ = daemon.stream(vec![Topic::Containers], sink).await;
+                    }));
+                }
+            }
+            Ok(Ask::Call(call)) => {
                 let daemon = daemon.clone();
                 let reply_tx = reply_tx.clone();
                 runtime.spawn(async move {
@@ -342,6 +483,19 @@ fn worker(
         while let Ok(item) = stream_rx.try_recv() {
             woke = true;
             let _ = results.send(Incoming::Stream(Box::new(item)));
+        }
+        while let Ok(item) = watch_rx.try_recv() {
+            // Only the two things this subscription exists for are passed
+            // on, and neither as a stream item: an announcement, and the
+            // news that announcements were lost.
+            let changed = match &item {
+                StreamItem::Lagged { .. } => Some(None),
+                other => other.changed_engine().map(|engine| Some(engine.to_string())),
+            };
+            if let Some(engine) = changed {
+                woke = true;
+                let _ = results.send(Incoming::EnginesChanged(engine));
+            }
         }
         if woke {
             // The only place the interface is woken from outside itself.
@@ -385,6 +539,17 @@ impl IpcDaemon {
 impl Daemon for IpcDaemon {
     fn call(self: Arc<Self>, request: Request) -> BoxFuture<superbackup_core::Result<Reply>> {
         Box::pin(async move {
+            // A request that may take longer than this connection waits goes
+            // on a connection of its own that waits long enough, and that
+            // connection is closed when the answer is in. The timeout belongs
+            // to the connection, so this is the only way to lengthen one
+            // request's without lengthening every other's.
+            let wait = wait_for(&request, self.timeout);
+            if wait > self.timeout {
+                let client =
+                    superbackup_core::ipc::Client::connect_with(&self.endpoint, wait).await?;
+                return client.request(request).await;
+            }
             let client = self.connected().await?;
             match client.request(request).await {
                 Ok(reply) => Ok(reply),
@@ -500,6 +665,13 @@ impl Daemon for MockDaemon {
             loop {
                 match rx.recv().await {
                     Ok(item) => {
+                        // The mock hands every subscriber everything. The
+                        // server does not: it delivers what was asked for,
+                        // and a window that asked for `events` must never
+                        // be handed a `containers.changed`.
+                        if !item.matches(&topics) {
+                            continue;
+                        }
                         if sink.send(item).is_err() {
                             return Ok(());
                         }

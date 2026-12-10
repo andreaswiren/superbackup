@@ -8,6 +8,7 @@
 pub mod about;
 pub mod activity;
 pub mod appearance;
+pub mod containers;
 pub mod credentials;
 pub mod dashboard;
 pub mod destination_editor;
@@ -28,6 +29,7 @@ pub mod run_detail;
 pub mod settings;
 pub mod settings_integrations;
 pub mod wizard;
+pub mod wsl;
 
 /// Every screen's state, owned by the app.
 #[derive(Default)]
@@ -50,6 +52,8 @@ pub struct Screens {
     pub about: about::State,
     pub appearance: appearance::State,
     pub google_setup: google_setup::State,
+    pub containers: containers::State,
+    pub wsl: wsl::State,
 }
 
 /// The six `keep_*` values plus the maintenance interval, shared by the job

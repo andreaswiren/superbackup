@@ -959,7 +959,7 @@ pub fn gallery() -> Vec<Shot> {
             dark: true,
             refine: None,
             setup: |app| {
-                app.found = fixtures::found();
+                app.show_machine(fixtures::engines());
                 app.go(Route::Dashboard);
             },
         },
@@ -969,7 +969,7 @@ pub fn gallery() -> Vec<Shot> {
             dark: true,
             refine: None,
             setup: |app| {
-                app.found = fixtures::found();
+                app.show_machine(fixtures::engines());
                 app.go(Route::Settings(SettingsSection::General));
             },
         },
@@ -979,7 +979,7 @@ pub fn gallery() -> Vec<Shot> {
             dark: true,
             refine: None,
             setup: |app| {
-                app.found = fixtures::found();
+                app.show_machine(fixtures::engines());
                 app.sections.prefs.containers.staging_dir =
                     Some(std::path::PathBuf::from(r"D:\superbackup-staging"));
                 app.go(Route::Settings(SettingsSection::Containers));
@@ -991,7 +991,7 @@ pub fn gallery() -> Vec<Shot> {
             dark: false,
             refine: None,
             setup: |app| {
-                app.found = fixtures::found();
+                app.show_machine(fixtures::engines());
                 app.go(Route::Settings(SettingsSection::Containers));
             },
         },
@@ -1001,7 +1001,7 @@ pub fn gallery() -> Vec<Shot> {
             dark: true,
             refine: None,
             setup: |app| {
-                app.found = fixtures::found();
+                app.show_machine(fixtures::engines());
                 app.screens.settings.passkeys_preview =
                     Some(vec![("YubiKey on my keyring".into(), "Added 14 Nov 2026".into())]);
                 app.go(Route::Settings(SettingsSection::Security));
@@ -1013,7 +1013,7 @@ pub fn gallery() -> Vec<Shot> {
             dark: true,
             refine: None,
             setup: |app| {
-                app.found = fixtures::found();
+                app.show_machine(fixtures::engines());
                 app.go(Route::Jobs);
             },
         },
@@ -1023,7 +1023,7 @@ pub fn gallery() -> Vec<Shot> {
             dark: false,
             refine: None,
             setup: |app| {
-                app.found = fixtures::found_engine_off();
+                app.show_machine(fixtures::engines_off());
                 app.go(Route::Containers(super::nav::ContainersPage::Containers));
             },
         },
@@ -1033,7 +1033,7 @@ pub fn gallery() -> Vec<Shot> {
             dark: true,
             refine: None,
             setup: |app| {
-                app.found = fixtures::found();
+                app.show_machine(fixtures::engines());
                 app.sections.prefs.set_folded(super::nav::Group::Containers, true);
                 app.sections.prefs.set_folded(super::nav::Group::Wsl, true);
                 app.go(Route::Providers);
@@ -1082,6 +1082,214 @@ pub fn gallery() -> Vec<Shot> {
             setup: |app| {
                 // Nothing found, and the section asked for anyway.
                 app.sections.prefs.show_containers = super::sections::Visibility::Always;
+                app.go(Route::Containers(super::nav::ContainersPage::Containers));
+            },
+        },
+        // -- Containers and WSL, from the daemon (90-99) ----------------------
+        Shot {
+            name: "90-containers",
+            size: [1280.0, 800.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                app.show_machine(fixtures::engines());
+                app.go(Route::Containers(super::nav::ContainersPage::Containers));
+            },
+        },
+        Shot {
+            name: "90b-containers-selected-light",
+            size: [1280.0, 800.0],
+            dark: false,
+            refine: None,
+            setup: |app| {
+                let machine = fixtures::engines();
+                let ticked: Vec<String> =
+                    machine.containers.iter().take(3).map(|c| c.id.clone()).collect();
+                app.show_machine(machine);
+                app.screens.containers.containers.ticked.extend(ticked);
+                app.go(Route::Containers(super::nav::ContainersPage::Containers));
+            },
+        },
+        Shot {
+            name: "90c-containers-narrow",
+            size: [1000.0, 700.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                app.show_machine(fixtures::engines());
+                app.go(Route::Containers(super::nav::ContainersPage::Containers));
+            },
+        },
+        Shot {
+            name: "91-container-overview",
+            size: [1280.0, 800.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                app.show_machine(fixtures::engines());
+                app.go(Route::Container(fixtures::CONTAINER_DEV.to_string()));
+            },
+        },
+        Shot {
+            name: "91b-container-mounts",
+            size: [1280.0, 800.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                app.show_machine(fixtures::engines());
+                app.open_container(fixtures::CONTAINER_DEV, super::screens::containers::TAB_MOUNTS);
+            },
+        },
+        Shot {
+            name: "91c-container-environment",
+            size: [1280.0, 800.0],
+            dark: false,
+            refine: None,
+            setup: |app| {
+                app.show_machine(fixtures::engines());
+                app.open_container(fixtures::CONTAINER_DEV, super::screens::containers::TAB_ENV);
+            },
+        },
+        Shot {
+            name: "91d-container-logs",
+            size: [1280.0, 800.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                app.show_machine(fixtures::engines());
+                app.open_container(fixtures::CONTAINER_DEV, super::screens::containers::TAB_LOGS);
+            },
+        },
+        Shot {
+            name: "92-compose",
+            size: [1280.0, 800.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                app.show_machine(fixtures::engines());
+                app.go(Route::Containers(super::nav::ContainersPage::Compose));
+            },
+        },
+        Shot {
+            name: "93-images",
+            size: [1280.0, 800.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                app.show_machine(fixtures::engines());
+                app.go(Route::Containers(super::nav::ContainersPage::Images));
+            },
+        },
+        Shot {
+            name: "94-volumes",
+            size: [1280.0, 800.0],
+            dark: false,
+            refine: None,
+            setup: |app| {
+                app.show_machine(fixtures::engines());
+                app.go(Route::Containers(super::nav::ContainersPage::Volumes));
+            },
+        },
+        Shot {
+            name: "95-networks",
+            size: [1280.0, 800.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                app.show_machine(fixtures::engines());
+                app.go(Route::Containers(super::nav::ContainersPage::Networks));
+            },
+        },
+        Shot {
+            name: "96-wsl-distributions",
+            size: [1280.0, 800.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                app.show_machine(fixtures::engines());
+                app.go(Route::Wsl(super::nav::WslPage::Distributions));
+            },
+        },
+        Shot {
+            name: "96b-wsl-distribution",
+            size: [1280.0, 800.0],
+            dark: false,
+            refine: None,
+            setup: |app| {
+                app.show_machine(fixtures::engines());
+                app.go(Route::Distribution(fixtures::DISTRO.to_string()));
+            },
+        },
+        Shot {
+            name: "97-containers-200",
+            size: [1280.0, 800.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                app.show_machine(fixtures::engines_with(200));
+                app.go(Route::Containers(super::nav::ContainersPage::Containers));
+            },
+        },
+        Shot {
+            name: "98-containers-service-account",
+            size: [1280.0, 800.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                let mut machine = super::engines::Engines::frozen();
+                machine.service_account = true;
+                app.show_machine(machine);
+                app.sections.prefs.show_containers = super::sections::Visibility::Always;
+                app.go(Route::Containers(super::nav::ContainersPage::Containers));
+            },
+        },
+        Shot {
+            name: "98b-containers-permission-denied",
+            size: [1280.0, 800.0],
+            dark: false,
+            refine: None,
+            setup: |app| {
+                let mut machine = fixtures::engines_off();
+                for engine in &mut machine.engines {
+                    if engine.summary.current {
+                        engine.summary.status =
+                            superbackup_core::containers::view::EngineStatus::PermissionDenied;
+                    }
+                }
+                app.show_machine(machine);
+                app.go(Route::Containers(super::nav::ContainersPage::Containers));
+            },
+        },
+        Shot {
+            name: "98c-wsl-not-installed",
+            size: [1280.0, 800.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                let mut machine = fixtures::engines();
+                if let Some(wsl) = &mut machine.wsl {
+                    wsl.availability =
+                        superbackup_core::containers::view::WslAvailability::NotInstalled;
+                    wsl.distros.clear();
+                }
+                app.show_machine(machine);
+                app.sections.prefs.show_wsl = super::sections::Visibility::Always;
+                app.go(Route::Wsl(super::nav::WslPage::Distributions));
+            },
+        },
+        Shot {
+            name: "99-containers-stop-several",
+            size: [1280.0, 800.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                let machine = fixtures::engines();
+                let ticked: Vec<String> =
+                    machine.containers.iter().take(3).map(|c| c.id.clone()).collect();
+                app.show_machine(machine);
+                app.screens.containers.containers.ticked.extend(ticked.iter().cloned());
+                app.screens.containers.confirm =
+                    Some((superbackup_core::ipc::protocol::ContainerVerb::Stop, ticked));
                 app.go(Route::Containers(super::nav::ContainersPage::Containers));
             },
         },
@@ -1446,7 +1654,7 @@ pub fn sections_strip() -> image::RgbaImage {
         dark: true,
         refine: None,
         setup: |app| {
-            app.found = fixtures::found();
+            app.show_machine(fixtures::engines());
             app.go(Route::Settings(SettingsSection::Containers));
         },
     })
