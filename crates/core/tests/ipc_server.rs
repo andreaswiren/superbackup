@@ -90,6 +90,40 @@ impl Harness {
             .unwrap_or_else(|e| panic!("connecting to {}: {e}", self.endpoint))
     }
 
+    /// Wait until every connection slot has been given back.
+    ///
+    /// Asked of the server, not inferred from what this side has dropped: a
+    /// slot is released when the server's connection task ends, and that
+    /// happens some time *after* a client lets go of its end. Panics, saying
+    /// how many are still held, if they are not all back within ten seconds —
+    /// which no healthy server needs and a leaked slot will never meet.
+    async fn all_slots_free(&self, after: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut turns = 0u32;
+        loop {
+            let held = self.handle.connections();
+            if held == 0 {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{held} connection slot(s) were still held ten seconds after {after}: a slot \
+                 that is not given back when its client goes away is a slot the daemon has lost"
+            );
+            // A few turns of the scheduler first, because that is usually all
+            // it takes: the tasks that have to run are on this runtime. Then a
+            // real sleep. What is being waited for may be on another OS thread
+            // altogether, and on a machine with one core to spare a yield
+            // hands the time straight back to this task.
+            turns += 1;
+            if turns <= 32 {
+                tokio::task::yield_now().await;
+            } else {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+    }
+
     /// Shut down and wait for the accept loop to finish.
     async fn stop(self) {
         self.handle.shutdown();
@@ -954,22 +988,63 @@ async fn a_timed_out_handler_is_actually_aborted_not_merely_abandoned() {
 ///
 /// The growth itself is internal, so what is asserted here is the observable
 /// consequence: many times `max_connections` short-lived connections in a row,
-/// with the daemon still healthy at the end and no slot leaked.
+/// every one of which gives its slot back, with the daemon still healthy at
+/// the end.
+///
+/// # What this used to assume
+///
+/// That a slot is free as soon as the client holding it has been dropped. The
+/// loop was connect, ping, drop, connect — with four slots, and nothing
+/// between the drop and the next connect.
+///
+/// Dropping a [`Client`] does not close its socket. It ends the two tasks that
+/// own the halves, and they close it when they are next polled. On Windows not
+/// even then: `interprocess` hands a pipe that has been written to over to a
+/// background thread, to be flushed before it is closed. Only after all that
+/// does the server see the disconnect, wind the connection down, and release
+/// the slot. Each step is prompt on an idle machine and none of them is
+/// *before the next line of this test*.
+///
+/// So the test passed while the server kept up and failed when four closes in
+/// a row fell behind: the fifth client was accepted, greeted, and told the
+/// daemon was already serving four connections. That is the server working.
+/// Pinned to a single core on Windows, where the background thread has to wait
+/// for this one to stop, it did so 146 times in 150.
+///
+/// # What it does instead
+///
+/// It asks. [`ServerHandle::connections`] says how many slots are held, so the
+/// test waits for the one it used to come back before it takes another — and
+/// in doing so asserts what its name says, which the old version never quite
+/// did. Sixty connections that leaked a slot now and then would have passed
+/// it, as long as fewer than four did; one that does not come back fails this.
+///
+/// The client is deliberately not made to retry a refusal instead. With the
+/// real limit of thirty-two a refusal is not a moment of overlap, it is
+/// thirty-two live connections, and whoever is refused should hear about it.
 #[tokio::test]
 async fn a_flood_of_short_lived_connections_does_not_leak_slots() {
     let limits = Limits { max_connections: 4, ..Limits::default() };
     let h = Harness::start_with("flood", limits, Arc::new(MockHandler::new()));
 
-    for _ in 0..60 {
+    for nth in 1..=60 {
         let client = h.client().await;
         client.ping().await.expect("ping");
+        assert_eq!(
+            h.handle.connections(),
+            1,
+            "connection {nth} is the only one open, so it must hold the only slot in use"
+        );
         drop(client);
+        h.all_slots_free(&format!("connection {nth} of the flood was dropped")).await;
     }
 
-    // If permits had leaked, or the reaper had starved, this would be refused.
+    // If the reaper had starved, or the server were otherwise the worse for
+    // sixty connections, this is where it would show.
     let survivor = h.client().await;
     survivor.ping().await.expect("the daemon is still healthy after the flood");
     assert_eq!(h.handler.calls("ping"), 61);
+    assert_eq!(h.handle.connections(), 1, "the survivor, and nothing left over from the flood");
 
     h.stop().await;
 }

@@ -109,6 +109,22 @@ Nothing yet.
   and every change is now checked by building both packages and looking
   inside them for the program, its desktop entry and its icons.
 
+- **A finished backup could still be listed as running.** The daemon passed
+  on the news that a run had ended a moment before it took the run off its
+  own list, so a script that asked for the status as soon as it heard could
+  be told the backup was still going. The news is now the last thing said
+  about a run: after the list is right, the history is on disk and the
+  destinations are marked as verified. That last part fixes a second thing
+  you could see — a destination that had just taken a backup still saying it
+  had never been verified. And each run appeared twice in Activity; now once.
+
+- **A run whose ending the daemon missed stayed under "Running now" until
+  restart.** If the daemon fell behind on its own events while busy, a run
+  could be left on the list for good, which also held off auto-lock, the
+  integrity check and shutdown. After falling behind, the daemon now checks
+  its list against the history and the scheduler before telling anybody
+  anything. This was found by reading the code, not reported from use.
+
 ### Notes
 
 - Kopia lists its Google Drive backend as not actively maintained. It works

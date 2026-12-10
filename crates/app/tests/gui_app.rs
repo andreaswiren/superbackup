@@ -330,55 +330,183 @@ fn every_modal_renders() {
     }
 }
 
+/// How many frames in a row have to be quiet for the window to count as idle.
+///
+/// More than one, because the claim is about a state and not about a frame; and
+/// more than two, because egui answers every immediate repaint request with two
+/// frames, so anything that asked once would still be showing in the second.
+const IDLE_FRAMES: usize = 5;
+
+/// An idle window schedules nothing, frame after frame.
+///
+/// # What this used to assume
+///
+/// It drew two frames on one context and required the second to ask for no
+/// repaint within a second. That is only true of a window nothing else is
+/// talking to, and this one is not such a window: on its first frame it asks
+/// the daemon, once, whether there is an update. The answer comes back on the
+/// worker thread, and the worker wakes the interface for it with
+/// `request_repaint()` — which is correct, is the one wake `gui/daemon.rs`
+/// exists to make, and is precisely a repaint with no delay at all.
+///
+/// So the test was a race between the two frames and that wake, and it passed
+/// for as long as the frames won. They usually did: the worker passes an
+/// answer on when it next looks at its queue, up to 25 ms later, and on an
+/// idle machine both frames were drawn and the test had returned by then.
+/// Hold the second frame back by 10 ms and it still passed forty times in
+/// forty; by 20 ms it failed nine times; by 40 ms, all forty, with `daemon.rs`
+/// as the recorded cause of the repaint. A runner drawing every other window
+/// in this file on two cores holds it back by more than that now and then,
+/// which is the whole of what happened to 0.11.1: 3 failures in 125 such runs.
+/// Once the terminal dock and the new shell were in the window it was 12 in
+/// 100, each of them that one wake, and the test failed on two platforms in
+/// the same CI run. Nothing was wasting a battery.
+///
+/// It was then made to draw until five frames in a row were quiet, on the
+/// same shared context. That takes the race out, and most of the test with
+/// it: the worker passes answers on a tick at a time, five quiet frames fit
+/// between one wake and the next, and how many wakes there are stops
+/// mattering. Against a window deliberately caught in an endless exchange with
+/// the daemon, every answer provoking another question, it passed thirty
+/// times in thirty.
+///
+/// # What it does instead
+///
+/// The two things that can ask for a repaint are kept apart, because only one
+/// of them is this test's subject.
+///
+/// The worker is given a context of its own to wake — `Bridge::spawn` takes a
+/// context for that purpose and nothing else — and the window is drawn on a
+/// second one the worker has no handle to. What a frame's output says is then
+/// what the *interface* scheduled, and no thread can change it.
+///
+/// And the wake is waited for rather than raced. It is the only way to know the
+/// opening question has been answered, so the window is checked on both sides
+/// of it: idle while the answer is outstanding, and still idle once it is in.
+///
+/// One answer waking the window once is the design. Answers that never stop
+/// coming would be the fault this test exists for, arriving by the one route
+/// the drawing context can no longer see, so that is looked for separately at
+/// the end: an idle window stops asking the daemon for things.
 #[test]
 fn an_idle_window_asks_for_no_repaints() {
-    let (mut app, ctx, _handler) = seeded_app();
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // The context the worker wakes. egui calls this back whenever a repaint
+    // request brings the deadline forward, which the first one always does.
+    let woken = egui::Context::default();
+    let wakes = Arc::new(AtomicUsize::new(0));
+    {
+        let wakes = wakes.clone();
+        woken.set_request_repaint_callback(move |_| {
+            wakes.fetch_add(1, Ordering::SeqCst);
+        });
+    }
+
+    let handler = Arc::new(MockHandler::new());
+    let mut app = App::new_with_daemon(&woken, Arc::new(MockDaemon::new(handler.clone())));
+    fixtures::seed(&mut app.data);
+    app.preview_mode();
     app.go(gui::nav::Route::Dashboard);
     if let Some(s) = &mut app.data.snapshot {
         s.active_runs.clear();
     }
     app.toasts.clear();
+    // Two empty passes put `woken` into the state of a window that has drawn
+    // and gone to sleep. A context that has never run one still owes its
+    // opening pair of frames, and while it does a repaint request brings no
+    // deadline forward and the callback above is not called.
+    for _ in 0..2 {
+        let _ = woken.run(egui::RawInput::default(), |_| {});
+    }
+    let before_the_first_frame = wakes.load(Ordering::SeqCst);
+
+    // The context the window is drawn on. `new_with_daemon` installed the
+    // fonts on the one it was given; this one needs them too, and nothing
+    // else — the style and the tokens are installed by `frame` itself.
+    let ctx = egui::Context::default();
+    ctx.set_fonts(gui::theme::fonts());
     let size = egui::vec2(1100.0, 720.0);
-    let idle_after_a_frame = |app: &mut App| {
-        let output = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
-                ..Default::default()
-            },
-            |ctx| app.frame(ctx),
-        );
-        output
-            .viewport_output
-            .values()
-            .all(|v| v.repaint_delay >= std::time::Duration::from_secs(1))
+    let draw = |app: &mut App| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        let output = ctx.run(input, |ctx| app.frame(ctx));
+        output.viewport_output.values().map(|v| v.repaint_delay).min().unwrap_or_default()
     };
-    // What is asserted is that the window *becomes* idle and then stays so,
-    // not that its second frame is already idle.
-    //
-    // It used to be the second frame, and that held only for as long as the
-    // daemon's first replies happened to arrive before the first frame or
-    // after the second. They arrive on another thread, and each one wakes the
-    // window, as it must: a window that did not redraw when its data arrived
-    // would show stale data. When the terminal dock was merged the timing
-    // moved and this failed on the first attempt on both Windows and macOS in
-    // CI, having failed about one run in three on Linux before that.
-    //
-    // A window that really does keep asking — a countdown redrawn every
-    // frame, an animation that never ends — never produces five quiet frames
-    // in a row, so the property the test is named for is still what fails it.
+    let assert_idle = |app: &mut App, when: &str| {
+        for nth in 1..=IDLE_FRAMES {
+            let delay = draw(app);
+            assert!(
+                delay >= std::time::Duration::from_secs(1),
+                "an idle window must not schedule a repaint: a laptop should not lose an hour \
+                 of battery to it. Frame {nth} {when} asked for one in {delay:?}."
+            );
+        }
+    };
+
+    // The first frame of any egui context asks for a second, and this one also
+    // sends the opening question. Neither is the window being busy.
+    draw(&mut app);
+    assert_idle(&mut app, "after the window opened");
+
+    // The answer. Waited for by its effect — the worker waking the interface —
+    // because that is the last thing the worker does with it.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    let mut quiet = 0;
-    while quiet < 5 && std::time::Instant::now() < deadline {
-        if idle_after_a_frame(&mut app) {
-            quiet += 1;
+    while wakes.load(Ordering::SeqCst) == before_the_first_frame
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(
+        handler.calls("app.update_check"),
+        1,
+        "the window asks about updates once when it opens; if that has changed, so has what \
+         this test is waiting for"
+    );
+    assert!(
+        wakes.load(Ordering::SeqCst) > before_the_first_frame,
+        "the worker never woke the interface for the daemon's answer, so a real window would \
+         sit on it until something else caused a frame"
+    );
+
+    // The frame that takes the answer in, and the ones after it.
+    assert_idle(&mut app, "after the daemon answered");
+
+    // And the conversation is over.
+    //
+    // Keeping the worker's wakes off the drawing context makes this test
+    // blind to one way of never going idle: a frame that asks the daemon
+    // something, whose answer wakes the window, whose next frame asks again.
+    // Each of those frames schedules nothing, and the window still never
+    // sleeps. So the daemon is asked what it has been asked: frames are drawn
+    // until three rounds of them in a row have sent it nothing.
+    //
+    // The pause is for the worker, which looks at its queue every 25 ms, to
+    // pass on anything a frame sent. It errs in one direction only. A window
+    // that has stopped asking passes however slow the machine is, because
+    // there is nothing to arrive late; one that keeps asking would have to go
+    // unheard three times running to be missed.
+    let asked = || handler.all_calls().values().sum::<u32>();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut so_far = asked();
+    let mut quiet_rounds = 0;
+    while quiet_rounds < 3 && std::time::Instant::now() < deadline {
+        assert_idle(&mut app, "once the daemon had nothing more to say");
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let now = asked();
+        if now == so_far {
+            quiet_rounds += 1;
         } else {
-            quiet = 0;
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            quiet_rounds = 0;
+            so_far = now;
         }
     }
     assert!(
-        quiet >= 5,
-        "an idle window must not schedule a repaint: a laptop should not lose an hour of battery to it"
+        quiet_rounds >= 3,
+        "an idle window went on asking the daemon for things, and every answer wakes it: {:?}",
+        handler.all_calls()
     );
 }
 
