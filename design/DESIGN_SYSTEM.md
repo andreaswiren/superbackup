@@ -41,7 +41,7 @@ decision, and each is cross-referenced from `UX_SPEC.md`.
 | L5 | No native table; `egui_extras::TableBuilder` requires fixed or remainder columns and cannot auto-size to content. | Every table in this spec declares exact column widths in px and which column is `remainder`. Column sets change at the 1000px breakpoint by dropping named columns, never by squeezing them. |
 | L6 | Tab order is *widget instantiation order*, not visual order. | Every screen in `UX_SPEC.md` lists its focus order explicitly. Implementers must instantiate widgets in that order even when it complicates the layout code. |
 | L7 | Custom-painted content (progress bars, sparklines, the health ring, strength meters) is invisible to AccessKit unless a `WidgetInfo` is supplied. | Every custom painter is wrapped in `ui.allocate_response(...)` followed by `response.widget_info(|| WidgetInfo::labeled(Role::ProgressIndicator, true, text))`. The exact strings are in `COPY.md` §12. |
-| L8 | No runtime SVG rendering. | Icons are rasterised once at startup with `resvg` into a texture atlas at 14/16/20/24/32 px for the active DPI, and re-rasterised on DPI change. No arbitrary vector art at runtime. |
+| L8 | No runtime SVG rendering. | Icons are not rendered as SVG. The vendored Lucide files are parsed once each into polylines on their 24-unit grid and stroked by `epaint` like any other line, at whatever size and DPI is asked for (§5.1). The parser reads the subset Lucide writes and nothing else. No arbitrary vector art at runtime. |
 | L9 | No OpenType feature control (no `tnum`). | All right-aligned numeric columns (sizes, durations, counts, percentages) are rendered in JetBrains Mono, which is tabular by construction. Proportional Inter is never used for a number in a column. |
 | L10 | Shadows are a single `epaint::Shadow` per frame; no layered shadows, no blur radius animation. | Cards use borders, not shadows. Shadows appear only on popup menus and modals, at the two fixed values in §6. |
 | L11 | `TextEdit` has no input masks, no formatted numeric entry, no spinners. | Numeric fields are plain text with an on-blur parse, an inline unit suffix drawn to the right of the field, and a validation message below. Time-of-day entry is two `DragValue`s (hour, minute), not a masked field. |
@@ -342,10 +342,30 @@ At 900 × 600: rail collapses to 64px, padding drops to 20px, content is
 ### 5.1 Source and rendering
 
 Lucide icon set (ISC licence), 24 × 24 source grid, 1.5px stroke, round caps
-and joins. Rasterised at startup with `resvg` into a single texture atlas at
-14, 16, 20, 24, 32 px for the current `pixels_per_point`, re-rasterised on DPI
-change (L8). Icons are tinted at draw time by multiplying the atlas alpha with
-the target colour, so one atlas serves both themes.
+and joins. The upstream SVG files are vendored at a pinned release in
+`assets/icons/lucide/` and embedded in the binary. Each is parsed once, the
+first time it is drawn, into polylines on the 24-unit grid, and stroked by
+`epaint` at the size asked for (L8) — so there is no atlas, nothing to redo on
+a DPI change, and the tint is simply the stroke colour.
+
+Three things are done for the sake of small sizes on a 1x display, all in
+`crates/app/src/gui/icons.rs` and `icons/hint.rs`:
+
+- **The stroke is never under one physical pixel**, and a width within a
+  quarter of a pixel of a whole number is made that whole number. At 1x, 16 px
+  and 20 px icons draw at 1 px, 24 px at 1.5, 32 px at 2.
+- **Stems are fitted to the pixel grid.** Horizontal and vertical runs, the
+  extremes of curves and dots are moved — by about a pixel at most,
+  symmetrically — so that a one-pixel line covers one row of pixels and not
+  two half-lit ones. A rotating icon is not fitted: it would shimmer.
+- **Round caps and joins appear from a 2-pixel stroke up.** Below that a
+  round end is a fraction of a pixel and is left to anti-aliasing.
+
+`play`, `square` and `pause` are painted solid at three quarters of their
+size (§5.4); every other icon is an outline.
+
+`design/screenshots/icons.png` and `icons-1x.png` show the whole set at 16, 20
+and 32 px, and are the place to look after adding an icon.
 
 ### 5.2 Sizes
 
@@ -367,6 +387,10 @@ the target colour, so one atlas serves both themes.
 
 ### 5.4 Concept → icon map
 
+Lucide has renamed several of these since this table was written. Where it
+has, the name the pinned release uses follows in brackets; the full list is in
+`assets/icons/lucide/README.md`.
+
 | Concept | Lucide name | Notes |
 |---|---|---|
 | Dashboard | `layout-dashboard` | |
@@ -377,12 +401,12 @@ the target colour, so one atlas serves both themes.
 | S3 bucket | `database` | |
 | Folder mirror | `folder-sync` | |
 | Storage provider | `key-round` | |
-| Restore | `history` | |
+| Restore | `history` (`rotate-ccw-clock`) | |
 | Activity | `list` | |
 | Settings | `settings` | |
 | About | `info` | |
 | Source folder | `folder` | |
-| Exclusion | `filter-x` | |
+| Exclusion | `filter-x` (`funnel-x`) | |
 | Schedule | `clock` | |
 | Bandwidth | `gauge` | |
 | Retention | `archive` | |
@@ -393,17 +417,17 @@ the target colour, so one atlas serves both themes.
 | Resume | `play` | |
 | Vault locked | `lock` | |
 | Vault unlocked | `lock-open` | |
-| Success | `check-circle-2` | |
-| Warning / attention | `alert-triangle` | |
-| Failure | `x-octagon` | Octagon, not a circle — distinct silhouette from success |
+| Success | `check-circle-2` (`circle-check`) | |
+| Warning / attention | `alert-triangle` (`triangle-exclamation-point`) | |
+| Failure | `x-octagon` (`octagon-x`) | Octagon, not a circle — distinct silhouette from success |
 | Running | `refresh-cw` | Rotated 0.75 rev/s while active |
-| Skipped | `minus-circle` | |
+| Skipped | `minus-circle` (`circle-minus`) | |
 | Queued | `clock-4` | |
 | Verify / test connection | `plug-zap` | |
 | Copy to clipboard | `copy` | |
 | Reveal secret | `eye` / `eye-off` | |
 | Open folder | `folder-open` | |
-| Delete | `trash-2` | |
+| Delete | `trash-2` (`trash`) | |
 | Edit | `pencil` | |
 | Add | `plus` | |
 | External link | `external-link` | |

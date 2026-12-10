@@ -102,6 +102,9 @@ assets = [
     ["assets/icons/png/superbackup-512.png", "usr/share/icons/hicolor/512x512/apps/superbackup.png", "644"],
     ["assets/icons/superbackup.svg", "usr/share/icons/hicolor/scalable/apps/superbackup.svg", "644"],
     ["README.md", "usr/share/doc/superbackup/README.md", "644"],
+    # The Lucide icons are compiled into the binary; ISC asks that its notice
+    # travel with every copy. docs/compliance/THIRD_PARTY.md, "Assets".
+    ["assets/icons/lucide/LICENSE", "usr/share/doc/superbackup/licenses/lucide/LICENSE", "644"],
     ["CHANGELOG.md", "usr/share/doc/superbackup/CHANGELOG.md", "644"],
 ]
 depends = "$auto, libayatana-appindicator3-1 | libappindicator3-1, libsecret-1-0"
@@ -120,6 +123,9 @@ assets = [
     { source = "assets/icons/png/superbackup-512.png", dest = "/usr/share/icons/hicolor/512x512/apps/superbackup.png", mode = "644" },
     { source = "assets/icons/superbackup.svg", dest = "/usr/share/icons/hicolor/scalable/apps/superbackup.svg", mode = "644" },
     { source = "LICENSE", dest = "/usr/share/licenses/superbackup/LICENSE", mode = "644", doc = true },
+    # The Lucide icons are compiled into the binary; ISC asks that its notice
+    # travel with every copy. docs/compliance/THIRD_PARTY.md, "Assets".
+    { source = "assets/icons/lucide/LICENSE", dest = "/usr/share/licenses/superbackup/LICENSE.lucide", mode = "644", doc = true },
     { source = "README.md", dest = "/usr/share/doc/superbackup/README.md", mode = "644", doc = true },
 ]
 

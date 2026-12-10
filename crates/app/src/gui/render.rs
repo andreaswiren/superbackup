@@ -25,7 +25,9 @@ use egui::{Color32, Context, Pos2, Rect, Vec2};
 use super::app::App;
 use super::daemon::MockDaemon;
 use super::fixtures;
+use super::icons::Icon;
 use super::nav::{Route, SettingsSection};
+use super::theme;
 
 /// A bucket listing for the gallery.
 ///
@@ -835,18 +837,23 @@ fn sample_listing() -> superbackup_core::ipc::protocol::ListingReply {
     }
 }
 
-/// Render every shot into `dir`.
+/// Render every shot into `dir`, and the icon sheets beside them.
 pub fn write_gallery(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
+    let save = |name: &str, image: image::RgbaImage| {
+        let path = dir.join(format!("{name}.png"));
+        image.save(&path).map_err(|e| std::io::Error::other(format!("{}: {e}", path.display())))
+    };
     for shot in gallery() {
-        let image = capture(&shot);
-        let path = dir.join(format!("{}.png", shot.name));
-        image.save(&path).map_err(|e| std::io::Error::other(format!("{}: {e}", path.display())))?;
+        save(shot.name, capture(&shot))?;
+    }
+    for (name, pixels_per_point) in ICON_SHEETS {
+        save(name, icon_sheet(pixels_per_point))?;
     }
     Ok(())
 }
 
-/// Lay out and rasterise one shot at 2× for a legible screenshot.
+/// Lay out and rasterise one shot at 2x for a legible screenshot.
 pub fn capture(shot: &Shot) -> image::RgbaImage {
     let ctx = Context::default();
     // `Visuals::dark_mode` is what the window reads as "the OS theme".
@@ -862,22 +869,41 @@ pub fn capture(shot: &Shot) -> image::RgbaImage {
     };
     app.preview_mode();
     (shot.setup)(&mut app);
-    let mut refined = shot.refine.is_none();
 
-    let pixels_per_point = 2.0;
-    let width = (shot.size[0] * pixels_per_point) as usize;
-    let height = (shot.size[1] * pixels_per_point) as usize;
+    // Several frames: fonts, layout and the animation clock all settle.
+    let mut refine = shot.refine;
+    let mut first = true;
+    rasterise(&ctx, shot.size, 2.0, 4, |ctx| {
+        if !first {
+            // On the far side of the first frame, which is where an editor
+            // has loaded its draft and stopped resetting its own flags.
+            if let Some(refine) = refine.take() {
+                refine(&mut app);
+            }
+        }
+        first = false;
+        app.frame(ctx);
+    })
+}
+
+/// Run `frames` passes of an interface at `size` points and rasterise the
+/// last of them.
+fn rasterise(
+    ctx: &Context,
+    size: [f32; 2],
+    pixels_per_point: f32,
+    frames: usize,
+    mut pass: impl FnMut(&Context),
+) -> image::RgbaImage {
+    let width = (size[0] * pixels_per_point) as usize;
+    let height = (size[1] * pixels_per_point) as usize;
     let mut canvas = Canvas::new(width, height);
     let mut output = None;
-    // Several frames: fonts, layout and the animation clock all settle. The
-    // font atlas is built incrementally, so every frame's texture delta is
-    // applied — keeping only the last one would leave most glyphs unrasterised.
-    for _ in 0..4 {
+    // The font atlas is built incrementally, so every frame's texture delta is
+    // applied - keeping only the last one would leave most glyphs unrasterised.
+    for _ in 0..frames.max(1) {
         let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(
-                Pos2::ZERO,
-                Vec2::new(shot.size[0], shot.size[1]),
-            )),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(size[0], size[1]))),
             viewports: std::iter::once((
                 egui::ViewportId::ROOT,
                 egui::ViewportInfo {
@@ -889,21 +915,101 @@ pub fn capture(shot: &Shot) -> image::RgbaImage {
             ..Default::default()
         };
         ctx.set_pixels_per_point(pixels_per_point);
-        let frame = ctx.run(input, |ctx| app.frame(ctx));
+        let frame = ctx.run(input, |ctx| pass(ctx));
         canvas.textures.apply(&frame.textures_delta);
         output = Some(frame);
-        if !refined {
-            if let Some(refine) = shot.refine {
-                refine(&mut app);
-            }
-            refined = true;
-        }
     }
 
     let output = output.expect("at least one frame was run");
     let primitives = ctx.tessellate(output.shapes, pixels_per_point);
     canvas.draw(&primitives, pixels_per_point);
     canvas.into_image()
+}
+
+// ---------------------------------------------------------------------------
+// The icon sheet
+// ---------------------------------------------------------------------------
+
+/// The icon sheets `write_gallery` produces: a file name and the display
+/// scale it is rendered for.
+///
+/// Two, because they answer different questions. At 2x - what every other
+/// screenshot here is - a 16-point icon is 32 pixels of two-pixel stroke, and
+/// the sheet shows whether the shapes are right: a mis-parsed arc, a missing
+/// subpath, a join that pokes out. At 1x the same icon is sixteen pixels of
+/// one-pixel stroke, and the sheet shows the thing the first cannot: whether
+/// the strokes land on pixels or between them. That one is meant to be looked
+/// at zoomed in, with smoothing off.
+pub const ICON_SHEETS: [(&str, f32); 2] = [("icons", 2.0), ("icons-1x", 1.0)];
+
+/// The sizes each icon is shown at: buttons and table cells, card headers,
+/// and empty states (`DESIGN_SYSTEM.md` section 5.2).
+const SHEET_SIZES: [f32; 3] = [16.0, 20.0, 32.0];
+const SHEET_COLUMNS: usize = 4;
+const SHEET_CELL: Vec2 = Vec2::new(268.0, 44.0);
+const SHEET_MARGIN: f32 = 24.0;
+const SHEET_HEADER: f32 = 44.0;
+
+/// The size of the icon sheet in points, which depends on how many icons
+/// there are.
+pub fn icon_sheet_size() -> [f32; 2] {
+    let rows = Icon::ALL.len().div_ceil(SHEET_COLUMNS);
+    [
+        SHEET_MARGIN * 2.0 + SHEET_CELL.x * SHEET_COLUMNS as f32,
+        SHEET_MARGIN * 2.0 + SHEET_HEADER + SHEET_CELL.y * rows as f32,
+    ]
+}
+
+/// Every icon, at every size it is used at, with the name of the Lucide file
+/// it is drawn from. Dark theme, in the colour icons most often carry.
+///
+/// This goes through the same painter and the same tessellator as the
+/// window, so what it shows is what ships: it is a picture of `Icon::paint`,
+/// not of the SVG files.
+pub fn icon_sheet(pixels_per_point: f32) -> image::RgbaImage {
+    let ctx = Context::default();
+    let tokens = theme::Tokens::dark();
+    ctx.set_fonts(theme::fonts());
+    ctx.set_style(theme::style(&tokens));
+
+    rasterise(&ctx, icon_sheet_size(), pixels_per_point, 3, |ctx| {
+        theme::install(ctx, tokens);
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        painter.rect_filled(ctx.screen_rect(), 0.0, tokens.bg_canvas);
+        painter.text(
+            Pos2::new(SHEET_MARGIN, SHEET_MARGIN + 10.0),
+            egui::Align2::LEFT_CENTER,
+            format!(
+                "{} icons at {} points, {pixels_per_point}x",
+                Icon::ALL.len(),
+                SHEET_SIZES.map(|size| size.to_string()).join(", "),
+            ),
+            theme::Type::H3.font(),
+            tokens.text_primary,
+        );
+
+        for (index, icon) in Icon::ALL.iter().enumerate() {
+            let cell = Pos2::new(
+                SHEET_MARGIN + SHEET_CELL.x * (index % SHEET_COLUMNS) as f32,
+                SHEET_MARGIN + SHEET_HEADER + SHEET_CELL.y * (index / SHEET_COLUMNS) as f32,
+            );
+            let middle = cell.y + SHEET_CELL.y / 2.0;
+            let mut x = cell.x;
+            for size in SHEET_SIZES {
+                let rect =
+                    Rect::from_min_size(Pos2::new(x, middle - size / 2.0), Vec2::splat(size));
+                icon.paint(&painter, rect, tokens.text_primary);
+                x += size + 12.0;
+            }
+            painter.text(
+                Pos2::new(x + 4.0, middle),
+                egui::Align2::LEFT_CENTER,
+                icon.lucide_name(),
+                theme::Type::Small.font(),
+                tokens.text_secondary,
+            );
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1144,6 +1250,37 @@ mod tests {
                 names.iter().any(|n| n.contains(needle)),
                 "the gallery has no shot of {needle}"
             );
+        }
+    }
+
+    /// The sheet is drawn by the real painter through the real tessellator,
+    /// so this is the one test in which every icon is actually stroked - at
+    /// the three sizes the interface uses, at the display scale where a
+    /// one-pixel stroke has least room for error.
+    #[test]
+    fn the_icon_sheet_draws_every_icon() {
+        let [width, height] = icon_sheet_size();
+        let image = icon_sheet(1.0);
+        assert_eq!((image.width(), image.height()), (width as u32, height as u32));
+
+        // Each icon's 32-point drawing put ink in its own cell. A blank cell
+        // is an icon that parsed to something and painted nothing.
+        let background = image.get_pixel(0, 0).0;
+        for (index, icon) in Icon::ALL.iter().enumerate() {
+            let left = SHEET_MARGIN
+                + SHEET_CELL.x * (index % SHEET_COLUMNS) as f32
+                + SHEET_SIZES[0]
+                + SHEET_SIZES[1]
+                + 24.0;
+            let top = SHEET_MARGIN
+                + SHEET_HEADER
+                + SHEET_CELL.y * (index / SHEET_COLUMNS) as f32
+                + (SHEET_CELL.y - SHEET_SIZES[2]) / 2.0;
+            let inked = (0..32u32)
+                .flat_map(|y| (0..32u32).map(move |x| (x, y)))
+                .filter(|(x, y)| image.get_pixel(left as u32 + x, top as u32 + y).0 != background)
+                .count();
+            assert!(inked > 12, "{} drew {inked} pixels", icon.lucide_name());
         }
     }
 

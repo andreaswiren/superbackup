@@ -304,6 +304,25 @@ fn screenshots() {
         .expect("the gallery could not be written");
 }
 
+/// Write only the icon sheets, which takes seconds where the whole gallery
+/// takes minutes.
+///
+/// This is the loop for adding an icon: vendor the file, add its line to the
+/// table in `gui/icons.rs`, run
+/// `cargo test -p superbackup --test gui_app -- --ignored icon_sheets`, and
+/// look at `design/screenshots/icons.png`. A path that was parsed wrongly is
+/// obvious to the eye in a way it is not to any assertion.
+#[test]
+#[ignore = "writes design/screenshots"]
+fn icon_sheets() {
+    for (name, pixels_per_point) in gui::render::ICON_SHEETS {
+        let path = format!("../../design/screenshots/{name}.png");
+        gui::render::icon_sheet(pixels_per_point)
+            .save(&path)
+            .unwrap_or_else(|e| panic!("{path}: {e}"));
+    }
+}
+
 /// Nothing may be laid out past the window's own edge.
 ///
 /// egui does not clip a child that allocates more than its parent offered, so

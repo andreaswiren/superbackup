@@ -136,7 +136,7 @@ listed in full in [`deny.toml`](../../deny.toml); the summary:
 | `quick-xml` 0.30 — two DoS advisories | Reached only through Linux accessibility (`accesskit_unix` → `atspi` → `zbus_xml`). The XML is D-Bus introspection data from the session's own accessibility bus, not untrusted input. quick-xml 0.31 is a semver break that `zbus_xml` 4 does not accept, so there is no upgrade path. |
 | gtk-rs GTK3 bindings (7 crates) — unmaintained | The whole Linux tray and file-dialog ecosystem sits on GTK3 bindings, which upstream retired in favour of GTK4 that `tray-icon` has not adopted. Unmaintained is not vulnerable, and no alternative keeps a working Linux tray. |
 | `proc-macro-error`, `paste` — unmaintained | Build-time macro helpers. Neither is present in the shipped binary. |
-| `rustybuzz`, `ttf-parser` — unmaintained | Text shaping via `resvg`, used only to rasterise tray icons from SVG assets checked into this repository. Never processes user-supplied input. |
+| `rustybuzz`, `ttf-parser` — unmaintained | Text shaping via `resvg`, used only to rasterise tray icons from SVG assets checked into this repository. Never processes user-supplied input. (The Lucide icons inside the window do not go through `resvg`; see [Assets](#assets).) |
 
 Two properties of this list are deliberate. **None of these is reachable on
 Windows**, the priority platform — they are all in the Linux GUI stack. And
@@ -172,7 +172,88 @@ being acceptable that day.
 
 The tray icons, application icon, and every illustration in `assets/` and
 `design/` are original work created for this project and are covered by the
-project's MIT licence. No third-party icon set or image is redistributed.
+project's MIT licence — with one exception, which is the next section. No
+third-party image is redistributed.
+
+### Lucide icons — these *are* redistributed
+
+The icons inside the window are [Lucide](https://lucide.dev). The design system
+always said so; until the files were vendored the interface drew its own
+approximations of them and there was nothing to declare. Now the upstream SVG
+files are in the repository and are compiled into every binary with
+`include_str!`, so every superbackup build redistributes them:
+
+| | |
+|---|---|
+| Project | [lucide-icons/lucide](https://github.com/lucide-icons/lucide) — <https://lucide.dev> |
+| Licence | ISC; MIT for the icons derived from Feather |
+| Copyright | Copyright (c) 2026 Lucide Icons and Contributors; Copyright (c) 2013-present Cole Bemis (Feather) |
+| Version | 1.89.0, commit `e284334dbe0a2d4ec1d6656f829b9c86355b9d8a` |
+| What is used | 135 files from `icons/`, unmodified, in [`assets/icons/lucide/`](../../assets/icons/lucide/) |
+| Relationship | Data, embedded in the binary. No Lucide code is used or built |
+
+Both licences are permissive and compatible with distributing superbackup
+under MIT. Each asks for one thing, and it is the same thing:
+
+1. **Carry the copyright and permission notices in all copies.** Upstream's
+   `LICENSE` is kept verbatim beside the files, in
+   `assets/icons/lucide/LICENSE`. It is reproduced below so that it travels
+   with every release archive, which ships this document in `licenses/`, and
+   the `.deb` and `.rpm` packages install the file itself. The About screen
+   names Lucide and its licence.
+2. **Nothing else.** The files are not modified. Drawing them at a 1.5 stroke
+   where upstream draws at 2, and three of them filled, is a rendering choice
+   made in `crates/app/src/gui/icons.rs`; neither licence restricts it.
+
+Some of the icons used are among those Lucide lists as derived from Feather —
+`check`, `clock`, `database` and `lock`, for a start — so the MIT notice
+applies to this project and not only to upstream.
+
+```
+ISC License
+
+Copyright (c) 2026 Lucide Icons and Contributors
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+```
+
+```
+The MIT License (MIT) (for the icons listed above)
+
+Copyright (c) 2013-present Cole Bemis
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+The set is pinned to one release. Moving to another is described in
+[`assets/icons/lucide/README.md`](../../assets/icons/lucide/README.md), and
+means replacing the `LICENSE` and the two notices above along with the files.
 
 ### Fonts — these *are* redistributed
 
