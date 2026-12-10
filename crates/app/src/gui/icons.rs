@@ -258,6 +258,17 @@ lucide! {
     ArrowUpDown => "arrow-up-down",
     CornerDownRight => "corner-down-right",
     ChevronsUpDown => "chevrons-up-down",
+    // Sections: the grouped sidebar and structured Settings
+    // (`design/redesign/sections/SECTIONS_SPEC.md` §14).
+    Container => "container",
+    Layers => "layers",
+    Disc3 => "disc-3",
+    Network => "network",
+    GalleryVerticalEnd => "gallery-vertical-end",
+    KeySquare => "key-square",
+    ServerCog => "server-cog",
+    Plug => "plug",
+    Unplug => "unplug",
 }
 
 /// Other names for the same icons.

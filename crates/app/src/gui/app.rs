@@ -27,14 +27,17 @@ use superbackup_core::model::Job;
 use super::appearance;
 use super::copy;
 use super::copy_appearance;
+use super::copy_sections as words;
 use super::daemon::{self, Bridge, Daemon, Incoming, Intent};
 use super::data::{Action, Data, Gate};
 use super::format;
 use super::icons::Icon;
 use super::modals::{self, Confirm, ConfirmAction, Modal};
-use super::nav::{Nav, Route, Section, SettingsSection};
+use super::nav::{Group, Nav, Route, Section, SettingsAnchor, SettingsSection};
 use super::screens;
+use super::sections;
 use super::shell;
+use super::sidebar;
 use super::theme::{self, radius, size, space, Tokens, Type};
 use super::toasts::{Toast, ToastKind, Toasts};
 use super::validation::OnboardingStep;
@@ -114,6 +117,20 @@ pub struct App {
     /// its paths (a test, the screenshot harness) has one that reads and
     /// writes nothing.
     pub look: appearance::Look,
+    /// What was found of Docker and WSL on this machine: what the optional
+    /// sidebar groups, the engine card and Settings › Containers & WSL are
+    /// drawn from. Nothing, until the daemon reports it — which is also what
+    /// keeps both groups hidden under `Auto`. The gallery and the tests fill
+    /// it from [`fixtures`](super::fixtures).
+    pub found: sections::Found,
+    /// What the shell remembers for this person: which sidebar groups are
+    /// folded, whether the sidebar is a strip, whether the optional groups
+    /// are shown, and the Containers & WSL choices. Kept in `window.json`
+    /// beside `appearance.json`, never in the machine-wide directory.
+    pub sections: sections::Store,
+    /// The sidebar's `Start Docker Desktop` was pressed. Starting an engine
+    /// is the daemon's to do; this is the request, waiting for it.
+    pub engine_start_requested: bool,
     tokens: Tokens,
     style_installed: bool,
     system_dark: bool,
@@ -156,6 +173,12 @@ impl App {
         // and the lock screen are drawn with no reply at all, and a window
         // that paints one frame in the wrong theme has flashed.
         self.look = appearance::Look::open(&paths);
+        // The same directory, for the same reason: a folded group is a
+        // property of this person's window, not of the machine's backups.
+        self.sections = match appearance::home_for(&paths) {
+            Some(home) => sections::Store::open_at(home),
+            None => sections::Store::unsaved(),
+        };
         self.paths = Some(paths);
         self
     }
@@ -188,6 +211,9 @@ impl App {
             paths: None,
             launch: Vec::new(),
             look,
+            found: sections::Found::default(),
+            sections: sections::Store::unsaved(),
+            engine_start_requested: false,
             tokens,
             style_installed: true,
             system_dark,
@@ -205,10 +231,34 @@ impl App {
         // long-lived tray session is stale by hours.
         let refresh_history =
             matches!(route, Route::Activity) && !matches!(self.nav.current(), Route::Activity);
+        // Going into a folded group unfolds it: the row that is now current
+        // must be on screen (`SECTIONS_SPEC.md` §2.6).
+        if let Some(group) = route.section().group() {
+            self.sections.prefs.set_folded(group, false);
+        }
         self.nav.go(route);
         if refresh_history {
             self.ask(Intent::History, Request::JobHistory { job: None, limit: 200 });
         }
+    }
+
+    /// Go to a settings card: open its category, and have the page scroll
+    /// the card into view and mark it once.
+    pub fn go_setting(&mut self, anchor: SettingsAnchor) {
+        self.screens.settings.reveal = Some(anchor);
+        self.screens.settings.reveal_shown = false;
+        self.screens.settings.reveal_probe = None;
+        self.screens.settings.reveal_tries = 0;
+        self.go(Route::Settings(anchor.section()));
+    }
+
+    /// Back and Forward, from the top bar and `Alt+Left` / `Alt+Right`.
+    pub fn go_back(&mut self) {
+        self.nav.back();
+    }
+
+    pub fn go_forward(&mut self) {
+        self.nav.forward();
     }
 
     pub fn route(&self) -> Route {
@@ -1694,6 +1744,7 @@ impl App {
 
         let t = self.tokens;
         let narrow = ctx.screen_rect().width() < size::BREAKPOINT;
+        let collapsed = self.sidebar_collapsed(ctx.screen_rect().width());
 
         // The shell: three regions on one fill, and no line between any of
         // them. egui draws a separator at a panel's edge unless told not to.
@@ -1706,7 +1757,7 @@ impl App {
                     .stroke(Stroke::NONE)
                     .inner_margin(egui::Margin::symmetric(14, 0)),
             )
-            .show(ctx, |ui| self.top_bar(ui));
+            .show(ctx, |ui| self.top_bar(ui, collapsed));
 
         egui::TopBottomPanel::bottom("sb-status")
             .exact_height(size::STATUS_STRIP)
@@ -1716,7 +1767,7 @@ impl App {
             ))
             .show(ctx, |ui| self.status_strip(ui));
 
-        let rail_width = if narrow { size::RAIL_COLLAPSED } else { size::RAIL };
+        let rail_width = if collapsed { size::RAIL_COLLAPSED } else { size::RAIL };
         egui::SidePanel::left("sb-rail")
             .exact_width(rail_width)
             .resizable(false)
@@ -1727,7 +1778,7 @@ impl App {
                     .stroke(Stroke::NONE)
                     .inner_margin(egui::Margin { left: 8, right: 8, top: 2, bottom: 8 }),
             )
-            .show(ctx, |ui| self.rail(ui, narrow));
+            .show(ctx, |ui| self.rail(ui, collapsed));
 
         // -- terminal dock: under the content, beside the rail.
         let terminal_fills = self.terminal.show(ctx, self.modal.is_none());
@@ -1786,6 +1837,8 @@ impl App {
 
         self.show_modal(ctx);
         self.appearance_dialogs(ctx);
+        // Once a frame, and a no-op unless a fold or a choice changed.
+        self.sections.persist();
         self.schedule_repaint(ctx);
     }
 
@@ -1798,198 +1851,52 @@ impl App {
     /// drawn beneath it without the application mark and without the window
     /// buttons, which the native caption already supplies. What it carries is
     /// the vault's state, which used to sit at the foot of the rail.
-    fn top_bar(&mut self, ui: &mut egui::Ui) {
+    fn top_bar(&mut self, ui: &mut egui::Ui, collapsed: bool) {
         let t = self.tokens;
+        let width = ui.ctx().screen_rect().width();
+        let (mut toggle, mut back, mut forward) = (false, false, false);
         ui.horizontal_centered(|ui| {
-            widgets::text(ui, copy::APP_NAME, Type::SmallStrong, t.text_primary);
+            ui.spacing_mut().item_spacing.x = 4.0;
+            // The word goes when the sidebar is a strip: there is 56px under
+            // it, and the title bar above already says it.
+            if !collapsed {
+                widgets::text(ui, copy::APP_NAME, Type::SmallStrong, t.text_primary);
+                ui.add_space(6.0);
+            }
+            let label = if collapsed { words::top::SIDEBAR_SHOW } else { words::top::SIDEBAR_HIDE };
+            toggle = widgets::icon_button_compact(ui, Icon::PanelLeft, label, true).clicked();
+            ui.add_space(4.0);
+            widgets::vertical_rule(ui, 16.0);
+            ui.add_space(4.0);
+            back = widgets::icon_button_compact(
+                ui,
+                Icon::ArrowLeft,
+                words::top::BACK,
+                self.nav.can_go_back(),
+            )
+            .clicked();
+            forward = widgets::icon_button_compact(
+                ui,
+                Icon::ArrowRight,
+                words::top::FORWARD,
+                self.nav.can_go_forward(),
+            )
+            .clicked();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                self.vault_chip(ui);
+                ui.spacing_mut().item_spacing.x = 6.0;
+                self.vault_chip(ui, collapsed);
+                self.terminal.top_toggle(ui);
             });
         });
-    }
-
-    fn rail(&mut self, ui: &mut egui::Ui, narrow: bool) {
-        let t = self.tokens;
-        ui.spacing_mut().item_spacing.y = 0.0;
-
-        // Machine identity: 46px, and nothing at all when collapsed, where
-        // there is no room to say it in.
-        if !narrow {
-            let (block, response) =
-                ui.allocate_exact_size(Vec2::new(ui.available_width(), 46.0), Sense::click());
-            let rect = block.shrink2(Vec2::new(8.0, 4.0));
-            let mut child = ui.new_child(
-                egui::UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Min)),
-            );
-            child.spacing_mut().item_spacing.y = 0.0;
-            // The hostname, not the editable label: this answers "which
-            // computer am I looking at", and a renamed label would otherwise
-            // hide it. The label is still shown when the two differ, since
-            // that is exactly when the distinction matters.
-            let hostname = self.data.machine_hostname();
-            let label = self.data.machine_label();
-            let primary =
-                if hostname.is_empty() { label.to_string() } else { hostname.to_string() };
-            widgets::elided(
-                &mut child,
-                &primary,
-                Type::BodyStrong,
-                t.text_primary,
-                rect.width(),
-                false,
-            );
-            // The slug repeats the machine name before its identifier, which is
-            // redundant under a line already showing the name. Show the
-            // identifier itself, and the label alongside when it has been
-            // changed.
-            let id = self.data.machine_slug();
-            let compact = id.rsplit('-').next().unwrap_or(id);
-            let secondary = if !label.is_empty() && !label.eq_ignore_ascii_case(&primary) {
-                format!("{label} · {compact}")
-            } else {
-                compact.to_string()
-            };
-            widgets::elided(
-                &mut child,
-                &secondary,
-                Type::MonoSmall,
-                t.text_muted,
-                rect.width(),
-                false,
-            );
-            let response = response.on_hover_text(format!("{primary} · {id}"));
-            if response.clicked() {
-                self.go(Route::Settings(SettingsSection::General));
-            }
+        if toggle {
+            self.toggle_sidebar(width);
         }
-        ui.add_space(space::XS);
-
-        let current = self.nav.current().section();
-        let mut go: Option<Route> = None;
-        // Rows are 2px apart.
-        const ROW_GAP: f32 = 2.0;
-        for (index, section) in Section::ALL.iter().enumerate() {
-            if section.gap_before() {
-                // Everything from here on is pinned to the foot of the
-                // sidebar: the space between is whatever is left once the
-                // remaining rows have been accounted for.
-                let rest = (Section::ALL.len() - index) as f32;
-                let needed = rest * size::RAIL_ITEM_H + (rest - 1.0) * ROW_GAP;
-                ui.add_space((ui.available_height() - needed).max(space::L));
-            } else if index > 0 {
-                ui.add_space(ROW_GAP);
-            }
-            let selected = *section == current;
-            let attention = self.section_needs_attention(*section);
-            if self.rail_item(ui, *section, selected, attention, narrow, index) {
-                go = Some(section.route());
-            }
-            if section.gap_before() {
-                // Compensate for the row gap the next row will not add.
-                ui.add_space(ROW_GAP);
-            }
+        if back {
+            self.go_back();
         }
-
-        if let Some(route) = go {
-            self.go(route);
+        if forward {
+            self.go_forward();
         }
-    }
-
-    fn section_needs_attention(&self, section: Section) -> bool {
-        match section {
-            Section::Destinations => {
-                self.data.destinations.iter().any(|d| self.screens.destinations.failed_probe(d.id))
-            }
-            Section::Activity => self
-                .data
-                .events
-                .iter()
-                .any(|e| e.severity == superbackup_core::state::Severity::Error),
-            _ => false,
-        }
-    }
-
-    fn rail_item(
-        &self,
-        ui: &mut egui::Ui,
-        section: Section,
-        selected: bool,
-        attention: bool,
-        narrow: bool,
-        index: usize,
-    ) -> bool {
-        let t = self.tokens;
-        let (rect, response) = ui.allocate_exact_size(
-            Vec2::new(ui.available_width(), size::RAIL_ITEM_H),
-            Sense::click(),
-        );
-        if ui.is_rect_visible(rect) {
-            // Selected is a filled row and nothing else: the 3px bar that
-            // used to run down its left edge is gone, and the accent moved
-            // into the icon.
-            let hovered = response.hovered();
-            if selected {
-                ui.painter().rect_filled(rect, radius::CONTROL, t.rail_selected_bg);
-            } else if hovered {
-                ui.painter().rect_filled(
-                    rect,
-                    radius::CONTROL,
-                    theme::lerp(t.bg_rail, t.text_primary, 0.05),
-                );
-            }
-            if response.has_focus() {
-                widgets::focus_ring(ui, rect.shrink(2.0), radius::CONTROL);
-            }
-            let label_colour = if selected || hovered { t.text_primary } else { t.text_secondary };
-            let icon_colour = if selected {
-                t.rail_selected_marker
-            } else if hovered {
-                t.text_secondary
-            } else {
-                t.text_muted
-            };
-            let icon_x = if narrow { rect.center().x - 8.0 } else { rect.left() + 8.0 };
-            section.icon().paint(
-                ui.painter(),
-                Rect::from_min_size(
-                    egui::Pos2::new(icon_x, rect.center().y - 8.0),
-                    Vec2::splat(16.0),
-                ),
-                icon_colour,
-            );
-            if !narrow {
-                let style = if selected { Type::BodyStrong } else { Type::Body };
-                let g = widgets::galley(ui, section.title(), style, label_colour);
-                let h = g.size().y;
-                ui.painter().galley(
-                    egui::Pos2::new(rect.left() + 8.0 + 16.0 + 10.0, rect.center().y - h / 2.0),
-                    g,
-                    label_colour,
-                );
-            }
-            if attention {
-                // Collapsed, the dot rides the icon's corner; there is no
-                // right-hand end of a label for it to sit at.
-                let at = if narrow {
-                    egui::Pos2::new(rect.center().x + 9.0, rect.center().y - 8.0)
-                } else {
-                    egui::Pos2::new(rect.right() - 11.0, rect.center().y)
-                };
-                ui.painter().circle_filled(at, 3.0, t.danger.mark);
-            }
-        }
-        let label = if attention {
-            copy::a11y_rail_attention(section.title())
-        } else if selected {
-            copy::a11y_rail_selected(section.title(), index + 1, Section::ALL.len())
-        } else {
-            copy::a11y_rail_item(section.title(), index + 1, Section::ALL.len())
-        };
-        response.widget_info(|| {
-            egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, &label)
-        });
-        let response = if narrow { response.on_hover_text(section.title()) } else { response };
-        response.clicked()
     }
 
     /// The vault's state, at the right of the top bar: an icon and one line.
@@ -1999,7 +1906,7 @@ impl App {
     /// It was a two-line badge at the foot of the rail. One line is enough —
     /// "Unlocked · locks in 30 min" — and the rail's last 60 pixels now belong
     /// to navigation.
-    fn vault_chip(&mut self, ui: &mut egui::Ui) {
+    fn vault_chip(&mut self, ui: &mut egui::Ui, short: bool) {
         let t = self.tokens;
         let unlocked = self.data.unlocked();
         const H: f32 = 26.0;
@@ -2010,6 +1917,8 @@ impl App {
         let line = if unlocked {
             match self.data.settings.auto_lock_minutes {
                 0 => copy::vault::UNLOCKED.to_string(),
+                // A narrow top bar says only that it is open.
+                _ if short => copy::vault::UNLOCKED.to_string(),
                 minutes => {
                     // "Locks in 30 min" is a sentence on its own; after the
                     // dot it is the rest of one.
@@ -2282,46 +2191,53 @@ impl App {
             let colour = if running { t.success.mark } else { t.danger.mark };
             let label = if running { "Daemon running" } else { "Daemon not running" };
             widgets::status_dot(ui, colour, label, 6.0);
+            // Uptime, and superbackup's own version: the version left the
+            // bar to make room for the engines, and this is where it went
+            // (it is also on Settings › About).
             let uptime = self
                 .data
                 .snapshot
                 .as_ref()
                 .map(|s| format!("Running for {}", format::duration(s.uptime_seconds as i64)))
                 .unwrap_or_else(|| copy::state::UNKNOWN.to_string());
+            let about = format!("{uptime}\nsuperbackup {}", crate::build::long());
             if widgets::text(ui, label, Type::Small, t.text_muted)
-                .on_hover_text(uptime)
+                .on_hover_text(about)
                 .interact(Sense::click())
                 .clicked()
             {
                 go = Some(Route::Settings(SettingsSection::Advanced));
             }
 
-            widgets::vertical_rule(ui, 12.0);
-            let service = match &self.data.service {
-                Some(s) if s.installed && s.running => copy::set::SERVICE_INSTALLED_RUNNING,
-                Some(s) if s.installed => copy::set::SERVICE_INSTALLED_STOPPED,
-                _ => copy::set::SERVICE_NOT_INSTALLED,
-            };
-            widgets::text(ui, service, Type::Small, t.text_muted);
-
-            // superbackup's own version, next to Kopia's. Showing only Kopia's
-            // is what made "0.23.1" look like this application's version.
-            widgets::vertical_rule(ui, 12.0);
-            let build = crate::build::short();
-            let colour = if crate::build::is_dirty() { t.warning.mark } else { t.text_muted };
-            if widgets::text(ui, format!("superbackup {build}"), Type::Small, colour)
-                .on_hover_text(crate::build::long())
-                .clicked()
-            {
-                go = Some(Route::About);
+            // What a narrow window gives up, in the order the specification
+            // gives: the service first, then Kopia, then WSL.
+            let width = ui.ctx().screen_rect().width();
+            if width >= size::RAIL_BREAKPOINT {
+                widgets::vertical_rule(ui, 12.0);
+                let service = match &self.data.service {
+                    Some(s) if s.installed && s.running => copy::set::SERVICE_INSTALLED_RUNNING,
+                    Some(s) if s.installed => copy::set::SERVICE_INSTALLED_STOPPED,
+                    _ => copy::set::SERVICE_NOT_INSTALLED,
+                };
+                if widgets::text(ui, service, Type::Small, t.text_muted)
+                    .interact(Sense::click())
+                    .clicked()
+                {
+                    go = Some(Route::Settings(SettingsSection::Service));
+                }
             }
 
-            widgets::vertical_rule(ui, 12.0);
             match self.data.snapshot.as_ref().and_then(|s| s.kopia_version.clone()) {
                 Some(version) => {
-                    widgets::text(ui, format!("Kopia {version}"), Type::Small, t.text_muted);
+                    if width >= size::BREAKPOINT {
+                        widgets::vertical_rule(ui, 12.0);
+                        widgets::text(ui, format!("Kopia {version}"), Type::Small, t.text_muted);
+                    }
                 }
+                // A missing engine is a warning, and is never the thing a
+                // narrow window drops.
                 None => {
+                    widgets::vertical_rule(ui, 12.0);
                     if widgets::text(ui, "Kopia not found", Type::Small, t.warning.mark)
                         .interact(Sense::click())
                         .clicked()
@@ -2329,6 +2245,10 @@ impl App {
                         go = Some(Route::Settings(SettingsSection::Kopia));
                     }
                 }
+            }
+
+            if let Some(route) = sidebar::status_segments(self, ui, width >= 960.0) {
+                go = Some(route);
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2396,11 +2316,18 @@ impl App {
             Route::Jobs => self.show_jobs(ui),
             Route::JobDetail(id) => self.show_job_detail(ui, id),
             Route::JobEditor(id) => self.show_job_editor(ui, id),
-            Route::Destinations => self.show_destinations(ui),
+            // One screen with two tabs; the second was a sidebar row.
+            Route::Destinations => {
+                self.destination_tabs(ui, 0);
+                self.show_destinations(ui)
+            }
             Route::DestinationEditor(id) => self.show_destination_editor(ui, Some(id)),
             Route::NewDestination => self.show_destination_editor(ui, None),
             Route::GoogleSetup => self.show_google_setup(ui),
-            Route::Providers => self.show_providers(ui),
+            Route::Providers => {
+                self.destination_tabs(ui, 1);
+                self.show_providers(ui)
+            }
             Route::ProviderEditor(id) => self.show_provider_editor(ui, Some(id)),
             Route::NewProvider => self.show_provider_editor(ui, None),
             Route::Git => self.show_git(ui),
@@ -2411,7 +2338,8 @@ impl App {
             Route::Preview(id) => self.show_preview(ui, id),
             Route::Settings(section) => self.show_settings(ui, section),
             Route::ThemeEditor => self.show_theme_editor(ui),
-            Route::About => self.show_about(ui),
+            Route::Containers(page) => self.show_containers(ui, page),
+            Route::Wsl(page) => self.show_wsl(ui, page),
         }
     }
 
@@ -2427,10 +2355,11 @@ impl App {
             Route::Credentials => self.credentials_actions(ui),
             Route::Activity => self.activity_actions(ui),
             Route::Restore => self.restore_actions(ui),
-            Route::Settings(SettingsSection::Appearance) => {
+            // Every settings page: there is no Save anywhere in Settings.
+            Route::Settings(_) => {
                 widgets::text(
                     ui,
-                    copy_appearance::APPLIES_IMMEDIATELY,
+                    words::settings::APPLIES_IMMEDIATELY,
                     Type::Small,
                     self.tokens.text_muted,
                 );
@@ -2451,15 +2380,20 @@ impl App {
         let mut lock = false;
         let mut new_job = false;
         let mut run = false;
+        let mut sidebar = false;
+        let (mut back, mut forward) = (false, false);
         ctx.input(|i| {
             let cmd = i.modifiers.command;
             if cmd {
-                for section in Section::ALL {
+                for section in Section::all() {
                     if let Some(key) = section.shortcut() {
                         if i.key_pressed(key) {
                             go = Some(section.route());
                         }
                     }
+                }
+                if i.key_pressed(egui::Key::B) {
+                    sidebar = true;
                 }
                 if i.key_pressed(egui::Key::N) {
                     new_job = true;
@@ -2477,9 +2411,39 @@ impl App {
             if i.key_pressed(egui::Key::F5) {
                 refresh = true;
             }
+            if i.modifiers.alt && !cmd {
+                back = i.key_pressed(egui::Key::ArrowLeft);
+                forward = i.key_pressed(egui::Key::ArrowRight);
+            }
         });
         if let Some(route) = go {
-            self.go(route);
+            // A shortcut to a group that is hidden goes to the setting that
+            // would show it, rather than to a screen with no row lit.
+            let shown = |group| {
+                sections::group_shown(
+                    group,
+                    &self.sections.prefs,
+                    &self.found,
+                    sections::WSL_PLATFORM,
+                )
+            };
+            match route {
+                Route::Containers(_) if !shown(Group::Containers) => {
+                    self.go_setting(SettingsAnchor::ShowContainers)
+                }
+                Route::Wsl(_) if !sections::WSL_PLATFORM => {}
+                Route::Wsl(_) if !shown(Group::Wsl) => self.go_setting(SettingsAnchor::ShowWsl),
+                route => self.go(route),
+            }
+        }
+        if sidebar {
+            self.toggle_sidebar(ctx.screen_rect().width());
+        }
+        if back && self.nav.can_go_back() {
+            self.go_back();
+        }
+        if forward {
+            self.go_forward();
         }
         if refresh {
             self.refresh();

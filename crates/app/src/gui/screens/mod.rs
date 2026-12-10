@@ -12,6 +12,7 @@ pub mod credentials;
 pub mod dashboard;
 pub mod destination_editor;
 pub mod destinations;
+pub mod engines;
 pub mod git;
 pub mod google_setup;
 pub mod job_detail;
@@ -25,6 +26,7 @@ pub mod providers;
 pub mod restore;
 pub mod run_detail;
 pub mod settings;
+pub mod settings_integrations;
 pub mod wizard;
 
 /// Every screen's state, owned by the app.

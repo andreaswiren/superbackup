@@ -1,9 +1,21 @@
-//! `S-1` … `S-9`, and Appearance. Two panes: a 184px section list on the left,
-//! the section on the right. Everything applies immediately and is saved on
-//! change, which is why this screen uses toggles rather than checkboxes.
+//! Settings: a 196px sub-navigation of twelve categories in four groups, and
+//! beside it the chosen category as a title, one sentence and cards
+//! (`SECTIONS_SPEC.md` §10). Everything applies immediately and is saved on
+//! change, which is why this screen has switches and no Save.
 //!
-//! Appearance is the one section that is not here: it lives in
-//! [`appearance`](super::appearance) with the theme editor it opens.
+//! Some categories live elsewhere: Appearance in
+//! [`appearance`](super::appearance) with the theme editor it opens, Updates
+//! and About in [`about`](super::about), and the two Integrations pages in
+//! [`settings_integrations`](super::settings_integrations).
+//!
+//! # Where the old pages went
+//!
+//! Ten pages became twelve, and three of the ten are now cards: Scheduling is
+//! on General, Remote configuration and Reset are on Advanced. The service
+//! rows left General for a page of their own. A link to one of those cards
+//! goes through [`App::go_setting`], which opens the category, scrolls the
+//! card into view and draws its border in the accent until something else is
+//! clicked.
 
 use egui::{Align, Layout, Sense, Ui, Vec2};
 
@@ -15,14 +27,16 @@ use superbackup_core::ipc::protocol::{
 use superbackup_core::model::{BandwidthWindow, LogLevel, UpdatePolicy};
 
 use crate::gui::app::App;
+use crate::gui::components::{self, SettingsCard, Subnav, SubnavItem};
 use crate::gui::copy;
+use crate::gui::copy_sections as words;
 use crate::gui::daemon::Intent;
 use crate::gui::data::Action;
 use crate::gui::format;
 use crate::gui::icons::Icon;
 use crate::gui::modals::{self, Modal};
-use crate::gui::nav::{Route, SettingsSection};
-use crate::gui::theme::{self, radius, size, space, Type};
+use crate::gui::nav::{Route, SettingsAnchor, SettingsSection};
+use crate::gui::theme::{self, radius, space, Type};
 use crate::gui::widgets::{self, Button, StepState};
 
 /// How long to keep looking for the elevated install's note.
@@ -31,6 +45,9 @@ use crate::gui::widgets::{self, Button, StepState};
 /// window and read it, and short enough that a declined prompt — which leaves
 /// no note — stops being watched for in the same sitting.
 const ELEVATION_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// How stale the count of vault backups may get while its page is open.
+const VAULT_BACKUPS_RECOUNT: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Default)]
 pub struct State {
@@ -67,6 +84,32 @@ pub struct State {
     /// exactly what it did. `None` means "not being edited"; the field then
     /// shows what the daemon reports.
     pub machine_label: Option<String>,
+    /// The card a link came for: scrolled into view, and its border drawn in
+    /// the accent until something else is clicked or another category opened.
+    pub reveal: Option<SettingsAnchor>,
+    /// That card has been drawn once, so it has been scrolled to and the next
+    /// click anywhere ends the marking.
+    pub reveal_shown: bool,
+    /// Where the page has to be scrolled to for that card to be at the top:
+    /// found on the frame the card is first drawn, applied on the next.
+    pub reveal_to: Option<f32>,
+    /// The top of the page's content on screen this frame, which is what a
+    /// card's position is measured from.
+    pub content_top: f32,
+    /// The page's own rectangle this frame.
+    pub page_rect: Option<egui::Rect>,
+    /// Where the card was on the frame before, and in what page: the scroll
+    /// waits for two frames that agree, so a first frame laid out at the
+    /// wrong size does not decide where the page ends up.
+    pub reveal_probe: Option<(egui::Rect, f32)>,
+    pub reveal_tries: u8,
+    /// For the gallery: passkeys to list, as name and date, in place of the
+    /// ones enrolled on the machine the gallery happens to be drawn on.
+    pub passkeys_preview: Option<Vec<(String, String)>>,
+    /// How many vault backups there were when the folder was last counted.
+    pub vault_backups: Option<(usize, std::time::Instant)>,
+    /// Why the last staging folder that was chosen was refused.
+    pub staging_refused: Option<&'static str>,
 }
 
 impl State {
@@ -92,561 +135,577 @@ impl State {
     }
 }
 
+// ---------------------------------------------------------------------------
+// What the pages are built from
+// ---------------------------------------------------------------------------
+
+/// The space between two cards.
+pub(crate) fn card_gap(ui: &mut Ui) {
+    ui.add_space(12.0);
+}
+
+/// A setting that is a switch. Returns whether it was flipped this frame.
+pub(crate) fn switch_row(
+    ui: &mut Ui,
+    label: &str,
+    description: Option<&str>,
+    on: &mut bool,
+    enabled: bool,
+) -> bool {
+    components::settings_row_enabled(ui, label, description, enabled, |ui| {
+        components::switch(ui, on, enabled, label).clicked()
+    })
+}
+
+/// A row that states a fact rather than offering a choice.
+pub(crate) fn fact_row(ui: &mut Ui, label: &str, value: &str, mono: bool) {
+    let t = theme::tokens(ui.ctx());
+    components::settings_row(ui, label, None, |ui| {
+        let ty = if mono { Type::MonoSmall } else { Type::Body };
+        widgets::text(ui, value, ty, t.text_secondary);
+    });
+}
+
+/// A paragraph inside a card, as wide as the card allows and no wider than
+/// reads well.
+pub(crate) fn card_note(ui: &mut Ui, text: &str, colour: egui::Color32) {
+    let width = ui.available_width().min(680.0);
+    widgets::paragraph_at(ui, text, Type::Small, colour, width);
+}
+
 impl App {
     pub(crate) fn show_settings(&mut self, ui: &mut Ui, section: SettingsSection) {
         let t = theme::tokens(ui.ctx());
+
+        // A marked card stays marked until the next click, or until another
+        // category is opened.
+        if let Some(anchor) = self.screens.settings.reveal {
+            let clicked =
+                self.screens.settings.reveal_shown && ui.input(|i| i.pointer.any_pressed());
+            if anchor.section() != section || clicked {
+                self.screens.settings.reveal = None;
+                self.screens.settings.reveal_shown = false;
+                self.screens.settings.reveal_to = None;
+                self.screens.settings.reveal_probe = None;
+                self.screens.settings.reveal_tries = 0;
+            }
+        }
+
+        self.screens.settings.page_rect = Some(ui.max_rect());
+        let mut nav = Subnav::new("settings");
+        let mut group = None;
+        for candidate in SettingsSection::ALL {
+            if group != Some(candidate.group()) {
+                group = Some(candidate.group());
+                nav = nav.group(candidate.group().title());
+            }
+            nav = nav.item(SubnavItem::new(candidate.title()).icon(candidate.icon()));
+        }
+        let selected = SettingsSection::ALL.iter().position(|s| *s == section).unwrap_or(0);
         let mut go: Option<SettingsSection> = None;
 
         ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(
-                Vec2::new(size::SETTINGS_NAV_W, ui.available_height()),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    for candidate in SettingsSection::ALL {
-                        let selected = candidate == section;
-                        // Rows as in the sidebar; the selected one is filled
-                        // with the card colour, since this column sits on the
-                        // panel and not on the shell.
-                        let (rect, response) = ui.allocate_exact_size(
-                            Vec2::new(ui.available_width(), size::RAIL_ITEM_H),
-                            Sense::click(),
-                        );
-                        if selected {
-                            ui.painter().rect_filled(rect, radius::CONTROL, t.bg_surface);
-                        } else if response.hovered() {
-                            ui.painter().rect_filled(
-                                rect,
-                                radius::CONTROL,
-                                theme::lerp(t.bg_canvas, t.text_primary, 0.05),
-                            );
-                        }
-                        if response.has_focus() {
-                            widgets::focus_ring(ui, rect.shrink(2.0), radius::CONTROL);
-                        }
-                        let colour = if selected { t.text_primary } else { t.text_secondary };
-                        let style = if selected { Type::BodyStrong } else { Type::Body };
-                        let g = widgets::galley(ui, candidate.title(), style, colour);
-                        let h = g.size().y;
-                        ui.painter().galley(
-                            egui::Pos2::new(rect.left() + 12.0, rect.center().y - h / 2.0),
-                            g,
-                            colour,
-                        );
-                        response.widget_info(|| {
-                            egui::WidgetInfo::selected(
-                                egui::WidgetType::SelectableLabel,
-                                true,
-                                selected,
-                                candidate.title(),
-                            )
-                        });
-                        if response.clicked() {
-                            go = Some(candidate);
-                        }
-                    }
-                },
-            );
-            ui.add_space(space::H3);
-            widgets::vertical_rule(ui, ui.available_height());
-            ui.add_space(space::H3);
+            // The column and the page are placed by hand; what is inside the
+            // page gets the ordinary gap back.
+            let gap = ui.spacing().item_spacing.x;
+            ui.spacing_mut().item_spacing.x = 0.0;
+            if let Some(index) = nav.show(ui, selected) {
+                go = SettingsSection::ALL.get(index).copied();
+            }
+            ui.add_space(space::XL);
             ui.vertical(|ui| {
-                widgets::scroll_area(ui, ("settings", section), |ui| {
+                // `widgets::scroll_area`, with a place to be told to start at.
+                let mut page = egui::ScrollArea::vertical()
+                    .id_salt(("settings", section))
+                    .auto_shrink([false, false]);
+                if let Some(offset) = self.screens.settings.reveal_to.take() {
+                    page = page.vertical_scroll_offset(offset);
+                }
+                page.show(ui, |ui| {
+                    let width = (ui.available_width() - widgets::SCROLL_RESERVE).max(120.0);
+                    ui.set_max_width(width);
+                    self.screens.settings.content_top = ui.cursor().top();
+                    ui.spacing_mut().item_spacing = egui::vec2(gap, 0.0);
+                    ui.add_space(6.0);
+                    widgets::text(ui, section.title(), Type::H2, t.text_primary);
+                    ui.add_space(2.0);
+                    let lead_w = ui.available_width().min(720.0);
+                    widgets::paragraph_at(
+                        ui,
+                        section.lead(),
+                        Type::Small,
+                        t.text_secondary,
+                        lead_w,
+                    );
+                    ui.add_space(14.0);
                     match section {
                         SettingsSection::General => self.settings_general(ui),
                         SettingsSection::Appearance => self.settings_appearance(ui),
-                        SettingsSection::Scheduling => self.settings_scheduling(ui),
-                        SettingsSection::Bandwidth => self.settings_bandwidth(ui),
                         SettingsSection::Notifications => self.settings_notifications(ui),
+                        SettingsSection::Updates => self.settings_updates(ui),
                         SettingsSection::Security => self.settings_security(ui),
+                        SettingsSection::Bandwidth => self.settings_bandwidth(ui),
                         SettingsSection::Kopia => self.settings_kopia(ui),
-                        SettingsSection::Remote => self.settings_remote(ui),
+                        SettingsSection::Containers => self.settings_containers(ui),
+                        SettingsSection::Terminal => self.settings_terminal(ui),
+                        SettingsSection::Service => self.settings_service(ui),
                         SettingsSection::Advanced => self.settings_advanced(ui),
-                        SettingsSection::Reset => self.settings_reset(ui),
+                        SettingsSection::About => self.settings_about(ui),
                     }
                     ui.add_space(space::H2);
                 });
             });
         });
 
+        // A category is a tab inside Settings, not a step in the history:
+        // Back leaves Settings rather than walking through every page read.
         if let Some(section) = go {
-            self.go(Route::Settings(section));
+            self.nav.replace(Route::Settings(section));
         }
     }
+
+    /// Whether `anchor` is the card a link came for.
+    pub(crate) fn revealing(&self, anchor: SettingsAnchor) -> bool {
+        self.screens.settings.reveal == Some(anchor)
+    }
+
+    /// Bring the marked card into view, the first frame it is drawn.
+    ///
+    /// The page is told where to be on its next frame rather than asked to
+    /// scroll there: the toolkit's own "scroll to this" is dropped when a
+    /// sideways-scrolling block is drawn later in the same frame, as the
+    /// command lines on Advanced are, and it slides, which is an animation
+    /// that has to end. The mark already says where to look.
+    pub(crate) fn revealed(&mut self, card: &egui::Response) {
+        let state = &mut self.screens.settings;
+        if state.reveal_shown {
+            return;
+        }
+        let Some(page) = state.page_rect else {
+            return;
+        };
+        // Measured from the top of the content, so it does not depend on
+        // where the page happens to be scrolled to.
+        let at = card.rect.top() - state.content_top;
+        let settled =
+            state.reveal_probe.is_some_and(|(rect, y)| rect == page && (y - at).abs() < 0.5);
+        state.reveal_tries = state.reveal_tries.saturating_add(1);
+        // Bounded: a page that never holds still is scrolled anyway.
+        if settled || state.reveal_tries > 8 {
+            state.reveal_to = Some((at - space::M).max(0.0));
+            state.reveal_shown = true;
+            state.reveal_probe = None;
+            state.reveal_tries = 0;
+        } else {
+            state.reveal_probe = Some((page, at));
+        }
+        card.ctx.request_repaint();
+    }
+
+    // -- General ------------------------------------------------------------
 
     fn settings_general(&mut self, ui: &mut Ui) {
         let t = theme::tokens(ui.ctx());
         let mut changed = false;
-        // The elevated install answers in its own time, in another process, so
-        // the frame is what notices rather than the button.
-        self.poll_service_install(ui.ctx());
+
+        // This computer.
         let current = self.data.machine_label().to_string();
         // Start from what the daemon reports, then keep the user's edit until
         // it is saved or abandoned.
         let mut label =
             self.screens.settings.machine_label.clone().unwrap_or_else(|| current.clone());
-        let response = widgets::Field::new()
-            .label(copy::set::MACHINE_LABEL)
-            .char_limit(64)
-            .show(ui, &mut label);
-        if response.changed() {
-            self.screens.settings.machine_label = Some(label.clone());
-        }
-
-        let trimmed = label.trim().to_string();
-        let dirty = self.screens.settings.machine_label.is_some() && trimmed != current;
-        if dirty {
-            ui.add_space(space::S);
-            ui.horizontal(|ui| {
-                let valid = !trimmed.is_empty();
-                let mut save = Button::primary(copy::action::SAVE_CHANGES).enabled(valid);
-                if !valid {
-                    save = save.disabled_because(copy::set::MACHINE_LABEL_EMPTY);
+        SettingsCard::new(Icon::Monitor, words::settings::CARD_MACHINE).show(ui, |ui| {
+            components::settings_block(ui, |ui| {
+                let response = widgets::Field::new()
+                    .label(copy::set::MACHINE_LABEL)
+                    .char_limit(64)
+                    .show(ui, &mut label);
+                if response.changed() {
+                    self.screens.settings.machine_label = Some(label.clone());
                 }
-                if save.show(ui).clicked() {
-                    self.ask(
-                        Intent::RenameMachine(trimmed.clone()),
-                        Request::MachineRename { label: trimmed.clone() },
-                    );
-                    self.screens.settings.machine_label = None;
+                let trimmed = label.trim().to_string();
+                let dirty = self.screens.settings.machine_label.is_some() && trimmed != current;
+                if dirty {
+                    ui.add_space(space::S);
+                    ui.horizontal(|ui| {
+                        let valid = !trimmed.is_empty();
+                        let mut save = Button::primary(copy::action::SAVE_CHANGES).enabled(valid);
+                        if !valid {
+                            save = save.disabled_because(copy::set::MACHINE_LABEL_EMPTY);
+                        }
+                        if save.show(ui).clicked() {
+                            self.ask(
+                                Intent::RenameMachine(trimmed.clone()),
+                                Request::MachineRename { label: trimmed.clone() },
+                            );
+                            self.screens.settings.machine_label = None;
+                        }
+                        if Button::ghost(copy::action::CANCEL).show(ui).clicked() {
+                            self.screens.settings.machine_label = None;
+                        }
+                    });
                 }
-                if Button::ghost(copy::action::CANCEL).show(ui).clicked() {
-                    self.screens.settings.machine_label = None;
-                }
+                ui.add_space(space::S);
+                widgets::text(
+                    ui,
+                    copy::set_machine_slug(self.data.machine_slug()),
+                    Type::MonoSmall,
+                    t.text_muted,
+                );
+                card_note(ui, copy::set::MACHINE_SLUG_NOTE, t.text_muted);
             });
-        }
-        ui.add_space(space::S);
-        widgets::text(
-            ui,
-            copy::set_machine_slug(self.data.machine_slug()),
-            Type::MonoSmall,
-            t.text_muted,
-        );
-        ui.add_space(space::XS);
-        widgets::paragraph_at(ui, copy::set::MACHINE_SLUG_NOTE, Type::Small, t.text_muted, 560.0);
+            if let Some(version) = &self.data.version {
+                fact_row(ui, copy::set::OS, &version.target_os.to_string(), false);
+                fact_row(ui, copy::set::ARCH, &version.target_arch, false);
+            }
+            // The Light / Dark / System control that used to be here is the
+            // Mode card of Settings › Appearance now.
+            let version = self.data.version.as_ref().map(|v| v.version.clone()).unwrap_or_default();
+            fact_row(ui, words::settings::VERSION, &version, true);
+        });
 
-        widgets::form_group(ui, "This machine", None);
-        if let Some(version) = &self.data.version {
-            widgets::kv(ui, copy::set::OS, &version.target_os.to_string(), false);
-            widgets::kv(ui, copy::set::ARCH, &version.target_arch, false);
-        }
-        widgets::kv(
-            ui,
-            "superbackup",
-            &self.data.version.as_ref().map(|v| v.version.clone()).unwrap_or_default(),
-            false,
-        );
-
-        // The Light / Dark / System control that used to be here is the Mode
-        // card of Settings → Appearance now, with the themes it chooses
-        // between.
-
-        widgets::form_group(ui, "At each destination", None);
-        let mut manifest = self.data.settings.write_machine_manifest;
-        if widgets::toggle(
-            ui,
-            &mut manifest,
-            copy::machines::SETTING,
-            Some(copy::machines::SETTING_BODY),
-            true,
-        )
-        .clicked()
-        {
-            self.data.settings.write_machine_manifest = manifest;
-            changed = true;
-        }
-        ui.add_space(space::S);
-        // Stated next to the control rather than discovered later: object
-        // storage genuinely cannot hold this file, and a setting that silently
-        // does nothing for half a user's destinations is worse than one that
-        // says so.
-        widgets::paragraph_at(ui, copy::machines::SETTING_S3, Type::Small, t.text_muted, 560.0);
-
-        widgets::form_group(ui, "Starting up", None);
-        let mut autostart = self.data.settings.start_at_login;
-        if widgets::toggle(
-            ui,
-            &mut autostart,
-            copy::set::AUTOSTART,
-            Some(copy::set::AUTOSTART_BODY),
-            true,
-        )
-        .clicked()
-        {
-            self.data.settings.start_at_login = autostart;
-            changed = true;
-        }
-        ui.horizontal(|ui| {
-            ui.add_space(28.0);
+        // Starting up.
+        card_gap(ui);
+        SettingsCard::new(Icon::Power, words::settings::CARD_STARTUP).show(ui, |ui| {
+            let mut autostart = self.data.settings.start_at_login;
+            if switch_row(
+                ui,
+                copy::set::AUTOSTART,
+                Some(copy::set::AUTOSTART_BODY),
+                &mut autostart,
+                true,
+            ) {
+                self.data.settings.start_at_login = autostart;
+                changed = true;
+            }
             let mut minimised = self.data.settings.start_minimised;
-            if widgets::toggle(ui, &mut minimised, copy::set::START_MINIMISED, None, autostart)
-                .clicked()
-            {
+            if switch_row(ui, copy::set::START_MINIMISED, None, &mut minimised, autostart) {
                 self.data.settings.start_minimised = minimised;
+                changed = true;
+            }
+            let mut parallel = self.data.settings.max_parallel_jobs;
+            components::settings_row(
+                ui,
+                copy::set::PARALLEL,
+                Some(copy::set::PARALLEL_BODY),
+                |ui| {
+                    widgets::number(ui, &mut parallel, 1..=8, "", true, copy::set::PARALLEL);
+                },
+            );
+            if parallel != self.data.settings.max_parallel_jobs {
+                self.data.settings.max_parallel_jobs = parallel;
                 changed = true;
             }
         });
 
-        // A section of its own, because it is a different thing rather than a
-        // better version of the one above.
-        //
-        // It was presented as the upgrade path for a person's own backups,
-        // which it cannot be: a service logs on as the computer, so it cannot
-        // read a user profile, a OneDrive folder or a mapped drive — the places
-        // a person's files are. Offered that way it installs, starts, and backs
-        // up nothing, with a toggle in Settings saying it is running.
-        ui.add_space(space::XL);
-        widgets::form_group(ui, copy::set::SERVICE_GROUP, None);
-        widgets::paragraph_at(ui, copy::set::SERVICE_PURPOSE, Type::Small, t.text_muted, 560.0);
-        ui.add_space(space::M);
-
-        let capabilities = superbackup_core::platform::capabilities();
-        let mut service = self.data.settings.run_as_service;
-        let service_reason = if capabilities.system_service {
-            None
-        } else {
-            Some("This platform has no machine-wide service.")
-        };
-        match service_reason {
-            Some(reason) => {
-                ui.add_enabled_ui(false, |ui| {
-                    widgets::toggle(ui, &mut service, copy::set::SERVICE, Some(reason), false);
-                });
+        // At each destination.
+        card_gap(ui);
+        SettingsCard::new(Icon::HardDrive, words::settings::CARD_MANIFEST).show(ui, |ui| {
+            let mut manifest = self.data.settings.write_machine_manifest;
+            if switch_row(
+                ui,
+                copy::machines::SETTING,
+                Some(copy::machines::SETTING_BODY),
+                &mut manifest,
+                true,
+            ) {
+                self.data.settings.write_machine_manifest = manifest;
+                changed = true;
             }
-            None => {
-                if widgets::toggle(
-                    ui,
-                    &mut service,
-                    copy::set::SERVICE,
-                    Some(copy::set::SERVICE_BLIND),
-                    true,
-                )
-                .clicked()
-                {
-                    self.data.settings.run_as_service = service;
-                    changed = true;
-                }
-            }
-        }
-        ui.add_space(space::M);
-        let mut install = false;
-        let mut open_machine_setup = false;
-        let mut open_account_dialog = false;
-        let status = match &self.data.service {
-            Some(s) if s.installed && s.running => copy::set::SERVICE_INSTALLED_RUNNING,
-            Some(s) if s.installed => copy::set::SERVICE_INSTALLED_STOPPED,
-            _ => copy::set::SERVICE_NOT_INSTALLED,
-        };
-        ui.horizontal(|ui| {
-            widgets::text(ui, status, Type::Small, t.text_secondary);
-            ui.add_space(space::M);
-            let installed = self.data.service.as_ref().map(|s| s.installed).unwrap_or(false);
-            if installed {
-                if Button::secondary(copy::set::SERVICE_UNINSTALL).compact().show(ui).clicked() {
-                    self.ask(Intent::Service, Request::ServiceUninstall {});
-                }
-            } else if Button::secondary(copy::set::SERVICE_INSTALL).compact().show(ui).clicked() {
-                install = true;
-            }
+            // Stated next to the control rather than discovered later: object
+            // storage genuinely cannot hold this file, and a setting that
+            // silently does nothing for half a user's destinations is worse
+            // than one that says so.
+            components::settings_block(ui, |ui| {
+                card_note(ui, copy::machines::SETTING_S3, t.text_muted);
+            });
         });
-        if install {
-            self.install_service();
-        }
-        if open_machine_setup {
-            match superbackup_core::platform::service::open_machine_configuration() {
-                // It opens as a separate, elevated process, so there is nothing
-                // to wait for and nothing to report beyond having asked.
-                Ok(()) => self.toasts.info(copy::set::SERVICE_SETUP_HINT),
-                Err(e) => self.toasts.danger(copy::set::SERVICE_SETUP, e.to_string()),
-            }
-        }
-        if open_account_dialog {
-            self.open_modal(crate::gui::modals::Modal::ServiceAccount(
-                crate::gui::modals::ServiceAccountState::for_this_account(),
-            ));
-        }
 
-        // The service's own configuration, and the account variant.
-        //
-        // Both are secondary on purpose. The service backs up the machine, so
-        // what it backs up is not in this window's configuration at all — and
-        // a service installed with nothing set up for it is a service that
-        // runs and copies nothing, which is what the Install button used to
-        // produce in silence.
-        ui.add_space(space::M);
-        widgets::paragraph_at(ui, copy::set::SERVICE_NEEDS_SETUP, Type::Small, t.text_muted, 560.0);
-        ui.add_space(space::S);
-        ui.horizontal(|ui| {
-            if Button::secondary(copy::set::SERVICE_SETUP)
-                .compact()
-                .show(ui)
-                .on_hover_text(copy::set::SERVICE_SETUP_HINT)
-                .clicked()
-            {
-                open_machine_setup = true;
-            }
-            if cfg!(windows) {
-                ui.add_space(space::M);
-                if widgets::link(ui, copy::set::SERVICE_AS_ACCOUNT)
-                    .on_hover_text(copy::set::SERVICE_AS_ACCOUNT_HINT)
-                    .clicked()
-                {
-                    open_account_dialog = true;
-                }
-            }
-        });
-        ui.add_space(space::S);
-        widgets::paragraph_at(
-            ui,
-            copy::onboarding::SERVICE_ELEVATE,
-            Type::Small,
-            t.text_muted,
-            560.0,
-        );
-
-        widgets::form_group(ui, copy::set::PARALLEL, Some(copy::set::PARALLEL_BODY));
-        let mut parallel = self.data.settings.max_parallel_jobs;
-        widgets::number(ui, &mut parallel, 1..=8, "", true, copy::set::PARALLEL);
-        if parallel != self.data.settings.max_parallel_jobs {
-            self.data.settings.max_parallel_jobs = parallel;
+        // Scheduling: a page of its own until the categories were regrouped.
+        card_gap(ui);
+        if self.scheduling_card(ui) {
             changed = true;
         }
+        card_gap(ui);
+        self.pause_card(ui);
+        card_gap(ui);
+        self.upcoming_card(ui);
 
-        ui.add_space(space::H2);
-        if Button::danger_ghost(copy::set::QUIT).show(ui).clicked() {
+        // Quit.
+        card_gap(ui);
+        let mut quit = false;
+        SettingsCard::new(Icon::Power, copy::set::QUIT)
+            .description(copy::set::QUIT_BODY)
+            .show_with(
+                ui,
+                |ui| {
+                    quit = Button::danger_ghost(copy::set::QUIT).compact().show(ui).clicked();
+                },
+                |_| {},
+            );
+        if quit {
             self.ask(Intent::Fire, Request::ControlShutdown { stop_runs: false });
         }
-        ui.add_space(space::S);
-        widgets::paragraph_at(ui, copy::set::QUIT_BODY, Type::Small, t.text_muted, 560.0);
 
         if changed {
             self.save_settings();
         }
     }
 
-    fn settings_scheduling(&mut self, ui: &mut Ui) {
-        let t = theme::tokens(ui.ctx());
+    /// When a scheduled run is allowed to start. Returns whether a setting
+    /// changed.
+    fn scheduling_card(&mut self, ui: &mut Ui) -> bool {
         let mut changed = false;
         let capabilities = superbackup_core::platform::capabilities();
         let limitations = superbackup_core::platform::limitations();
+        let marked = self.revealing(SettingsAnchor::Scheduling);
 
-        let mut catchup = self.data.settings.run_missed_on_start;
-        if widgets::toggle(
-            ui,
-            &mut catchup,
-            copy::set::CATCHUP,
-            Some(copy::set::CATCHUP_BODY),
-            true,
-        )
-        .clicked()
-        {
-            self.data.settings.run_missed_on_start = catchup;
-            changed = true;
-        }
-
-        ui.add_space(space::XL);
-        // Waking. Offered only where it works, and where it does not, the
-        // platform's own reason is shown in place of the switch — the same
-        // treatment the metered toggle gets below, and for the same reason: a
-        // toggle that silently does nothing is worse than no toggle, because
-        // the user then believes their backups are running.
-        let wake_support = superbackup_core::platform::wake::support();
-        let mut wake = self.data.settings.wake_for_backups;
-        if wake_support.available {
-            if widgets::toggle(ui, &mut wake, copy::set::WAKE, Some(copy::set::WAKE_BODY), true)
-                .clicked()
-            {
-                self.data.settings.wake_for_backups = wake;
-                changed = true;
-            }
-            if wake {
-                // The caveat only matters once it is switched on, and then it
-                // matters a great deal: on Windows the power plan can refuse
-                // the alarm, and nothing else would tell the user why their
-                // machine never woke up.
-                ui.add_space(space::S);
-                widgets::paragraph_at(ui, &wake_support.note, Type::Small, t.text_muted, 560.0);
-            }
-        } else {
-            ui.add_enabled_ui(false, |ui| {
-                widgets::toggle(ui, &mut wake, copy::set::WAKE, Some(&wake_support.note), false);
-            });
-        }
-
-        ui.add_space(space::XL);
-        let mut metered = self.data.settings.skip_on_metered;
-        // Greyed out with the platform's own reason rather than offered as a
-        // switch that does nothing.
-        let metered_reason = (!capabilities.metered_detection)
-            .then(|| {
-                limitations
-                    .iter()
-                    .find(|l| l.code.contains("metered") || l.code.contains("no_metered_api"))
-                    .map(|l| l.message.clone())
-            })
-            .flatten();
-        match &metered_reason {
-            Some(reason) => {
-                ui.add_enabled_ui(false, |ui| {
-                    widgets::toggle(ui, &mut metered, copy::set::METERED, Some(reason), false);
-                });
-            }
-            None => {
-                if widgets::toggle(
+        let card = SettingsCard::new(Icon::Calendar, words::settings::CARD_SCHEDULING)
+            .description(words::settings::CARD_SCHEDULING_BODY)
+            .marked(marked)
+            .show(ui, |ui| {
+                let mut catchup = self.data.settings.run_missed_on_start;
+                if switch_row(
                     ui,
-                    &mut metered,
-                    copy::set::METERED,
-                    Some(copy::set::METERED_BODY),
+                    copy::set::CATCHUP,
+                    Some(copy::set::CATCHUP_BODY),
+                    &mut catchup,
                     true,
-                )
-                .clicked()
-                {
-                    self.data.settings.skip_on_metered = metered;
+                ) {
+                    self.data.settings.run_missed_on_start = catchup;
                     changed = true;
                 }
-            }
-        }
 
-        ui.add_space(space::XL);
-        let mut battery = self.data.settings.skip_on_battery;
-        if widgets::toggle(
-            ui,
-            &mut battery,
-            copy::set::BATTERY,
-            None,
-            capabilities.battery_detection,
-        )
-        .clicked()
-        {
-            self.data.settings.skip_on_battery = battery;
-            changed = true;
-        }
+                // Waking. Offered only where it works, and where it does not,
+                // the platform's own reason is shown in place of the
+                // explanation — the same treatment the metered switch gets
+                // below, and for the same reason: a switch that silently does
+                // nothing is worse than none, because the user then believes
+                // their backups are running.
+                let wake_support = superbackup_core::platform::wake::support();
+                let mut wake = self.data.settings.wake_for_backups;
+                if wake_support.available {
+                    // The caveat only matters once it is switched on, and
+                    // then it matters a great deal: on Windows the power plan
+                    // can refuse the alarm, and nothing else would tell the
+                    // user why their machine never woke up.
+                    let body = if wake {
+                        format!("{} {}", copy::set::WAKE_BODY, wake_support.note)
+                    } else {
+                        copy::set::WAKE_BODY.to_string()
+                    };
+                    if switch_row(ui, copy::set::WAKE, Some(body.as_str()), &mut wake, true) {
+                        self.data.settings.wake_for_backups = wake;
+                        changed = true;
+                    }
+                } else {
+                    switch_row(
+                        ui,
+                        copy::set::WAKE,
+                        Some(wake_support.note.as_str()),
+                        &mut wake,
+                        false,
+                    );
+                }
 
-        widgets::form_group(ui, copy::set::PAUSE_TITLE, Some(copy::set::PAUSE_BODY));
-        if self.data.paused() {
-            let body = match self.data.paused_until() {
-                Some(until) => copy::set_pause_active(&format::clock(until)),
-                None => copy::set::PAUSE_ACTIVE_FOREVER.to_string(),
-            };
-            let mut resume = false;
-            let mut extend = false;
-            widgets::banner(ui, widgets::BannerKind::Warning, &body, None, |ui| {
-                if Button::ghost(copy::set::PAUSE_EXTEND).compact().show(ui).clicked() {
-                    extend = true;
-                }
-                if Button::secondary(copy::set::PAUSE_RESUME).compact().show(ui).clicked() {
-                    resume = true;
-                }
-            });
-            if resume {
-                self.resume();
-            }
-            if extend {
-                self.pause(Some(3600), self.data.pause_reason());
-            }
-        } else {
-            let mut chosen: Option<Option<u64>> = None;
-            ui.horizontal(|ui| {
-                for (label, seconds) in [
-                    (copy::set::PAUSE_1H, Some(3_600u64)),
-                    (copy::set::PAUSE_2H, Some(7_200)),
-                    (copy::set::PAUSE_4H, Some(14_400)),
-                    (copy::set::PAUSE_8H, Some(28_800)),
-                    (copy::set::PAUSE_FOREVER, None),
-                ] {
-                    if Button::secondary(label).compact().show(ui).clicked() {
-                        chosen = Some(seconds);
+                let mut metered = self.data.settings.skip_on_metered;
+                // Dimmed with the platform's own reason rather than offered
+                // as a switch that does nothing.
+                let metered_reason = (!capabilities.metered_detection)
+                    .then(|| {
+                        limitations
+                            .iter()
+                            .find(|l| {
+                                l.code.contains("metered") || l.code.contains("no_metered_api")
+                            })
+                            .map(|l| l.message.clone())
+                    })
+                    .flatten();
+                match &metered_reason {
+                    Some(reason) => {
+                        switch_row(
+                            ui,
+                            copy::set::METERED,
+                            Some(reason.as_str()),
+                            &mut metered,
+                            false,
+                        );
+                    }
+                    None => {
+                        if switch_row(
+                            ui,
+                            copy::set::METERED,
+                            Some(copy::set::METERED_BODY),
+                            &mut metered,
+                            true,
+                        ) {
+                            self.data.settings.skip_on_metered = metered;
+                            changed = true;
+                        }
                     }
                 }
-            });
-            ui.add_space(space::L);
-            widgets::Field::new()
-                .label(copy::set::PAUSE_REASON)
-                .placeholder(copy::set::PAUSE_REASON_PLACEHOLDER)
-                .show(ui, &mut self.screens.settings.pause_reason);
-            if let Some(seconds) = chosen {
-                let reason = self.screens.settings.pause_reason.trim().to_string();
-                self.pause(seconds, (!reason.is_empty()).then_some(reason));
-            }
-        }
 
-        widgets::form_group(ui, copy::set::UPCOMING, None);
+                let mut battery = self.data.settings.skip_on_battery;
+                if switch_row(
+                    ui,
+                    copy::set::BATTERY,
+                    None,
+                    &mut battery,
+                    capabilities.battery_detection,
+                ) {
+                    self.data.settings.skip_on_battery = battery;
+                    changed = true;
+                }
+            });
+        if marked {
+            self.revealed(&card.response);
+        }
+        changed
+    }
+
+    fn pause_card(&mut self, ui: &mut Ui) {
+        SettingsCard::new(Icon::Pause, copy::set::PAUSE_TITLE)
+            .description(copy::set::PAUSE_BODY)
+            .show(ui, |ui| {
+                components::settings_block(ui, |ui| {
+                    if self.data.paused() {
+                        let body = match self.data.paused_until() {
+                            Some(until) => copy::set_pause_active(&format::clock(until)),
+                            None => copy::set::PAUSE_ACTIVE_FOREVER.to_string(),
+                        };
+                        let mut resume = false;
+                        let mut extend = false;
+                        widgets::banner(ui, widgets::BannerKind::Warning, &body, None, |ui| {
+                            if Button::ghost(copy::set::PAUSE_EXTEND).compact().show(ui).clicked() {
+                                extend = true;
+                            }
+                            if Button::secondary(copy::set::PAUSE_RESUME)
+                                .compact()
+                                .show(ui)
+                                .clicked()
+                            {
+                                resume = true;
+                            }
+                        });
+                        if resume {
+                            self.resume();
+                        }
+                        if extend {
+                            self.pause(Some(3600), self.data.pause_reason());
+                        }
+                    } else {
+                        let mut chosen: Option<Option<u64>> = None;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(space::M, space::S);
+                            for (label, seconds) in [
+                                (copy::set::PAUSE_1H, Some(3_600u64)),
+                                (copy::set::PAUSE_2H, Some(7_200)),
+                                (copy::set::PAUSE_4H, Some(14_400)),
+                                (copy::set::PAUSE_8H, Some(28_800)),
+                                (copy::set::PAUSE_FOREVER, None),
+                            ] {
+                                if Button::secondary(label).compact().show(ui).clicked() {
+                                    chosen = Some(seconds);
+                                }
+                            }
+                        });
+                        ui.add_space(space::M);
+                        widgets::Field::new()
+                            .label(copy::set::PAUSE_REASON)
+                            .placeholder(copy::set::PAUSE_REASON_PLACEHOLDER)
+                            .show(ui, &mut self.screens.settings.pause_reason);
+                        if let Some(seconds) = chosen {
+                            let reason = self.screens.settings.pause_reason.trim().to_string();
+                            self.pause(seconds, (!reason.is_empty()).then_some(reason));
+                        }
+                    }
+                });
+            });
+    }
+
+    fn upcoming_card(&mut self, ui: &mut Ui) {
+        let t = theme::tokens(ui.ctx());
         let upcoming = self.upcoming_runs();
-        if upcoming.is_empty() {
-            widgets::text(ui, copy::set::UPCOMING_NONE, Type::Small, t.text_muted);
-        } else {
-            widgets::table_frame(ui, |ui| {
-                egui_extras::TableBuilder::new(ui)
-                    .id_salt("upcoming")
-                    .cell_layout(Layout::left_to_right(Align::Center))
-                    // The settings pane is 200px narrower than a full screen,
-                    // so these are sized for it rather than for the content
-                    // column the other tables live in.
-                    .column(egui_extras::Column::exact(150.0))
-                    .column(egui_extras::Column::remainder().at_least(120.0))
-                    .column(egui_extras::Column::exact(80.0))
-                    .column(egui_extras::Column::exact(110.0))
-                    .header(crate::gui::theme::size::TABLE_HEADER_H, |mut header| {
-                        header.col(|ui| {
-                            widgets::table_header(ui, copy::col::WHEN, None);
-                        });
-                        header.col(|ui| {
-                            widgets::table_header(ui, copy::col::JOB, None);
-                        });
-                        header.col(|ui| {
-                            widgets::table_header(ui, copy::col::TRIGGER, None);
-                        });
-                        header.col(|ui| {
-                            widgets::table_header(ui, copy::set::UPCOMING_BLOCKED_BY, None);
-                        });
-                    })
-                    .body(|body| {
-                        body.rows(
-                            crate::gui::theme::size::TABLE_ROW_H,
-                            upcoming.len(),
-                            |mut row| {
-                                let index = row.index();
-                                let Some((when, job, blocked)) = upcoming.get(index) else {
-                                    return;
-                                };
-                                row.col(|ui| {
-                                    widgets::text(ui, when, Type::MonoSmall, t.text_secondary);
-                                });
-                                row.col(|ui| {
-                                    widgets::elided(
-                                        ui,
-                                        job,
-                                        Type::Small,
-                                        t.text_primary,
-                                        ui.available_width(),
-                                        false,
-                                    );
-                                });
-                                row.col(|ui| {
-                                    widgets::text(ui, "Schedule", Type::Small, t.text_muted);
-                                });
-                                row.col(|ui| match blocked {
-                                    Some(reason) => {
+        SettingsCard::new(Icon::Clock, copy::set::UPCOMING).show(ui, |ui| {
+            components::settings_block(ui, |ui| {
+                if upcoming.is_empty() {
+                    widgets::text(ui, copy::set::UPCOMING_NONE, Type::Small, t.text_muted);
+                    return;
+                }
+                widgets::table_frame(ui, |ui| {
+                    egui_extras::TableBuilder::new(ui)
+                        .id_salt("upcoming")
+                        .cell_layout(Layout::left_to_right(Align::Center))
+                        // The settings pane is narrower than a full screen,
+                        // so these are sized for it rather than for the
+                        // content column the other tables live in.
+                        .column(egui_extras::Column::exact(150.0))
+                        .column(egui_extras::Column::remainder().at_least(100.0))
+                        .column(egui_extras::Column::exact(76.0))
+                        .column(egui_extras::Column::exact(100.0))
+                        .header(crate::gui::theme::size::TABLE_HEADER_H, |mut header| {
+                            header.col(|ui| {
+                                widgets::table_header(ui, copy::col::WHEN, None);
+                            });
+                            header.col(|ui| {
+                                widgets::table_header(ui, copy::col::JOB, None);
+                            });
+                            header.col(|ui| {
+                                widgets::table_header(ui, copy::col::TRIGGER, None);
+                            });
+                            header.col(|ui| {
+                                widgets::table_header(ui, copy::set::UPCOMING_BLOCKED_BY, None);
+                            });
+                        })
+                        .body(|body| {
+                            body.rows(
+                                crate::gui::theme::size::TABLE_ROW_H,
+                                upcoming.len(),
+                                |mut row| {
+                                    let index = row.index();
+                                    let Some((when, job, blocked)) = upcoming.get(index) else {
+                                        return;
+                                    };
+                                    row.col(|ui| {
+                                        widgets::text(ui, when, Type::MonoSmall, t.text_secondary);
+                                    });
+                                    row.col(|ui| {
+                                        widgets::elided(
+                                            ui,
+                                            job,
+                                            Type::Small,
+                                            t.text_primary,
+                                            ui.available_width(),
+                                            false,
+                                        );
+                                    });
+                                    row.col(|ui| {
                                         widgets::text(
                                             ui,
-                                            *reason,
+                                            words::settings::TRIGGER_SCHEDULE,
                                             Type::Small,
-                                            t.warning.tint_text,
+                                            t.text_muted,
                                         );
-                                    }
-                                    None => {
-                                        widgets::text(ui, "", Type::Small, t.text_muted);
-                                    }
-                                });
-                            },
-                        );
-                    });
+                                    });
+                                    row.col(|ui| match blocked {
+                                        Some(reason) => {
+                                            widgets::text(
+                                                ui,
+                                                *reason,
+                                                Type::Small,
+                                                t.warning.tint_text,
+                                            );
+                                        }
+                                        None => {
+                                            widgets::text(ui, "", Type::Small, t.text_muted);
+                                        }
+                                    });
+                                },
+                            );
+                        });
+                });
             });
-        }
-
-        if changed {
-            self.save_settings();
-        }
+        });
     }
 
     /// The answer to "why did nothing run last night".
@@ -685,111 +744,123 @@ impl App {
             .collect()
     }
 
+    // -- Bandwidth ----------------------------------------------------------
+
     fn settings_bandwidth(&mut self, ui: &mut Ui) {
         let t = theme::tokens(ui.ctx());
         let mut changed = false;
 
-        // Both rows share one label column, so the boxes, units and Mbit
-        // readouts line up in columns rather than each starting wherever its
-        // own label happened to end.
-        let mut upload = self.data.settings.bandwidth.upload_kbps;
-        if widgets::bandwidth_control(ui, "bw-up", copy::set::BW_UPLOAD, &mut upload) {
-            changed = true;
-        }
-        self.data.settings.bandwidth.upload_kbps = upload;
-
-        ui.add_space(space::L);
-        let mut download = self.data.settings.bandwidth.download_kbps;
-        if widgets::bandwidth_control(ui, "bw-down", copy::set::BW_DOWNLOAD, &mut download) {
-            changed = true;
-        }
-        self.data.settings.bandwidth.download_kbps = download;
-        ui.add_space(space::S);
-        widgets::paragraph_at(ui, copy::set::BW_DOWNLOAD_BODY, Type::Small, t.text_muted, 560.0);
-
-        // The group is named for what it is; the toggle carries the sentence.
-        widgets::form_group(ui, "Daily window", None);
-        let mut window_on = self.data.settings.bandwidth.schedule.is_some();
-        if widgets::toggle(ui, &mut window_on, copy::set::BW_WINDOW, None, true).clicked() {
-            self.data.settings.bandwidth.schedule = window_on.then(|| BandwidthWindow {
-                start_minute: 9 * 60,
-                end_minute: 18 * 60,
-                upload_kbps: Some(500),
-                download_kbps: None,
-                weekdays: vec![0, 1, 2, 3, 4],
-            });
-            changed = true;
-        }
-
-        if let Some(window) = self.data.settings.bandwidth.schedule.clone() {
-            let mut window = window;
-            ui.add_space(space::L);
-            ui.horizontal(|ui| {
-                widgets::text(ui, copy::set::BW_FROM, Type::Small, t.text_secondary);
-                let mut start_h = window.start_minute / 60;
-                let mut start_m = window.start_minute % 60;
-                widgets::number(ui, &mut start_h, 0..=23, "h", true, copy::set::BW_FROM);
-                widgets::number(ui, &mut start_m, 0..=59, "m", true, copy::set::BW_FROM);
-                window.start_minute = start_h * 60 + start_m;
-                ui.add_space(space::L);
-                widgets::text(ui, copy::set::BW_TO, Type::Small, t.text_secondary);
-                let mut end_h = window.end_minute / 60;
-                let mut end_m = window.end_minute % 60;
-                widgets::number(ui, &mut end_h, 0..=23, "h", true, copy::set::BW_TO);
-                widgets::number(ui, &mut end_m, 0..=59, "m", true, copy::set::BW_TO);
-                window.end_minute = end_h * 60 + end_m;
-            });
-
-            ui.add_space(space::L);
-            ui.horizontal(|ui| {
-                for (index, label) in format::WEEKDAY_SHORT.iter().enumerate() {
-                    let on = window.weekdays.contains(&(index as u8));
-                    let button = if on {
-                        Button::primary(&label[..2])
-                    } else {
-                        Button::secondary(&label[..2])
-                    };
-                    if button.min_width(36.0).show(ui).clicked() {
-                        if on {
-                            window.weekdays.retain(|d| *d != index as u8);
-                        } else {
-                            window.weekdays.push(index as u8);
-                        }
-                        changed = true;
-                    }
+        SettingsCard::new(Icon::Gauge, words::settings::CARD_LIMITS).show(ui, |ui| {
+            // Both controls share one label column, so the boxes, units and
+            // Mbit readouts line up rather than each starting wherever its
+            // own label happened to end.
+            components::settings_block(ui, |ui| {
+                let mut upload = self.data.settings.bandwidth.upload_kbps;
+                if widgets::bandwidth_control(ui, "bw-up", copy::set::BW_UPLOAD, &mut upload) {
+                    changed = true;
                 }
+                self.data.settings.bandwidth.upload_kbps = upload;
             });
-            if window.weekdays.is_empty() {
-                ui.add_space(space::S);
-                widgets::text(ui, copy::set::BW_DAYS_NONE, Type::Small, t.text_muted);
+            components::settings_block(ui, |ui| {
+                let mut download = self.data.settings.bandwidth.download_kbps;
+                if widgets::bandwidth_control(ui, "bw-down", copy::set::BW_DOWNLOAD, &mut download)
+                {
+                    changed = true;
+                }
+                self.data.settings.bandwidth.download_kbps = download;
+                ui.add_space(space::XS);
+                card_note(ui, copy::set::BW_DOWNLOAD_BODY, t.text_muted);
+            });
+            components::settings_block(ui, |ui| {
+                card_note(ui, copy::set::BW_PER_DESTINATION, t.text_muted);
+            });
+        });
+
+        card_gap(ui);
+        SettingsCard::new(Icon::Clock, words::settings::CARD_WINDOW).show(ui, |ui| {
+            let mut window_on = self.data.settings.bandwidth.schedule.is_some();
+            if switch_row(ui, copy::set::BW_WINDOW, None, &mut window_on, true) {
+                self.data.settings.bandwidth.schedule = window_on.then(|| BandwidthWindow {
+                    start_minute: 9 * 60,
+                    end_minute: 18 * 60,
+                    upload_kbps: Some(500),
+                    download_kbps: None,
+                    weekdays: vec![0, 1, 2, 3, 4],
+                });
+                changed = true;
             }
 
-            ui.add_space(space::L);
-            self.bandwidth_strip(ui, &window);
+            let Some(mut window) = self.data.settings.bandwidth.schedule.clone() else {
+                return;
+            };
+            let hours_before = (window.start_minute, window.end_minute);
+            components::settings_block(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    widgets::text(ui, copy::set::BW_FROM, Type::Small, t.text_secondary);
+                    let mut start_h = window.start_minute / 60;
+                    let mut start_m = window.start_minute % 60;
+                    widgets::number(ui, &mut start_h, 0..=23, "h", true, copy::set::BW_FROM);
+                    widgets::number(ui, &mut start_m, 0..=59, "m", true, copy::set::BW_FROM);
+                    window.start_minute = start_h * 60 + start_m;
+                    ui.add_space(space::L);
+                    widgets::text(ui, copy::set::BW_TO, Type::Small, t.text_secondary);
+                    let mut end_h = window.end_minute / 60;
+                    let mut end_m = window.end_minute % 60;
+                    widgets::number(ui, &mut end_h, 0..=23, "h", true, copy::set::BW_TO);
+                    widgets::number(ui, &mut end_m, 0..=59, "m", true, copy::set::BW_TO);
+                    window.end_minute = end_h * 60 + end_m;
+                });
 
-            ui.add_space(space::L);
-            if window.end_minute < window.start_minute {
-                widgets::text(ui, copy::set::BW_WRAPS, Type::Small, t.text_muted);
-                ui.add_space(space::S);
+                ui.add_space(space::M);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(space::S, space::S);
+                    for (index, label) in format::WEEKDAY_SHORT.iter().enumerate() {
+                        let on = window.weekdays.contains(&(index as u8));
+                        let button = if on {
+                            Button::primary(&label[..2])
+                        } else {
+                            Button::secondary(&label[..2])
+                        };
+                        if button.min_width(36.0).show(ui).clicked() {
+                            if on {
+                                window.weekdays.retain(|d| *d != index as u8);
+                            } else {
+                                window.weekdays.push(index as u8);
+                            }
+                            changed = true;
+                        }
+                    }
+                });
+                if window.weekdays.is_empty() {
+                    ui.add_space(space::XS);
+                    widgets::text(ui, copy::set::BW_DAYS_NONE, Type::Small, t.text_muted);
+                }
+
+                ui.add_space(space::M);
+                self.bandwidth_strip(ui, &window);
+
+                ui.add_space(space::M);
+                if window.end_minute < window.start_minute {
+                    widgets::text(ui, copy::set::BW_WRAPS, Type::Small, t.text_muted);
+                }
+                card_note(
+                    ui,
+                    &copy::set_bw_summary(
+                        &format::minutes_of_day(window.start_minute),
+                        &format::minutes_of_day(window.end_minute),
+                        &format::weekdays(&window.weekdays),
+                        &format::kbps(window.upload_kbps),
+                        &format::kbps(self.data.settings.bandwidth.upload_kbps),
+                    ),
+                    t.text_secondary,
+                );
+            });
+            // The hours are typed, not clicked, so they are compared.
+            if (window.start_minute, window.end_minute) != hours_before {
+                changed = true;
             }
-            widgets::paragraph_at(
-                ui,
-                copy::set_bw_summary(
-                    &format::minutes_of_day(window.start_minute),
-                    &format::minutes_of_day(window.end_minute),
-                    &format::weekdays(&window.weekdays),
-                    &format::kbps(window.upload_kbps),
-                    &format::kbps(self.data.settings.bandwidth.upload_kbps),
-                ),
-                Type::Small,
-                t.text_secondary,
-                600.0,
-            );
             self.data.settings.bandwidth.schedule = Some(window);
-        }
-
-        ui.add_space(space::XL);
-        widgets::paragraph_at(ui, copy::set::BW_PER_DESTINATION, Type::Small, t.text_muted, 560.0);
+        });
 
         if changed {
             self.save_settings();
@@ -862,90 +933,112 @@ impl App {
         });
     }
 
+    // -- Notifications ------------------------------------------------------
+
     fn settings_notifications(&mut self, ui: &mut Ui) {
         let t = theme::tokens(ui.ctx());
         let mut changed = false;
-        let n = &mut self.data.settings.notifications;
+        let mut test = false;
 
-        let mut enabled = n.enabled;
-        if widgets::toggle(ui, &mut enabled, copy::set::NOTIF_ENABLED, None, true).clicked() {
-            n.enabled = enabled;
-            changed = true;
-        }
-        ui.add_space(space::XL);
+        SettingsCard::new(Icon::Bell, words::settings::CARD_NOTIFY).show(ui, |ui| {
+            let n = &mut self.data.settings.notifications;
+            let mut enabled = n.enabled;
+            if switch_row(ui, copy::set::NOTIF_ENABLED, None, &mut enabled, true) {
+                n.enabled = enabled;
+                changed = true;
+            }
 
-        // Everything below is disabled, not hidden, when the master is off.
-        let on = n.enabled;
-        let mut failure = n.on_failure;
-        if widgets::toggle(ui, &mut failure, copy::set::NOTIF_ON_FAILURE, None, on).clicked() {
-            n.on_failure = failure;
-            changed = true;
-        }
-        ui.add_space(space::L);
-        let mut success = n.on_success;
-        if widgets::toggle(
-            ui,
-            &mut success,
-            copy::set::NOTIF_ON_SUCCESS,
-            Some(copy::set::NOTIF_ON_SUCCESS_BODY),
-            on,
-        )
-        .clicked()
-        {
-            n.on_success = success;
-            changed = true;
-        }
-        ui.add_space(space::L);
-        ui.horizontal(|ui| {
-            widgets::text(ui, copy::set::NOTIF_STALE, Type::Body, t.text_primary);
-            ui.add_space(space::M);
-            let mut days = n.stale_after_days;
-            widgets::number(
+            // Everything below is dimmed, not hidden, when the master is off.
+            let on = n.enabled;
+            let mut failure = n.on_failure;
+            if switch_row(ui, copy::set::NOTIF_ON_FAILURE, None, &mut failure, on) {
+                n.on_failure = failure;
+                changed = true;
+            }
+            let mut success = n.on_success;
+            if switch_row(
                 ui,
-                &mut days,
-                0..=90,
-                copy::set::NOTIF_STALE_UNIT,
+                copy::set::NOTIF_ON_SUCCESS,
+                Some(copy::set::NOTIF_ON_SUCCESS_BODY),
+                &mut success,
                 on,
+            ) {
+                n.on_success = success;
+                changed = true;
+            }
+            let mut days = n.stale_after_days;
+            components::settings_row_enabled(
+                ui,
                 copy::set::NOTIF_STALE,
+                Some(copy::set::NOTIF_STALE_BODY),
+                on,
+                |ui| {
+                    widgets::number(
+                        ui,
+                        &mut days,
+                        0..=90,
+                        copy::set::NOTIF_STALE_UNIT,
+                        on,
+                        copy::set::NOTIF_STALE,
+                    );
+                },
             );
             if days != n.stale_after_days {
                 n.stale_after_days = days;
                 changed = true;
             }
-        });
-        ui.add_space(space::XS);
-        widgets::paragraph_at(ui, copy::set::NOTIF_STALE_BODY, Type::Small, t.text_muted, 560.0);
-        ui.add_space(space::L);
-        let mut service = n.on_service_error;
-        if widgets::toggle(ui, &mut service, copy::set::NOTIF_SERVICE, None, on).clicked() {
-            n.on_service_error = service;
-            changed = true;
-        }
-        ui.add_space(space::L);
-        ui.horizontal(|ui| {
-            widgets::text(ui, copy::set::NOTIF_DEDUPE, Type::Body, t.text_primary);
-            ui.add_space(space::M);
+            let mut service = n.on_service_error;
+            if switch_row(ui, copy::set::NOTIF_SERVICE, None, &mut service, on) {
+                n.on_service_error = service;
+                changed = true;
+            }
             let mut minutes = n.dedupe_minutes;
-            widgets::number(
-                ui,
-                &mut minutes,
-                0..=1_440,
-                copy::set::NOTIF_DEDUPE_UNIT,
-                on,
-                copy::set::NOTIF_DEDUPE,
-            );
+            components::settings_row_enabled(ui, copy::set::NOTIF_DEDUPE, None, on, |ui| {
+                widgets::number(
+                    ui,
+                    &mut minutes,
+                    0..=1_440,
+                    copy::set::NOTIF_DEDUPE_UNIT,
+                    on,
+                    copy::set::NOTIF_DEDUPE,
+                );
+            });
             if minutes != n.dedupe_minutes {
                 n.dedupe_minutes = minutes;
                 changed = true;
             }
+
+            components::settings_row_enabled(
+                ui,
+                words::settings::NOTIF_TRY,
+                Some(words::settings::NOTIF_TRY_BODY),
+                on,
+                |ui| {
+                    test = Button::secondary(copy::set::NOTIF_TEST)
+                        .compact()
+                        .enabled(on)
+                        .show(ui)
+                        .clicked();
+                },
+            );
+            if !superbackup_core::platform::capabilities().notifications {
+                components::settings_block(ui, |ui| {
+                    widgets::banner(
+                        ui,
+                        widgets::BannerKind::Warning,
+                        copy::set::NOTIF_BLOCKED,
+                        None,
+                        |_| {},
+                    );
+                });
+            }
         });
 
-        ui.add_space(space::XL);
-        if Button::secondary(copy::set::NOTIF_TEST).enabled(on).show(ui).clicked() {
+        if test {
             // This used to show only an in-app toast reading "A test
             // notification was sent" — while sending nothing at all. The whole
             // point of the button is to find out whether the operating system
-            // will actually show one, so it now sends a real notification and
+            // will actually show one, so it sends a real notification and
             // reports what the platform said rather than assuming success.
             use superbackup_core::platform::notify::{
                 Notification, NotificationKind, Notifier, NotifyOutcome,
@@ -971,73 +1064,86 @@ impl App {
                 }
             }
         }
-        if !superbackup_core::platform::capabilities().notifications {
-            ui.add_space(space::L);
-            widgets::banner(
-                ui,
-                widgets::BannerKind::Warning,
-                copy::set::NOTIF_BLOCKED,
-                None,
-                |_| {},
-            );
-        }
 
         // -- disk space ---------------------------------------------------
-        ui.add_space(space::H3);
-        widgets::form_group(ui, copy::set::DISK_TITLE, Some(copy::set::DISK_LEAD));
-
+        card_gap(ui);
         let mut disk = self.data.settings.disk_space;
-        let on = disk.enabled;
-        if widgets::toggle(ui, &mut disk.enabled, copy::set::DISK_WATCH, None, true).clicked() {
-            changed = true;
-        }
-        ui.add_space(space::S);
-        widgets::paragraph_at(ui, copy::set::DISK_WATCH_BODY, Type::Small, t.text_muted, 560.0);
-
-        ui.add_space(space::L);
-        // Two thresholds per level, because neither works alone: a percentage
-        // is meaningless on a 4 TB drive and an absolute is meaningless on a
-        // 128 GB one. Either being breached raises the warning.
-        for (title, body, percent, gigabytes) in [
-            (
-                copy::set::DISK_WARN,
-                copy::set::DISK_WARN_BODY,
-                &mut disk.warn_percent,
-                &mut disk.warn_gigabytes,
-            ),
-            (
-                copy::set::DISK_CRITICAL,
-                copy::set::DISK_CRITICAL_BODY,
-                &mut disk.critical_percent,
-                &mut disk.critical_gigabytes,
-            ),
-        ] {
-            widgets::text(ui, title, Type::BodyStrong, t.text_primary);
-            ui.add_space(space::XS);
-            widgets::paragraph_at(ui, body, Type::Small, t.text_muted, 560.0);
-            ui.add_space(space::S);
-            ui.horizontal(|ui| {
-                let mut p = *percent as u32;
-                widgets::number(ui, &mut p, 0..=50, copy::set::DISK_UNIT_PERCENT, on, title);
-                if p as u8 != *percent {
-                    *percent = p as u8;
-                    changed = true;
+        let mut disk_changed = false;
+        SettingsCard::new(Icon::HardDrive, copy::set::DISK_TITLE)
+            .description(copy::set::DISK_LEAD)
+            .show(ui, |ui| {
+                let on = disk.enabled;
+                if switch_row(
+                    ui,
+                    copy::set::DISK_WATCH,
+                    Some(copy::set::DISK_WATCH_BODY),
+                    &mut disk.enabled,
+                    true,
+                ) {
+                    disk_changed = true;
                 }
-                ui.add_space(space::M);
-                widgets::text(ui, copy::set::DISK_OR, Type::Small, t.text_muted);
-                ui.add_space(space::M);
-                let mut g = *gigabytes;
-                widgets::number(ui, &mut g, 0..=1024, copy::set::DISK_UNIT_GB, on, title);
-                if g != *gigabytes {
-                    *gigabytes = g;
-                    changed = true;
+                // Two thresholds per level, because neither works alone: a
+                // percentage is meaningless on a 4 TB drive and an absolute
+                // is meaningless on a 128 GB one. Either being breached
+                // raises the warning.
+                for (title, body, percent, gigabytes) in [
+                    (
+                        copy::set::DISK_WARN,
+                        copy::set::DISK_WARN_BODY,
+                        &mut disk.warn_percent,
+                        &mut disk.warn_gigabytes,
+                    ),
+                    (
+                        copy::set::DISK_CRITICAL,
+                        copy::set::DISK_CRITICAL_BODY,
+                        &mut disk.critical_percent,
+                        &mut disk.critical_gigabytes,
+                    ),
+                ] {
+                    components::settings_block(ui, |ui| {
+                        widgets::text(ui, title, Type::Body, t.text_primary);
+                        card_note(ui, body, t.text_secondary);
+                        ui.add_space(space::XS);
+                        ui.horizontal_wrapped(|ui| {
+                            let mut p = *percent as u32;
+                            widgets::number(
+                                ui,
+                                &mut p,
+                                0..=50,
+                                copy::set::DISK_UNIT_PERCENT,
+                                on,
+                                title,
+                            );
+                            if p as u8 != *percent {
+                                *percent = p as u8;
+                                disk_changed = true;
+                            }
+                            ui.add_space(space::M);
+                            widgets::text(ui, copy::set::DISK_OR, Type::Small, t.text_muted);
+                            ui.add_space(space::M);
+                            let mut g = *gigabytes;
+                            widgets::number(
+                                ui,
+                                &mut g,
+                                0..=1024,
+                                copy::set::DISK_UNIT_GB,
+                                on,
+                                title,
+                            );
+                            if g != *gigabytes {
+                                *gigabytes = g;
+                                disk_changed = true;
+                            }
+                        });
+                    });
                 }
+                components::settings_block(ui, |ui| {
+                    card_note(ui, copy::set::DISK_ZERO, t.text_muted);
+                });
             });
-            ui.add_space(space::L);
-        }
-        widgets::paragraph_at(ui, copy::set::DISK_ZERO, Type::Small, t.text_muted, 560.0);
-        if changed {
+        if disk_changed {
             self.data.settings.disk_space = disk;
+            changed = true;
         }
 
         if changed {
@@ -1106,80 +1212,131 @@ impl App {
         }
     }
 
-    /// The passkeys enrolled on this machine, and the way to add one.
+    // -- Machine service ----------------------------------------------------
+
+    /// The service rows that used to be on General.
     ///
-    /// Absent rather than disabled where the platform cannot do it: a greyed
-    /// out control on a machine that will never be able to use it is a
-    /// permanent unanswered question. `Support::why_not` says what is missing
-    /// whenever there is something a person could act on.
-    fn security_passkeys(&mut self, ui: &mut Ui, unlocked: bool, act: &mut Option<&'static str>) {
-        let t = theme::tokens(ui.ctx());
-        let support = superbackup_core::platform::webauthn::support();
-        let Some(paths) = self.paths.clone() else {
-            return;
+    /// A page of its own, because it is a different thing rather than a
+    /// better version of starting at sign-in. It was presented as the upgrade
+    /// path for a person's own backups, which it cannot be: a service logs on
+    /// as the computer, so it cannot read a user profile, a OneDrive folder
+    /// or a mapped drive — the places a person's files are. Offered that way
+    /// it installs, starts, and backs up nothing, with a switch in Settings
+    /// saying it is running.
+    fn settings_service(&mut self, ui: &mut Ui) {
+        let mut changed = false;
+        // The elevated install answers in its own time, in another process,
+        // so the frame is what notices rather than the button.
+        self.poll_service_install(ui.ctx());
+
+        let capabilities = superbackup_core::platform::capabilities();
+        let installed = self.data.service.as_ref().map(|s| s.installed).unwrap_or(false);
+        let status = match &self.data.service {
+            Some(s) if s.installed && s.running => copy::set::SERVICE_INSTALLED_RUNNING,
+            Some(s) if s.installed => copy::set::SERVICE_INSTALLED_STOPPED,
+            _ => copy::set::SERVICE_NOT_INSTALLED,
         };
+        let mut install = false;
+        let mut uninstall = false;
+        let mut open_machine_setup = false;
+        let mut open_account_dialog = false;
 
-        widgets::form_group(ui, copy::vault::PASSKEY_GROUP, Some(copy::vault::PASSKEY_GROUP_BODY));
-
-        if !support.usable() {
-            if let Some(why) = support.why_not() {
-                widgets::paragraph_at(ui, why, Type::Small, t.text_muted, 560.0);
-            }
-            return;
-        }
-
-        let enrolled = superbackup_core::credentials::passkey::list(&paths);
-        if enrolled.is_empty() {
-            widgets::paragraph_at(ui, copy::vault::PASSKEY_NONE, Type::Small, t.text_muted, 560.0);
-        }
-        let mut remove = None;
-        for entry in &enrolled {
-            ui.add_space(space::S);
-            ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                Icon::KeyRound.paint(ui.painter(), rect, t.text_secondary);
-                ui.add_space(space::M);
-                widgets::text(
-                    ui,
-                    copy::passkey_enrolled_on(
-                        &entry.label,
-                        &crate::gui::format::absolute_zoned(entry.created_at),
-                    ),
-                    Type::Body,
-                    t.text_primary,
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if Button::danger_ghost(copy::vault::PASSKEY_REMOVE)
-                        .compact()
-                        .show(ui)
-                        .clicked()
-                    {
-                        remove = Some(entry.clone());
+        SettingsCard::new(Icon::ServerCog, copy::set::SERVICE_GROUP)
+            .description(copy::set::SERVICE_PURPOSE)
+            .show(ui, |ui| {
+                let mut service = self.data.settings.run_as_service;
+                if capabilities.system_service {
+                    if switch_row(
+                        ui,
+                        copy::set::SERVICE,
+                        Some(copy::set::SERVICE_BLIND),
+                        &mut service,
+                        true,
+                    ) {
+                        self.data.settings.run_as_service = service;
+                        changed = true;
                     }
-                });
+                } else {
+                    switch_row(
+                        ui,
+                        copy::set::SERVICE,
+                        Some(words::settings::SERVICE_NO_PLATFORM),
+                        &mut service,
+                        false,
+                    );
+                }
+
+                components::settings_row(
+                    ui,
+                    status,
+                    Some(copy::onboarding::SERVICE_ELEVATE),
+                    |ui| {
+                        if installed {
+                            uninstall = Button::secondary(copy::set::SERVICE_UNINSTALL)
+                                .compact()
+                                .show(ui)
+                                .clicked();
+                        } else {
+                            install = Button::secondary(copy::set::SERVICE_INSTALL)
+                                .compact()
+                                .show(ui)
+                                .clicked();
+                        }
+                    },
+                );
+
+                // The service's own configuration, and the account variant.
+                //
+                // Both are secondary on purpose. The service backs up the
+                // machine, so what it backs up is not in this window's
+                // configuration at all — and a service installed with nothing
+                // set up for it is a service that runs and copies nothing,
+                // which is what the Install button used to produce in
+                // silence.
+                components::settings_row(
+                    ui,
+                    words::settings::SERVICE_CONFIG,
+                    Some(copy::set::SERVICE_NEEDS_SETUP),
+                    |ui| {
+                        open_machine_setup = Button::secondary(copy::set::SERVICE_SETUP)
+                            .compact()
+                            .show(ui)
+                            .on_hover_text(copy::set::SERVICE_SETUP_HINT)
+                            .clicked();
+                    },
+                );
+                if cfg!(windows) {
+                    components::settings_block(ui, |ui| {
+                        open_account_dialog = widgets::link(ui, copy::set::SERVICE_AS_ACCOUNT)
+                            .on_hover_text(copy::set::SERVICE_AS_ACCOUNT_HINT)
+                            .clicked();
+                    });
+                }
             });
+
+        if uninstall {
+            self.ask(Intent::Service, Request::ServiceUninstall {});
         }
-        if let Some(entry) = remove {
-            match superbackup_core::credentials::passkey::forget(&paths, entry.id) {
-                Ok(()) => self.toasts.success(copy::passkey_removed(&entry.label)),
-                Err(e) => self.toasts.danger(copy::passkey_removed(&entry.label), e.to_string()),
+        if install {
+            self.install_service();
+        }
+        if open_machine_setup {
+            match superbackup_core::platform::service::open_machine_configuration() {
+                // It opens as a separate, elevated process, so there is
+                // nothing to wait for and nothing to report beyond having
+                // asked.
+                Ok(()) => self.toasts.info(copy::set::SERVICE_SETUP_HINT),
+                Err(e) => self.toasts.danger(copy::set::SERVICE_SETUP, e.to_string()),
             }
         }
-
-        ui.add_space(space::M);
-        let working = self.screens.settings.passkey.is_some();
-        let label = if working { copy::vault::PASSKEY_WORKING } else { copy::vault::PASSKEY_ADD };
-        let mut add = Button::secondary(label).icon(Icon::Plus).busy(working);
-        if !unlocked {
-            // Enrolling seals the master passphrase, so there has to be one to
-            // seal.
-            add = add.disabled_because(copy::locked::ACTION_BLOCKED);
+        if open_account_dialog {
+            self.open_modal(crate::gui::modals::Modal::ServiceAccount(
+                crate::gui::modals::ServiceAccountState::for_this_account(),
+            ));
         }
-        if add.show(ui).clicked() && !working {
-            *act = Some("passkey-add");
+        if changed {
+            self.save_settings();
         }
-        ui.add_space(space::XS);
-        widgets::paragraph_at(ui, copy::vault::PASSKEY_ADD_BODY, Type::Small, t.text_muted, 560.0);
     }
 
     /// Install the background service, asking Windows for the rights if the
@@ -1245,144 +1402,205 @@ impl App {
         }
     }
 
+    // -- Vault & security (S14) ---------------------------------------------
+
     fn settings_security(&mut self, ui: &mut Ui) {
         let t = theme::tokens(ui.ctx());
         let mut changed = false;
         let unlocked = self.data.unlocked();
+        // Clicks land in a cell: a card's header and its body are two
+        // closures, and both have buttons.
+        let act = std::cell::Cell::new(None::<&'static str>);
 
         // The authenticator answers up to a minute after the click, so the
         // frame is what notices rather than the button.
         self.poll_passkey_enrolment(ui.ctx());
 
-        widgets::text(ui, copy::set::SEC_VAULT, Type::H3, t.text_primary);
-        ui.add_space(space::M);
-        let mut act: Option<&'static str> = None;
-        widgets::card(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
-                let (icon, colour) = if unlocked {
-                    (Icon::LockOpen, t.success.mark)
-                } else {
-                    (Icon::Lock, t.danger.mark)
-                };
-                icon.paint(ui.painter(), rect, colour);
-                ui.add_space(space::L);
-                widgets::text(
+        // 1. The vault, and what locks it.
+        let (icon, title, title_colour, mark) = if unlocked {
+            (Icon::LockOpen, words::vault::UNLOCKED, t.success.tint_text, t.success.mark)
+        } else {
+            (Icon::Lock, words::vault::LOCKED, t.danger.tint_text, t.danger.mark)
+        };
+        let locks_in = match self.data.settings.auto_lock_minutes {
+            minutes if unlocked && minutes > 0 => copy::vault_locks_in(&format::minutes(minutes)),
+            _ => String::new(),
+        };
+        let store = keychain_store();
+        let keychain_label = words::vault::keychain(store);
+        let keychain_body = words::vault::keychain_body(keychain_owner());
+        let mut minutes = self.data.settings.auto_lock_minutes;
+        let mut keychain = self.data.settings.use_os_keychain;
+        let mut keychain_flipped = false;
+        let conflict = self.data.settings.auto_lock_minutes == 0
+            && (self.data.settings.run_as_service || self.data.settings.start_at_login)
+            && !self.data.settings.use_os_keychain;
+        SettingsCard::new(icon, title).title_colour(title_colour).icon_colour(mark).show_with(
+            ui,
+            |ui| {
+                // Right to left: the button, then what it would pre-empt.
+                if unlocked {
+                    if Button::secondary(words::vault::LOCK_NOW)
+                        .icon(Icon::Lock)
+                        .compact()
+                        .show(ui)
+                        .on_hover_text(words::vault::LOCK_KEY)
+                        .clicked()
+                    {
+                        act.set(Some("lock"));
+                    }
+                    if !locks_in.is_empty() {
+                        widgets::text(ui, &locks_in, Type::Small, t.text_secondary);
+                    }
+                } else if Button::primary(words::vault::UNLOCK).compact().show(ui).clicked() {
+                    act.set(Some("unlock"));
+                }
+            },
+            |ui| {
+                components::settings_row(
                     ui,
-                    if unlocked { copy::vault::UNLOCKED } else { copy::vault::LOCKED },
-                    Type::BodyStrong,
-                    t.text_primary,
+                    words::vault::AUTOLOCK,
+                    Some(words::vault::AUTOLOCK_BODY),
+                    |ui| {
+                        widgets::number(
+                            ui,
+                            &mut minutes,
+                            0..=1_440,
+                            copy::set::SEC_AUTOLOCK_UNIT,
+                            true,
+                            words::vault::AUTOLOCK,
+                        );
+                    },
                 );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if unlocked {
-                        if Button::secondary(copy::action::LOCK_NOW).compact().show(ui).clicked() {
-                            act = Some("lock");
-                        }
-                    } else if Button::primary(copy::action::UNLOCK).compact().show(ui).clicked() {
-                        act = Some("unlock");
+                if conflict {
+                    components::settings_block(ui, |ui| {
+                        widgets::banner(
+                            ui,
+                            widgets::BannerKind::Warning,
+                            copy::set::SEC_AUTOLOCK_CONFLICT,
+                            None,
+                            |_| {},
+                        );
+                    });
+                }
+                keychain_flipped = switch_row(
+                    ui,
+                    &keychain_label,
+                    Some(keychain_body.as_str()),
+                    &mut keychain,
+                    true,
+                );
+            },
+        );
+        if minutes != self.data.settings.auto_lock_minutes {
+            self.data.settings.auto_lock_minutes = minutes;
+            changed = true;
+        }
+        if keychain_flipped {
+            if keychain {
+                // Turning it on is confirmed with the passphrase, in a
+                // dialog; nothing is stored until that succeeds.
+                act.set(Some("keychain-on"));
+            } else {
+                self.data.settings.use_os_keychain = false;
+                changed = true;
+                self.toasts.info(copy::set_sec_keychain_off(keychain_name()));
+            }
+        }
+
+        // 2. Passkeys.
+        card_gap(ui);
+        self.security_passkeys(ui, unlocked, &act);
+
+        // 3. The passphrase, the keys, and the copies of the vault.
+        card_gap(ui);
+        let backups = self.vault_backups_line();
+        SettingsCard::new(Icon::KeyRound, words::vault::KEYS).show(ui, |ui| {
+            components::settings_row(
+                ui,
+                words::vault::PASSPHRASE,
+                Some(words::vault::PASSPHRASE_BODY),
+                |ui| {
+                    let mut change = Button::secondary(words::vault::CHANGE).compact();
+                    if !unlocked {
+                        change = change.disabled_because(copy::locked::ACTION_BLOCKED);
+                    }
+                    if change.show(ui).clicked() {
+                        act.set(Some("change"));
+                    }
+                },
+            );
+            components::settings_row(
+                ui,
+                words::vault::EXPORT,
+                Some(words::vault::EXPORT_BODY),
+                |ui| {
+                    let mut export = Button::secondary(words::vault::EXPORT_ACTION)
+                        .icon(Icon::Download)
+                        .compact();
+                    if !unlocked {
+                        export = export.disabled_because(copy::locked::ACTION_BLOCKED);
+                    }
+                    if export.show(ui).clicked() {
+                        act.set(Some("export"));
+                    }
+                },
+            );
+            components::settings_row(ui, words::vault::BACKUPS, Some(backups.as_str()), |ui| {
+                if Button::ghost(words::vault::BACKUPS_OPEN)
+                    .icon(Icon::FolderOpen)
+                    .compact()
+                    .enabled(self.paths.is_some())
+                    .show(ui)
+                    .clicked()
+                {
+                    act.set(Some("backups-open"));
+                }
+            });
+        });
+
+        // 4. What a lock does and does not stop.
+        card_gap(ui);
+        let engines = crate::gui::sections::group_shown(
+            crate::gui::nav::Group::Containers,
+            &self.sections.prefs,
+            &self.found,
+            crate::gui::sections::WSL_PLATFORM,
+        );
+        SettingsCard::new(Icon::Eye, words::vault::WHILE_LOCKED).show(ui, |ui| {
+            components::settings_block(ui, |ui| {
+                ui.columns(2, |columns| {
+                    for (column, heading, body) in [
+                        (0, words::vault::STILL_WORKS, words::vault::still_works(engines)),
+                        (1, words::vault::NEEDS_UNLOCK, words::vault::needs_unlock(engines)),
+                    ] {
+                        let ui = &mut columns[column];
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        widgets::text(ui, heading, Type::Small, t.text_muted);
+                        let width = ui.available_width();
+                        widgets::paragraph_at(ui, body, Type::Small, t.text_secondary, width);
                     }
                 });
             });
         });
 
-        ui.add_space(space::XL);
-        ui.horizontal(|ui| {
-            widgets::text(ui, copy::set::SEC_AUTOLOCK, Type::Body, t.text_primary);
-            ui.add_space(space::M);
-            let mut minutes = self.data.settings.auto_lock_minutes;
-            widgets::number(
+        // 5. Starting over.
+        card_gap(ui);
+        SettingsCard::new(Icon::AlertTriangle, words::vault::RESET)
+            .icon_colour(t.danger.mark)
+            .description(words::vault::RESET_BODY)
+            .show_with(
                 ui,
-                &mut minutes,
-                0..=1_440,
-                copy::set::SEC_AUTOLOCK_UNIT,
-                true,
-                copy::set::SEC_AUTOLOCK,
-            );
-            if minutes != self.data.settings.auto_lock_minutes {
-                self.data.settings.auto_lock_minutes = minutes;
-                changed = true;
-            }
-        });
-        ui.add_space(space::XS);
-        widgets::paragraph_at(ui, copy::set::SEC_AUTOLOCK_BODY, Type::Small, t.text_muted, 560.0);
-        if self.data.settings.auto_lock_minutes == 0
-            && (self.data.settings.run_as_service || self.data.settings.start_at_login)
-            && !self.data.settings.use_os_keychain
-        {
-            ui.add_space(space::M);
-            widgets::banner(
-                ui,
-                widgets::BannerKind::Warning,
-                copy::set::SEC_AUTOLOCK_CONFLICT,
-                None,
+                |ui| {
+                    if Button::danger_ghost(words::vault::RESET_ACTION).compact().show(ui).clicked()
+                    {
+                        act.set(Some("reset-vault"));
+                    }
+                },
                 |_| {},
             );
-        }
 
-        widgets::form_group(ui, "Credential store", None);
-        let keychain_name = keychain_name();
-        let mut keychain = self.data.settings.use_os_keychain;
-        if widgets::toggle(ui, &mut keychain, &copy::set_sec_keychain(keychain_name), None, true)
-            .clicked()
-        {
-            if keychain {
-                act = Some("keychain-on");
-            } else {
-                self.data.settings.use_os_keychain = false;
-                changed = true;
-                self.toasts.info(copy::set_sec_keychain_off(keychain_name));
-            }
-        }
-
-        // Passkeys, beside the credential store because they answer the same
-        // question — how this machine gets its passphrase without somebody
-        // typing it — by a different route, and a reader comparing the two
-        // should not have to scroll between them.
-        self.security_passkeys(ui, unlocked, &mut act);
-
-        widgets::form_group(ui, "Passphrases", None);
-        ui.horizontal(|ui| {
-            let mut change = Button::secondary(copy::set::SEC_CHANGE).icon(Icon::KeyRound);
-            if !unlocked {
-                change = change.disabled_because(copy::locked::ACTION_BLOCKED);
-            }
-            if change.show(ui).clicked() {
-                act = Some("change");
-            }
-            let mut export = Button::danger_ghost(copy::set::SEC_EXPORT);
-            if !unlocked {
-                export = export.disabled_because(copy::locked::ACTION_BLOCKED);
-            }
-            if export.show(ui).clicked() {
-                act = Some("export");
-            }
-        });
-        ui.add_space(space::S);
-        widgets::paragraph_at(ui, copy::set::SEC_EXPORT_BODY, Type::Small, t.text_muted, 560.0);
-
-        widgets::form_group(ui, copy::set::SEC_BACKUPS, Some(copy::set::SEC_BACKUPS_BODY));
-        widgets::empty_state(ui, Icon::Archive, &copy::empty::VAULT_BACKUPS, None);
-
-        ui.add_space(space::H2);
-        widgets::card_tinted(ui, None, Some(theme::alpha(t.danger.mark, 0.4)), |ui| {
-            ui.set_width(ui.available_width());
-            widgets::text(ui, copy::job::DANGER_TITLE, Type::H3, t.text_primary);
-            ui.add_space(space::M);
-            widgets::paragraph_at(
-                ui,
-                copy::set::SEC_RESET_BODY,
-                Type::Small,
-                t.text_secondary,
-                560.0,
-            );
-            ui.add_space(space::L);
-            if Button::danger(copy::set::SEC_RESET).show(ui).clicked() {
-                act = Some("reset-vault");
-            }
-        });
-
-        match act {
+        match act.get() {
             Some("lock") => self.lock(),
             Some("unlock") => {
                 self.open_modal(Modal::Unlock(modals::UnlockState::voluntary()));
@@ -1399,6 +1617,14 @@ impl App {
             Some("passkey-add") => {
                 self.open_modal(Modal::AddPasskey(Default::default()));
             }
+            Some("backups-open") => {
+                if let Some(paths) = &self.paths {
+                    let folder = paths.vault_backup_dir();
+                    if open::that_detached(&folder).is_err() {
+                        self.toasts.warning(copy::kopia::REVEAL_FAILED);
+                    }
+                }
+            }
             Some("reset-vault") => {
                 let confirm = modals::reset_vault_confirm(&self.data);
                 self.open_modal(Modal::Confirm(confirm));
@@ -1407,6 +1633,123 @@ impl App {
         }
         if changed {
             self.save_settings();
+        }
+    }
+
+    /// How many copies of the vault are kept, and where. Counted when the
+    /// page opens and every few seconds while it stays open, not every frame.
+    fn vault_backups_line(&mut self) -> String {
+        let Some(paths) = &self.paths else {
+            return words::vault::BACKUPS_UNKNOWN.to_string();
+        };
+        let folder = paths.vault_backup_dir();
+        let count = match self.screens.settings.vault_backups {
+            Some((count, at)) if at.elapsed() < VAULT_BACKUPS_RECOUNT => count,
+            _ => {
+                let count = std::fs::read_dir(&folder)
+                    .map(|entries| {
+                        entries
+                            .filter_map(Result::ok)
+                            .filter(|e| e.file_type().map(|f| f.is_file()).unwrap_or(false))
+                            .count()
+                    })
+                    .unwrap_or(0);
+                self.screens.settings.vault_backups = Some((count, std::time::Instant::now()));
+                count
+            }
+        };
+        words::vault::backups_body(count, &folder.display().to_string())
+    }
+
+    /// The passkeys enrolled on this machine, and the way to add one.
+    ///
+    /// Where the platform cannot do it the card says what is missing, and
+    /// offers no button: a greyed-out control on a machine that will never be
+    /// able to use it is a permanent unanswered question.
+    fn security_passkeys(
+        &mut self,
+        ui: &mut Ui,
+        unlocked: bool,
+        act: &std::cell::Cell<Option<&'static str>>,
+    ) {
+        let t = theme::tokens(ui.ctx());
+        let preview = self.screens.settings.passkeys_preview.clone();
+        let support = superbackup_core::platform::webauthn::support();
+        let usable = preview.is_some() || (support.usable() && self.paths.is_some());
+        let enrolled = match (&self.paths, usable && preview.is_none()) {
+            (Some(paths), true) => superbackup_core::credentials::passkey::list(paths),
+            _ => Vec::new(),
+        };
+        let working = self.screens.settings.passkey.is_some();
+        let mut remove = None;
+
+        SettingsCard::new(Icon::FingerprintPattern, words::vault::PASSKEYS)
+            .description(words::vault::PASSKEYS_BODY)
+            .show_with(
+                ui,
+                |ui| {
+                    if !usable {
+                        return;
+                    }
+                    let label = if working {
+                        copy::vault::PASSKEY_WORKING
+                    } else {
+                        copy::vault::PASSKEY_ADD
+                    };
+                    let mut add = Button::secondary(label).icon(Icon::Plus).compact().busy(working);
+                    if !unlocked {
+                        // Enrolling seals the master passphrase, so there has
+                        // to be one to seal.
+                        add = add.disabled_because(copy::locked::ACTION_BLOCKED);
+                    }
+                    if add.show(ui).on_hover_text(copy::vault::PASSKEY_ADD_BODY).clicked()
+                        && !working
+                    {
+                        act.set(Some("passkey-add"));
+                    }
+                },
+                |ui| {
+                    if !usable {
+                        if let Some(why) = support.why_not() {
+                            components::settings_block(ui, |ui| card_note(ui, why, t.text_muted));
+                        }
+                        return;
+                    }
+                    if let Some(preview) = &preview {
+                        for (name, when) in preview {
+                            components::settings_row(ui, name, Some(when.as_str()), |ui| {
+                                let _ =
+                                    Button::ghost(copy::vault::PASSKEY_REMOVE).compact().show(ui);
+                            });
+                        }
+                        return;
+                    }
+                    if enrolled.is_empty() {
+                        components::settings_block(ui, |ui| {
+                            card_note(ui, copy::vault::PASSKEY_NONE, t.text_muted);
+                        });
+                    }
+                    for entry in &enrolled {
+                        let when =
+                            words::vault::passkey_added(&format::absolute_zoned(entry.created_at));
+                        components::settings_row(ui, &entry.label, Some(when.as_str()), |ui| {
+                            if Button::ghost(copy::vault::PASSKEY_REMOVE)
+                                .compact()
+                                .show(ui)
+                                .clicked()
+                            {
+                                remove = Some(entry.clone());
+                            }
+                        });
+                    }
+                },
+            );
+
+        if let (Some(entry), Some(paths)) = (remove, self.paths.clone()) {
+            match superbackup_core::credentials::passkey::forget(&paths, entry.id) {
+                Ok(()) => self.toasts.success(copy::passkey_removed(&entry.label)),
+                Err(e) => self.toasts.danger(copy::passkey_removed(&entry.label), e.to_string()),
+            }
         }
     }
 
@@ -1718,193 +2061,211 @@ impl App {
         }
     }
 
-    fn settings_remote(&mut self, ui: &mut Ui) {
-        let t = theme::tokens(ui.ctx());
-        widgets::paragraph_at(ui, copy::set::REMOTE_LEAD, Type::Small, t.text_secondary, 600.0);
-        widgets::form_group(ui, copy::set::REMOTE_ENABLED, None);
-
-        // `Config.remote` is not carried by any IPC reply, so the window is
-        // honest about what it can show rather than rendering empty fields as
-        // though they were the truth.
-        widgets::banner(
-            ui,
-            widgets::BannerKind::Info,
-            "Remote configuration is set up from the command line in this build.",
-            Some("The daemon does not yet publish the remote settings over IPC, so this screen cannot show or change them."),
-            |_| {},
-        );
-
-        ui.add_space(space::XL);
-        let gate = self.data.gate(Action::PullRemote);
-        ui.horizontal(|ui| {
-            let mut pull = Button::secondary(copy::set::REMOTE_PULL);
-            if let Some(reason) = gate.reason() {
-                pull = pull.disabled_because(reason);
-            }
-            if pull.show(ui).clicked() {
-                self.ask(Intent::Fire, Request::RemotePull {});
-            }
-            let mut publish = Button::secondary(copy::set::REMOTE_PUBLISH);
-            if let Some(reason) = gate.reason() {
-                publish = publish.disabled_because(reason);
-            }
-            if publish.show(ui).clicked() {
-                self.ask(Intent::Fire, Request::RemotePush { message: None });
-            }
-        });
-        ui.add_space(space::L);
-        widgets::paragraph_at(
-            ui,
-            copy::set::REMOTE_PULL_KEEPS_LOCAL,
-            Type::Small,
-            t.text_muted,
-            560.0,
-        );
-    }
+    // -- Advanced -----------------------------------------------------------
 
     fn settings_advanced(&mut self, ui: &mut Ui) {
         let t = theme::tokens(ui.ctx());
         let mut changed = false;
 
-        widgets::text(ui, copy::set::ADV_LOG_LEVEL, Type::H3, t.text_primary);
-        ui.add_space(space::S);
-        let levels =
-            [LogLevel::Error, LogLevel::Warn, LogLevel::Info, LogLevel::Debug, LogLevel::Trace];
-        let labels: Vec<String> = levels.iter().map(|l| format!("{l:?}")).collect();
-        let mut index = levels
-            .iter()
-            .position(|l| format!("{l:?}") == format!("{:?}", self.data.settings.log_level))
-            .unwrap_or(2);
-        if widgets::combo(ui, "log-level", &mut index, &labels, 200.0, true) {
-            self.data.settings.log_level = levels[index];
-            changed = true;
-        }
-        ui.add_space(space::S);
-        widgets::paragraph_at(ui, copy::set::ADV_LOG_LEVEL_BODY, Type::Small, t.text_muted, 560.0);
-
-        ui.add_space(space::XL);
-        ui.horizontal(|ui| {
-            widgets::text(ui, copy::set::ADV_LOG_DAYS, Type::Body, t.text_primary);
-            ui.add_space(space::M);
-            let mut days = self.data.settings.log_retention_days;
-            widgets::number(
+        SettingsCard::new(Icon::FileText, words::settings::CARD_LOGGING).show(ui, |ui| {
+            let levels =
+                [LogLevel::Error, LogLevel::Warn, LogLevel::Info, LogLevel::Debug, LogLevel::Trace];
+            let labels: Vec<String> = levels.iter().map(|l| format!("{l:?}")).collect();
+            let mut index = levels
+                .iter()
+                .position(|l| format!("{l:?}") == format!("{:?}", self.data.settings.log_level))
+                .unwrap_or(2);
+            components::settings_row(
                 ui,
-                &mut days,
-                1..=365,
-                copy::set::ADV_LOG_DAYS_UNIT,
-                true,
-                copy::set::ADV_LOG_DAYS,
+                copy::set::ADV_LOG_LEVEL,
+                Some(copy::set::ADV_LOG_LEVEL_BODY),
+                |ui| {
+                    if widgets::combo(ui, "log-level", &mut index, &labels, 120.0, true) {
+                        self.data.settings.log_level = levels[index];
+                        changed = true;
+                    }
+                },
             );
+            let mut days = self.data.settings.log_retention_days;
+            components::settings_row(ui, copy::set::ADV_LOG_DAYS, None, |ui| {
+                widgets::number(
+                    ui,
+                    &mut days,
+                    1..=365,
+                    copy::set::ADV_LOG_DAYS_UNIT,
+                    true,
+                    copy::set::ADV_LOG_DAYS,
+                );
+            });
             if days != self.data.settings.log_retention_days {
                 self.data.settings.log_retention_days = days;
                 changed = true;
             }
         });
 
-        widgets::form_group(ui, copy::set::ADV_LOCATIONS, None);
-        widgets::paragraph_at(
-            ui,
-            "The daemon owns these paths; open them from the command line with `superbackup doctor`.",
-            Type::Small,
-            t.text_muted,
-            560.0,
-        );
-
-        widgets::form_group(ui, copy::set::ADV_BUNDLE, None);
-        widgets::paragraph_at(
-            ui,
-            copy::set::ADV_BUNDLE_INCLUDES,
-            Type::Small,
-            t.text_secondary,
-            600.0,
-        );
-        ui.add_space(space::S);
-        widgets::paragraph_at(ui, copy::set::ADV_BUNDLE_EXCLUDES, Type::Small, t.text_muted, 600.0);
-        ui.add_space(space::L);
-        ui.horizontal(|ui| {
-            if Button::secondary(copy::set::ADV_BUNDLE_PREVIEW).show(ui).clicked() {
-                self.toasts.info(copy::set::ADV_BUNDLE_INCLUDES);
-            }
-            if Button::secondary(copy::set::ADV_CLEAR_CACHE).show(ui).clicked() {
-                self.toasts.info(copy::set::ADV_CACHE_BODY);
-            }
+        card_gap(ui);
+        SettingsCard::new(Icon::FolderOpen, copy::set::ADV_LOCATIONS).show(ui, |ui| {
+            components::settings_block(ui, |ui| {
+                card_note(ui, words::settings::LOCATIONS_BODY, t.text_muted);
+            });
         });
 
-        widgets::form_group(ui, copy::set::ADV_DOCTOR, None);
+        card_gap(ui);
         let mut run_doctor = false;
-        if Button::secondary(copy::set::ADV_DOCTOR)
-            .icon(Icon::Stethoscope)
-            .busy(self.screens.settings.doctor_running)
-            .show(ui)
-            .clicked()
-        {
-            run_doctor = true;
-        }
-        if let Some(report) = self.screens.settings.doctor.clone() {
-            ui.add_space(space::L);
-            for check in &report.checks {
-                let state = match check.status {
-                    CheckStatus::Pass => StepState::Done,
-                    CheckStatus::Warn => StepState::Pending,
-                    CheckStatus::Fail => StepState::Failed,
-                    CheckStatus::Skipped => StepState::Pending,
-                };
-                widgets::checklist_row(ui, state, &check.title, check.detail.as_deref());
-                if let Some(hint) = &check.hint {
-                    ui.horizontal(|ui| {
-                        ui.add_space(24.0);
-                        widgets::paragraph_at(ui, hint, Type::Small, t.text_muted, 520.0);
-                    });
-                }
+        SettingsCard::new(Icon::Stethoscope, words::settings::CARD_DIAGNOSTICS).show(ui, |ui| {
+            components::settings_row(
+                ui,
+                copy::set::ADV_DOCTOR,
+                Some(words::settings::DOCTOR_BODY),
+                |ui| {
+                    run_doctor = Button::secondary(copy::set::ADV_DOCTOR)
+                        .icon(Icon::Stethoscope)
+                        .compact()
+                        .busy(self.screens.settings.doctor_running)
+                        .show(ui)
+                        .clicked();
+                },
+            );
+            if let Some(report) = self.screens.settings.doctor.clone() {
+                components::settings_block(ui, |ui| {
+                    for check in &report.checks {
+                        let state = match check.status {
+                            CheckStatus::Pass => StepState::Done,
+                            CheckStatus::Warn => StepState::Pending,
+                            CheckStatus::Fail => StepState::Failed,
+                            CheckStatus::Skipped => StepState::Pending,
+                        };
+                        widgets::checklist_row(ui, state, &check.title, check.detail.as_deref());
+                        if let Some(hint) = &check.hint {
+                            ui.horizontal(|ui| {
+                                ui.add_space(24.0);
+                                let width = (ui.available_width() - 24.0).min(520.0);
+                                widgets::paragraph_at(ui, hint, Type::Small, t.text_muted, width);
+                            });
+                        }
+                    }
+                });
             }
-        }
+            components::settings_block(ui, |ui| {
+                widgets::text(ui, copy::set::ADV_BUNDLE, Type::Body, t.text_primary);
+                card_note(ui, copy::set::ADV_BUNDLE_INCLUDES, t.text_secondary);
+                card_note(ui, copy::set::ADV_BUNDLE_EXCLUDES, t.text_muted);
+                ui.add_space(space::S);
+                ui.horizontal_wrapped(|ui| {
+                    if Button::secondary(copy::set::ADV_BUNDLE_PREVIEW).compact().show(ui).clicked()
+                    {
+                        self.toasts.info(copy::set::ADV_BUNDLE_INCLUDES);
+                    }
+                    if Button::secondary(copy::set::ADV_CLEAR_CACHE).compact().show(ui).clicked() {
+                        self.toasts.info(copy::set::ADV_CACHE_BODY);
+                    }
+                });
+            });
+        });
         if run_doctor {
             self.screens.settings.doctor_running = true;
             self.ask(Intent::Doctor, Request::Doctor { fix: false });
         }
+
+        // Remote configuration: a page of its own until the categories were
+        // regrouped.
+        card_gap(ui);
+        self.remote_card(ui);
+        card_gap(ui);
+        self.reset_card(ui);
 
         if changed {
             self.save_settings();
         }
     }
 
-    fn settings_reset(&mut self, ui: &mut Ui) {
+    fn remote_card(&mut self, ui: &mut Ui) {
         let t = theme::tokens(ui.ctx());
-        let mut act: Option<&'static str> = None;
-        widgets::card(ui, |ui| {
-            ui.set_width(ui.available_width());
-            widgets::text(ui, copy::set::RESET_SETTINGS, Type::H3, t.text_primary);
-            ui.add_space(space::M);
-            widgets::paragraph_at(
-                ui,
-                copy::set::RESET_SETTINGS_BODY,
-                Type::Small,
-                t.text_secondary,
-                560.0,
-            );
-            ui.add_space(space::L);
-            if Button::secondary(copy::set::RESET_SETTINGS).show(ui).clicked() {
-                act = Some("settings");
-            }
-        });
+        let marked = self.revealing(SettingsAnchor::Remote);
+        let gate = self.data.gate(Action::PullRemote);
+        let (mut pull, mut publish) = (false, false);
+        let card = SettingsCard::new(Icon::GitBranch, words::settings::CARD_REMOTE)
+            .description(copy::set::REMOTE_LEAD)
+            .marked(marked)
+            .show(ui, |ui| {
+                // `Config.remote` is not carried by any IPC reply, so the
+                // window is honest about what it can show rather than
+                // rendering empty fields as though they were the truth.
+                components::settings_block(ui, |ui| {
+                    widgets::banner(
+                        ui,
+                        widgets::BannerKind::Info,
+                        words::settings::REMOTE_CLI,
+                        Some(words::settings::REMOTE_CLI_BODY),
+                        |_| {},
+                    );
+                });
+                components::settings_block(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let mut button = Button::secondary(copy::set::REMOTE_PULL).compact();
+                        if let Some(reason) = gate.reason() {
+                            button = button.disabled_because(reason);
+                        }
+                        pull = button.show(ui).clicked();
+                        let mut button = Button::secondary(copy::set::REMOTE_PUBLISH).compact();
+                        if let Some(reason) = gate.reason() {
+                            button = button.disabled_because(reason);
+                        }
+                        publish = button.show(ui).clicked();
+                    });
+                    ui.add_space(space::XS);
+                    card_note(ui, copy::set::REMOTE_PULL_KEEPS_LOCAL, t.text_muted);
+                });
+            });
+        if marked {
+            self.revealed(&card.response);
+        }
+        if pull {
+            self.ask(Intent::Fire, Request::RemotePull {});
+        }
+        if publish {
+            self.ask(Intent::Fire, Request::RemotePush { message: None });
+        }
+    }
 
-        ui.add_space(space::H2);
-        widgets::card_tinted(ui, None, Some(theme::alpha(t.danger.mark, 0.4)), |ui| {
-            ui.set_width(ui.available_width());
-            widgets::text(ui, copy::set::RESET_ALL, Type::H3, t.text_primary);
-            ui.add_space(space::M);
-            widgets::paragraph_at(
-                ui,
-                copy::set::RESET_ALL_BODY,
-                Type::Small,
-                t.text_secondary,
-                560.0,
-            );
-            ui.add_space(space::L);
-            if Button::danger(copy::set::RESET_ALL).show(ui).clicked() {
-                act = Some("all");
-            }
-        });
+    fn reset_card(&mut self, ui: &mut Ui) {
+        let marked = self.revealing(SettingsAnchor::Reset);
+        let mut act: Option<&'static str> = None;
+        let card = SettingsCard::new(Icon::RotateCcw, words::settings::CARD_RESET)
+            .marked(marked)
+            .show(ui, |ui| {
+                components::settings_row(
+                    ui,
+                    copy::set::RESET_SETTINGS,
+                    Some(copy::set::RESET_SETTINGS_BODY),
+                    |ui| {
+                        if Button::secondary(words::settings::RESET_SETTINGS_ACTION)
+                            .compact()
+                            .show(ui)
+                            .clicked()
+                        {
+                            act = Some("settings");
+                        }
+                    },
+                );
+                components::settings_row(
+                    ui,
+                    copy::set::RESET_ALL,
+                    Some(copy::set::RESET_ALL_BODY),
+                    |ui| {
+                        if Button::danger_ghost(words::settings::RESET_ALL_ACTION)
+                            .compact()
+                            .show(ui)
+                            .clicked()
+                        {
+                            act = Some("all");
+                        }
+                    },
+                );
+            });
+        if marked {
+            self.revealed(&card.response);
+        }
 
         match act {
             Some("settings") => {
@@ -1990,11 +2351,34 @@ fn invocation_block(ui: &mut Ui, view: &crate::gui::viewmodel::InvocationView) {
     });
 }
 
+/// The credential store, as it reads in the middle of a sentence.
 fn keychain_name() -> &'static str {
     if cfg!(windows) {
         "the Windows Credential Manager"
     } else if cfg!(target_os = "macos") {
         "the macOS Keychain"
+    } else {
+        "the Secret Service"
+    }
+}
+
+/// The same, as the mockup names it in the setting's label.
+fn keychain_store() -> &'static str {
+    if cfg!(windows) {
+        "Windows Credential Manager"
+    } else if cfg!(target_os = "macos") {
+        "the macOS Keychain"
+    } else {
+        "the Secret Service"
+    }
+}
+
+/// Who hands the key out once it is stored.
+fn keychain_owner() -> &'static str {
+    if cfg!(windows) {
+        "Windows"
+    } else if cfg!(target_os = "macos") {
+        "macOS"
     } else {
         "the Secret Service"
     }

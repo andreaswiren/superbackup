@@ -1,5 +1,12 @@
-//! `AB-1`. One centred 560px column. The Kopia attribution is mandatory and
-//! appears here, in the onboarding welcome, and in the diagnostic bundle.
+//! Settings › About and Settings › Updates.
+//!
+//! About was a sidebar row and is now the last settings category
+//! (`SECTIONS_SPEC.md` §2.2): one 560px column. The Kopia attribution is
+//! mandatory and appears here, in the onboarding welcome, and in the
+//! diagnostic bundle.
+//!
+//! The updates card was on About and has the Updates category to itself,
+//! with the version it is about and the way to the releases page.
 
 use egui::{Align, Layout, Ui, Vec2};
 
@@ -7,7 +14,9 @@ use superbackup_core::ipc::protocol::{AppUpdateReply, Request};
 use superbackup_core::update::UpdateStatus;
 
 use crate::gui::app::App;
+use crate::gui::components::{self, SettingsCard};
 use crate::gui::copy;
+use crate::gui::copy_sections as words;
 use crate::gui::daemon::Intent;
 use crate::gui::icons::Icon;
 use crate::gui::theme::{self, space, Type};
@@ -39,7 +48,7 @@ pub struct State {
 }
 
 impl App {
-    pub(crate) fn show_about(&mut self, ui: &mut Ui) {
+    pub(crate) fn settings_about(&mut self, ui: &mut Ui) {
         let t = theme::tokens(ui.ctx());
         let info = superbackup_core::build_info();
         // The *build*, not just the release it claims to be. This used to read
@@ -59,7 +68,8 @@ impl App {
             .filter(|reported| *reported != build);
         let mut open: Option<String> = None;
 
-        widgets::scroll_area(ui, "about", |ui| {
+        // No scroll area of its own: the settings page it is in scrolls.
+        ui.vertical(|ui| {
             // Left-aligned in the same 560px column the cards below use.
             //
             // It was centred over the full width while everything under it was
@@ -72,7 +82,7 @@ impl App {
                 Vec2::new(ui.available_width().min(COLUMN_W), 0.0),
                 Layout::top_down(Align::Min),
                 |ui| {
-                    ui.add_space(space::H2);
+                    ui.add_space(space::M);
                     widgets::app_logo(ui, 96.0);
                     ui.add_space(space::XL);
                     widgets::text(ui, copy::APP_NAME, Type::Display, t.text_primary);
@@ -103,13 +113,6 @@ impl App {
                         COLUMN_W,
                     );
                 },
-            );
-
-            ui.add_space(space::H2);
-            ui.allocate_ui_with_layout(
-                Vec2::new(ui.available_width().min(COLUMN_W), 0.0),
-                Layout::top_down(Align::Min),
-                |ui| self.about_updates(ui),
             );
 
             ui.add_space(space::H2);
@@ -240,10 +243,63 @@ impl App {
         }
     }
 
+    /// Settings › Updates: the version that is running, whether a newer one
+    /// exists, and the releases page.
+    pub(crate) fn settings_updates(&mut self, ui: &mut Ui) {
+        let t = theme::tokens(ui.ctx());
+        let info = superbackup_core::build_info();
+        let build = crate::build::short();
+        // As on About: where the background service is a different build,
+        // say so rather than letting one number stand for both.
+        let daemon_build = self
+            .data
+            .version
+            .as_ref()
+            .map(|v| if v.build.is_empty() { v.version.clone() } else { v.build.clone() })
+            .filter(|reported| *reported != build);
+
+        SettingsCard::new(Icon::Info, words::settings::CARD_VERSION).show(ui, |ui| {
+            components::settings_row(ui, words::settings::VERSION, None, |ui| {
+                widgets::text(ui, &build, Type::MonoSmall, t.text_secondary);
+            });
+            components::settings_row(ui, words::settings::BUILT_FOR, None, |ui| {
+                widgets::text(
+                    ui,
+                    format!("{} {}", info.target_os, info.target_arch),
+                    Type::MonoSmall,
+                    t.text_secondary,
+                );
+            });
+            if let Some(daemon) = &daemon_build {
+                components::settings_row(ui, words::settings::DAEMON_BUILD, None, |ui| {
+                    widgets::text(ui, daemon, Type::MonoSmall, t.warning.tint_text);
+                });
+            }
+        });
+
+        ui.add_space(12.0);
+        self.about_updates(ui);
+
+        ui.add_space(12.0);
+        let mut open = false;
+        SettingsCard::new(Icon::ExternalLink, words::settings::RELEASES)
+            .description(words::settings::RELEASES_BODY)
+            .show_with(
+                ui,
+                |ui| {
+                    open = Button::secondary(words::settings::RELEASES_OPEN)
+                        .compact()
+                        .show(ui)
+                        .clicked();
+                },
+                |_| {},
+            );
+        if open {
+            let _ = open::that_detached(RELEASES);
+        }
+    }
+
     /// Whether a newer superbackup exists, and the button that installs it.
-    ///
-    /// On About because that is where the version is, and "which version am I
-    /// running" and "is there a newer one" are one question asked twice.
     ///
     /// Nothing here happens on its own. The check is on a weekly timer that can
     /// be switched off; the install is a button. This is the process holding
@@ -257,10 +313,8 @@ impl App {
         let mut open_notes: Option<String> = None;
         let mut settings_changed: Option<superbackup_core::update::SelfUpdateSettings> = None;
 
-        widgets::card(ui, |ui| {
-            ui.set_width(ui.available_width());
-            widgets::text(ui, copy::update::TITLE, Type::H3, t.text_primary);
-            ui.add_space(space::M);
+        SettingsCard::new(Icon::Download, words::settings::CARD_UPDATE).show(ui, |ui| {
+            components::settings_rule(ui);
 
             // The new binary is on disk and the old one is still running. Said
             // first and loudest, because every other line on this card would

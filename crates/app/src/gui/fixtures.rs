@@ -659,6 +659,84 @@ pub fn corrupt(data: &mut Data) {
     data.providers.clear();
 }
 
+// ---------------------------------------------------------------------------
+// Containers and WSL
+// ---------------------------------------------------------------------------
+
+/// A PC with Docker Desktop running and WSL 2 installed: the example data of
+/// `SECTIONS_SPEC.md`, mockup S1. The window is drawn from this in the gallery
+/// and in tests; the real application has nothing to put here until the
+/// daemon reports what it found.
+pub fn found() -> super::sections::Found {
+    use super::sections::{DockerContext, DockerView, EngineState, Found, StagingView, WslView};
+    const GB: u64 = 1024 * 1024 * 1024;
+    Found {
+        docker: Some(DockerView {
+            engine: "Docker Desktop".into(),
+            context: "desktop-linux".into(),
+            endpoint: "npipe:////./pipe/dockerDesktopLinuxEngine".into(),
+            state: EngineState::Running,
+            running: 5,
+            containers: 6,
+            compose: 1,
+            images: 10,
+            volumes: 10,
+            networks: 4,
+            snapshots: 14,
+            can_start: true,
+            contexts: vec![
+                DockerContext {
+                    name: "default".into(),
+                    endpoint: "npipe:////./pipe/docker_engine".into(),
+                    state: EngineState::NotRunning,
+                    containers: 0,
+                },
+                DockerContext {
+                    name: "desktop-linux".into(),
+                    endpoint: "npipe:////./pipe/dockerDesktopLinuxEngine".into(),
+                    state: EngineState::Running,
+                    containers: 6,
+                },
+                DockerContext {
+                    name: "podman".into(),
+                    endpoint: "npipe:////./pipe/podman-machine-default".into(),
+                    state: EngineState::NotRunning,
+                    containers: 0,
+                },
+            ],
+        }),
+        wsl: Some(WslView {
+            version: 2,
+            running: 1,
+            distributions: 2,
+            snapshots: 5,
+            managed: vec!["docker-desktop".into()],
+        }),
+        staging: Some(StagingView {
+            largest_bytes: 312 * GB / 10,
+            largest_name: "Ubuntu".into(),
+            free_bytes: 412 * GB,
+            total_bytes: 931 * GB,
+            drive: "D:".into(),
+        }),
+    }
+}
+
+/// The same PC with Docker Desktop installed and not started.
+pub fn found_engine_off() -> super::sections::Found {
+    use super::sections::EngineState;
+    let mut found = found();
+    if let Some(docker) = found.docker.as_mut() {
+        docker.state = EngineState::NotRunning;
+        docker.running = 0;
+        for context in &mut docker.contexts {
+            context.state = EngineState::NotRunning;
+            context.containers = 0;
+        }
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

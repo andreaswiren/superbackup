@@ -90,6 +90,23 @@ Nothing yet.
   you type or paste goes in. No real elevation prompt has been
   raised by the tests, which cannot press Yes: the first one is yours.
 
+- **A grouped sidebar.** Dashboard, then Backup (Jobs, Destinations,
+  Restore, Activity), Developer (Git, Credentials) and, when there is
+  something to show in them, Containers and WSL; Settings is pinned at the
+  bottom. A group's header folds it, and the fold is remembered. Rows carry a
+  count, or a red dot when something there needs looking at. In a window
+  narrower than 1100px the sidebar is a strip of icons, and `Ctrl+B` or the
+  button in the top bar switches between the two at any width. The arrow
+  keys walk the sidebar, `Left` and `Right` fold and unfold a group, and
+  `Alt+Left` / `Alt+Right` go back and forward.
+- **Settings in twelve categories.** General, Appearance, Notifications,
+  Updates, Vault & security, Bandwidth, Backup engine, Containers & WSL,
+  Terminal, Machine service, Advanced and About, each a page of cards.
+  Nothing was removed: Scheduling is a card on General, Remote configuration
+  and Reset are cards on Advanced, the machine-wide service has a page of
+  its own, and the terminal's preferences — default shell, font size, copy
+  on select, confirm multi-line paste — have a page for the first time.
+
 ### Changed
 
 - **The window is redrawn.** One dark shell with the content as a panel
@@ -99,6 +116,14 @@ Nothing yet.
 - **The icons are Lucide.** They used to be drawings made to look like
   Lucide's; now they are Lucide's own, and its licence (ISC) ships with the
   program and is listed in the third-party notices.
+
+- **Storage providers is a tab of Destinations**, not a sidebar row, and
+  **About is the last category of Settings**. `superbackup gui --screen
+  providers` and `--screen about` still open them, and `--screen scheduling`,
+  `remote` and `reset` open the card each of those pages became.
+- The version number left the status strip, which had run out of room: it
+  is on Settings → Updates, and in the tooltip of the background service's
+  status.
 
 ### Fixed
 
@@ -141,6 +166,10 @@ Nothing yet.
 
 ### Notes
 
+- The Containers and WSL groups, the engine card and Settings → Containers &
+  WSL are drawn but not yet connected to the background service: on a real
+  machine the two groups stay hidden, and what is chosen on that page is
+  remembered by the window and acted on by nothing yet.
 - Kopia lists its Google Drive backend as not actively maintained. It works
   with the version superbackup installs; the Drive app's folder is the other
   route if that ever changes. Nobody has yet signed in to a real Google

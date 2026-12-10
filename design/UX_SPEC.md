@@ -79,20 +79,39 @@ on the surface but every one of them reachable.
 
 ## 1. Information architecture
 
-Eight rail items — seven navigation destinations plus About — in this fixed
-order:
+The sidebar is grouped. `design/redesign/sections/SECTIONS_SPEC.md` §2 is the
+authority for it; this is the shape as built.
 
-| # | Rail item | Icon | Shortcut | Contains |
+| Group | Row | Icon | Shortcut | Contains |
 |---|---|---|---|---|
-| 1 | Dashboard | `layout-dashboard` | `Ctrl+1` | Health, next run, job cards, live progress |
-| 2 | Jobs | `repeat` | `Ctrl+2` | Job table, job editor, new-job wizard |
-| 3 | Destinations | `hard-drive` | `Ctrl+3` | Destination table, editors, repository creation |
-| 4 | Storage providers | `key-round` | `Ctrl+4` | Provider table, editors, key rotation |
-| 5 | Restore | `history` | `Ctrl+5` | Snapshot browse and restore |
-| 6 | Activity | `list` | `Ctrl+6` | Run history, event log |
-| — | *(spacer)* | | | |
-| 7 | Settings | `settings` | `Ctrl+7` | Nine settings sections |
-| 8 | About | `info` | — | Version, licences, links |
+| — | Dashboard | `layout-dashboard` | `Ctrl+1` | Health, next run, job cards, live progress |
+| **Backup** | Jobs | `repeat` | `Ctrl+2` | Job table, job editor, new-job wizard |
+| | Destinations | `hard-drive` | `Ctrl+3` | Two tabs: the destination table and its editors; **Storage providers**, their editors and key rotation |
+| | Restore | `history` | `Ctrl+4` | Snapshot browse and restore |
+| | Activity | `list` | `Ctrl+5` | Run history, event log |
+| **Containers** | Containers, Compose, Images, Volumes, Networks, Snapshots | `container`, `layers`, `disc-3`, `database`, `network`, `gallery-vertical-end` | `Ctrl+6` (Containers) | Shown when a Docker engine is found |
+| **WSL** | Distributions, Snapshots | `square-terminal`, `gallery-vertical-end` | `Ctrl+7` (Distributions) | Windows only; shown when WSL is installed |
+| **Developer** | Git, Credentials | `git-branch`, `key-square` | `Ctrl+8` (Git) | Repositories under the backed-up folders; keys and tokens |
+| *(pinned)* | Settings | `settings` | `Ctrl+9`, `Ctrl+,` | Twelve categories, §12 |
+
+What moved when the sidebar was grouped:
+
+- **Storage providers** was a row. It is the second tab of Destinations: a
+  provider exists to make an S3 or Google Drive destination, and a row of its
+  own said otherwise. `superbackup gui --screen providers` opens that tab.
+- **About** was a row. It is the last category of Settings.
+  `--screen about` opens it.
+
+A group's header folds it. The fold is remembered per user, in `window.json`
+beside `appearance.json` — never under `ProgramData`, which is the machine's.
+Going to a screen inside a folded group unfolds it. A folded group that has
+something needing attention shows the dot on its header.
+
+Containers and WSL each have a setting, `Auto` / `Always` / `Never`, in
+Settings → Containers & WSL. `Auto` shows the group when the engine (or WSL)
+is found on this PC. `Always` with nothing found shows the group and the
+honest empty state — "No Docker engine was found" — never a list of zeros.
+A shortcut to a group that is hidden opens the setting that would show it.
 
 `Projects` are **not** a rail item. A `Project` is a grouping only, and it
 appears as a group-by control and a filter on the Jobs screen, plus a coloured
@@ -122,12 +141,41 @@ restore, `S-*` settings, `AB-*` about, `V-*` vault modals.
   (`ITaskbarList3`) mirrors the aggregate fraction; the taskbar button turns red
   on `Health::Failed`.
 
-### 2.2 Left rail (208px; 64px collapsed below 1000px)
+### 2.2 Sidebar (232px; a 56px strip of icons below 1100px)
 
-Top to bottom: 16px pad, the machine identity block, 12px gap, the eight rail
-items, `remainder` spacer, a 1px divider, the vault state control, 12px pad.
+Top to bottom: the machine identity block; a scrolling block holding Dashboard
+and the groups of §1, each under a 28px header (`CAPS` label, an optional chip
+naming the Docker context, a chevron); then, pinned to the foot, the engine
+card and Settings.
 
-**Machine identity block** (208px mode): 36px tall, `body.strong`
+Rows are 30px, 2px apart: a 16px icon, the label, and at the right either a
+count in `mono.small` or a 6px `danger.mark` dot when something there needs
+looking at — never both. The selected row has `bg.surface.hover` and its icon
+in the accent.
+
+The **engine card** appears when either optional group is shown. Its Docker
+half names the engine and context, how many containers are running, and
+offers `Start <engine>` when the engine is installed and not answering. Its
+WSL half gives the version and how many distributions are running.
+
+**Narrow.** Below 1100px, or when the `panel-left` button in the top bar (or
+`Ctrl+B`) says so at any width, the sidebar is a 56px strip: headers become
+hairlines, labels and counts move into tooltips, the machine block is two
+initials and the engine card is one icon with a dot the colour of the worse
+of its two halves. `Ctrl+B` at a width where the strip is automatic opens the
+full sidebar instead; the override is forgotten when it agrees with the width
+again.
+
+**Keyboard.** `Up` and `Down` move over rows and headers, `Home` and `End` go
+to the ends, `Left` folds the header that has the focus and `Right` unfolds
+it, `Enter` opens a row or toggles a header. `Alt+Left` and `Alt+Right` are
+Back and Forward, which are also the two arrows in the top bar.
+
+The older text of this section follows for the machine block, which is
+unchanged except for its width; the vault state control it describes is the
+chip at the right of the top bar, beside the terminal toggle.
+
+**Machine identity block** (232px mode): 36px tall, `body.strong`
 `MachineIdentity.label`, and under it `small` `text.muted` showing
 `MachineIdentity.slug`. Clicking it opens Settings → General with the label
 field focused. Collapsed mode: a 28 × 28 rounded square with the label's first
@@ -1391,6 +1439,9 @@ account`. Signing in again starts the setup at `G-7`.
 
 ## 9. Storage providers
 
+*Since the sidebar was grouped this is the second tab of Destinations, not a
+screen with a row of its own (§1). Everything below describes the tab.*
+
 A `StorageProvider` is credentials + endpoint, defined once and reused. The
 whole screen exists to make that reuse visible, so that rotating one key is
 understood as touching many buckets.
@@ -1844,10 +1895,36 @@ passphrase and showing a stale cached tree would be a lie.
 
 ## 12. Settings
 
-A two-pane screen: a 200px section list on the left (not the rail — this is
-within-screen navigation), content on the right. Sections in this order. Every
-setting maps to a field on `Settings`, `NotificationSettings`,
-`BandwidthSettings` or `RemoteConfigSource`.
+A two-pane screen: a 196px column of categories on the left (not the sidebar
+— this is within-screen navigation), the chosen category's page on the right.
+`design/redesign/sections/SECTIONS_SPEC.md` §10 is the authority. A page is a
+title, one line saying what is on it, and cards; a card is a header and rows,
+each row a label, a line of explanation and one control at the right-hand
+end. Below about 150px of room for the words, the control goes under them.
+
+Twelve categories in four groups. Choosing one is not a step in the history:
+Back leaves Settings.
+
+| Group | Category | What is on it | Was |
+|---|---|---|---|
+| App | General | This computer; starting up; at each destination; scheduling; pause; upcoming runs; quit | S-1, S-2 |
+| | Appearance | Light or dark, the theme, the accent, the theme editor | — |
+| | Notifications | Which events notify; a test notification; disk-space thresholds | S-4 |
+| | Updates | The version running, new versions, the releases page | About |
+| Backups | Vault & security | Lock state and auto-lock; the OS key store; passkeys; master passphrase, key export and vault backups; what still works while locked; reset the vault | S-5 |
+| | Bandwidth | Limits and the daily window | S-3 |
+| | Backup engine | The Kopia binary and the evidence for it | S-6 |
+| Integrations | Containers & WSL | Whether the two groups show; the Docker context; how containers are copied safely; WSL distributions; the staging folder | — |
+| | Terminal | Default shell, font size, copy on select, confirm multi-line paste, administrator terminals | — |
+| System | Machine service | The machine-wide service and its own configuration | S-1 |
+| | Advanced | Logging, file locations, diagnostics, remote configuration, reset | S-7, S-8, S-9 |
+| | About | What superbackup is, licences, links | the About screen |
+
+The sections below keep their old numbers and describe the settings
+themselves, which did not change; the table says where each now lives.
+Scheduling, Remote configuration and Reset were pages and are cards:
+`--screen scheduling`, `remote` and `reset` open the page that has the card,
+scrolled to it, with its border in the accent until the next click.
 
 All settings apply **immediately** and are saved on change (hence toggles, not
 checkboxes — design system §8.4). Text and numeric fields commit on blur or
@@ -1865,8 +1942,8 @@ explicit modal flows.
 - Read-only key/value block: `Machine id` (full UUID, `mono.small`, copyable),
   `Host name`, `Operating system` (`<os> <os_version>`), `Architecture`,
   `User`, `First set up` (`created_at`).
-- `Theme` — 3-segment control (`System` / `Light` / `Dark`), bound to
-  `Settings.theme`.
+- *(Theme is not here. Light or dark, the theme and the accent are on
+  Settings → Appearance.)*
 - `Start superbackup when I sign in` toggle (`start_at_login`).
 - `Start minimised to the tray` toggle (`start_minimised`), indented, disabled
   when the parent is off.
