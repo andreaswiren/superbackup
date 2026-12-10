@@ -1,6 +1,6 @@
 # Lucide icons
 
-The interface's icons: 144 SVG files copied, unmodified, from
+The interface's icons: 150 SVG files copied, unmodified, from
 [Lucide](https://lucide.dev) — <https://github.com/lucide-icons/lucide>.
 
 | | |
