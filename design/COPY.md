@@ -1738,3 +1738,284 @@ fmt.ordinal.2                 = "2nd"
 fmt.ordinal.3                 = "3rd"
 fmt.ordinal.n                 = "{n}th"
 ```
+
+---
+
+## 20. The grouped sidebar and the structured Settings
+
+The strings of `design/redesign/sections/SECTIONS_SPEC.md` §2, §3 and §10 as
+built. They live in `crates/app/src/gui/copy_sections.rs`; keys here are
+`sections.<module>.<name>`. Where a line is assembled from parts, every
+variant is listed, separated by `|`, with `{}` where a value goes.
+
+Settings that moved keep the strings they had (section 11 above); only what
+is new is listed here. `set.sec.*` is superseded by `sections.vault.*`, and
+`settings.section.*` by the twelve category titles in `nav.rs`
+(General, Appearance, Notifications, Updates, Vault & security, Bandwidth,
+Backup engine, Containers & WSL, Terminal, Machine service, Advanced, About)
+under the group labels App, Backups, Integrations and System.
+
+### Sidebar
+
+```
+sections.nav.group_backup              = "Backup"
+sections.nav.group_containers          = "Containers"
+sections.nav.group_wsl                 = "WSL"
+sections.nav.group_developer           = "Developer"
+sections.nav.containers                = "Containers"
+sections.nav.compose                   = "Compose"
+sections.nav.images                    = "Images"
+sections.nav.volumes                   = "Volumes"
+sections.nav.networks                  = "Networks"
+sections.nav.snapshots                 = "Snapshots"
+sections.nav.distributions             = "Distributions"
+sections.nav.chip_off                  = "off"
+sections.nav.chip_off_tooltip          = "Engine is not running"
+sections.nav.chip_context_tooltip      = "Docker context"
+sections.nav.tooltip_count             = "{title} · {count}"
+sections.nav.tooltip_attention         = "{title} · needs attention"
+sections.nav.a11y_fold                 = "Fold {group}"
+sections.nav.a11y_unfold               = "Unfold {group}"
+sections.nav.tab_destinations          = "Destinations"
+sections.nav.tab_providers             = "Storage providers"
+```
+
+### Top bar
+
+```
+sections.top.sidebar_hide              = "Hide sidebar labels (Ctrl+B)"
+sections.top.sidebar_show              = "Show sidebar labels (Ctrl+B)"
+sections.top.back                      = "Back (Alt+Left)"
+sections.top.forward                   = "Forward (Alt+Right)"
+```
+
+### Engine card and status strip
+
+```
+sections.engine.docker                 = "Docker"
+sections.engine.wsl                    = "WSL"
+sections.engine.not_running            = "Engine is not running"
+sections.engine.refused                = "The engine refused the connection"
+sections.engine.start_it               = "Start it, then try again"
+sections.engine.no_engine              = "No Docker engine was found"
+sections.engine.no_engine_short        = "No engine was found"
+sections.engine.no_wsl                 = "WSL is not installed"
+sections.engine.no_wsl_short           = "not installed"
+sections.engine.menu_follow            = "Follow the docker command's context"
+sections.engine.menu_settings          = "Engine settings…"
+sections.engine.switch                 = "Choose a Docker context"
+sections.engine.running                = "{running} of {total} containers running"
+sections.engine.wsl_running            = "{running} of {total} running"
+sections.engine.start                  = "Start {engine}"
+sections.engine.tooltip_docker         = "Docker: {context} — {running} of {total} running"
+sections.engine.tooltip_docker_off     = "Docker: {context} — not running"
+sections.engine.tooltip_wsl            = "WSL: {running} of {total} running"
+sections.engine.status_docker          = "Docker: {context} · {running} running"
+sections.engine.status_docker_off      = "Docker: {context} · not running"
+sections.engine.status_wsl             = "WSL: {running} running"
+sections.engine.status_running         = "Running"
+sections.engine.status_not_running     = "Not running"
+sections.engine.status_permission      = "Permission denied"
+sections.engine.context_running        = "Running · 1 container" | "Running · {n} containers"
+```
+
+### Containers and WSL: the states with nothing to list
+
+```
+sections.state.no_engine_title         = "No Docker engine was found"
+sections.state.no_engine_body          = "superbackup backs up containers from Docker Desktop, Rancher Desktop, Podman's Docker socket or Docker Engine. Install one, and its containers, volumes and images appear here."
+sections.state.no_engine_foot          = "With the section set to Auto, it stays hidden until an engine is found."
+sections.state.section_settings        = "Section settings"
+sections.state.hide_containers         = "Hide the Containers section"
+sections.state.off_title               = "{engine} is not running"
+sections.state.off_body                = "The Docker context {context} is selected, but nothing answers at {endpoint}. Start {engine}, then try again."
+sections.state.off_skipped             = "Scheduled container backups are skipped, not failed, while the engine is off"
+sections.state.off_snapshots           = "1 snapshot can still be restored to a folder" | "{n} snapshots can still be restored to a folder"
+sections.state.try_again               = "Try again"
+sections.state.open_terminal           = "Open a terminal"
+sections.state.denied_title_windows    = "Windows will not let superbackup talk to Docker"
+sections.state.denied_title            = "superbackup is not allowed to talk to Docker"
+sections.state.denied_body             = "docker-users" | "docker" | "The engine at {endpoint} is running but refused the connection. Your account is probably not in the {group} group."
+sections.state.denied_foot             = "superbackup never asks for administrator rights to read containers."
+sections.state.no_wsl_title            = "WSL is not installed on this PC"
+sections.state.no_wsl_body             = "There are no Linux distributions to back up. WSL is a Windows feature; installing it needs administrator rights and a restart."
+sections.state.hide_wsl                = "Hide the WSL section"
+sections.state.containers_summary      = "{running} of {total} containers are running on {context}."
+sections.state.count_on                = "{count} {what} on {context}."
+sections.state.wsl_summary             = "{running} of {total} distributions are running under WSL {version}."
+sections.state.snapshots_summary       = "1 snapshot is kept." | "{n} snapshots are kept."
+```
+
+### Settings: categories and cards
+
+```
+sections.settings.applies_immediately  = "Changes apply immediately"
+sections.settings.group_app            = "App"
+sections.settings.group_backups        = "Backups"
+sections.settings.group_integrations   = "Integrations"
+sections.settings.group_system         = "System"
+sections.settings.updates              = "Updates"
+sections.settings.vault                = "Vault & security"
+sections.settings.engine               = "Backup engine"
+sections.settings.containers           = "Containers & WSL"
+sections.settings.terminal             = "Terminal"
+sections.settings.service              = "Machine service"
+sections.settings.about                = "About"
+sections.settings.general_lead         = "This computer's name, how superbackup starts, and when scheduled backups are allowed to run."
+sections.settings.appearance_lead      = "Light or dark, the theme for each, and the accent colour."
+sections.settings.notifications_lead   = "What superbackup tells you about, and when a disk is too full to ignore."
+sections.settings.updates_lead         = "The version that is running, and whether a newer one has been released."
+sections.settings.vault_lead           = "Every passphrase and key superbackup uses. Locking stops backups and restores; it never hides what is already on this PC."
+sections.settings.bandwidth_lead       = "How much of the connection backups may use, and at which hours."
+sections.settings.engine_lead          = "Which kopia does the copying, why that one, and what it said when it was last run."
+sections.settings.containers_lead      = "Which Docker engine superbackup talks to, how containers and distributions are copied safely, and where large exports are staged."
+sections.settings.terminal_lead        = "The terminal panel under the content: its shell, its text, and what it asks before doing."
+sections.settings.service_lead         = "A machine-wide service that backs up this computer while nobody is signed in."
+sections.settings.advanced_lead        = "Logging, where files are kept, diagnostics, configuration kept in a git repository, and starting over."
+sections.settings.about_lead           = "What this is, who made it, and what it is built on."
+sections.settings.card_machine         = "This computer"
+sections.settings.card_startup         = "Starting up"
+sections.settings.card_manifest        = "At each destination"
+sections.settings.card_scheduling      = "Scheduling"
+sections.settings.card_scheduling_body = "When a scheduled run is allowed to start."
+sections.settings.card_pause           = "Pause backups"
+sections.settings.card_upcoming        = "Upcoming runs"
+sections.settings.card_quit            = "Quit superbackup"
+sections.settings.version              = "Version"
+sections.settings.trigger_schedule     = "Schedule"
+sections.settings.card_notify          = "Notifications"
+sections.settings.notif_try            = "Try it"
+sections.settings.notif_try_body       = "Sends one real notification, so you can see whether this computer shows them."
+sections.settings.card_version         = "This version"
+sections.settings.built_for            = "Built for"
+sections.settings.card_update          = "New versions"
+sections.settings.releases             = "Releases"
+sections.settings.releases_body        = "Every released version, with what changed in each. Opens in your browser."
+sections.settings.releases_open        = "Open the releases page"
+sections.settings.daemon_build         = "The background service is running"
+sections.settings.card_limits          = "Limits"
+sections.settings.card_window          = "Daily window"
+sections.settings.card_service         = "Machine service"
+sections.settings.service_config       = "The service's own configuration"
+sections.settings.service_no_platform  = "This platform has no machine-wide service."
+sections.settings.card_logging         = "Logging"
+sections.settings.locations_body       = "The background service owns these paths. superbackup doctor, on the command line, lists every one of them."
+sections.settings.card_diagnostics     = "Diagnostics"
+sections.settings.doctor_body          = "Checks the engine, the vault, the schedule and every destination, and says what it found."
+sections.settings.card_remote          = "Remote configuration"
+sections.settings.remote_cli           = "Remote configuration is set up from the command line in this build."
+sections.settings.remote_cli_body      = "The background service does not yet publish the remote settings to this window, so it cannot show or change them."
+sections.settings.card_reset           = "Reset"
+sections.settings.reset_settings_action = "Reset settings…"
+sections.settings.reset_all_action     = "Remove everything…"
+sections.settings.card_about           = "superbackup"
+```
+
+### Settings: Vault & security
+
+```
+sections.vault.unlocked                = "The vault is unlocked"
+sections.vault.locked                  = "The vault is locked"
+sections.vault.lock_now                = "Lock now"
+sections.vault.lock_key                = "Ctrl+L"
+sections.vault.unlock                  = "Unlock…"
+sections.vault.autolock                = "Lock automatically after"
+sections.vault.autolock_body           = "Counted from the last time you used the window. 0 locks as soon as the window closes."
+sections.vault.keychain                = "Store the vault key in {store}"
+sections.vault.keychain_body           = "Lets scheduled backups run while the vault is locked. Anything running as you can then ask {owner} for the key."
+sections.vault.passkeys                = "Passkeys"
+sections.vault.passkeys_body           = "Unlock with a security key or your fingerprint instead of typing the passphrase. The passphrase always still works."
+sections.vault.keys                    = "Master passphrase and keys"
+sections.vault.passphrase              = "Master passphrase"
+sections.vault.passphrase_body         = "Changing it re-wraps the vault. No repository needs re-creating."
+sections.vault.change                  = "Change…"
+sections.vault.export                  = "Encryption keys"
+sections.vault.export_body             = "A file that opens your backups on another computer. It is not encrypted: keep it somewhere that is not this PC, as carefully as the passphrase."
+sections.vault.export_action           = "Export encryption keys…"
+sections.vault.passkey_added           = "Added {when}"
+sections.vault.backups                 = "Vault backups"
+sections.vault.backups_open            = "Open folder"
+sections.vault.backups_body            = "None yet. They are written to {folder} whenever the vault changes." | "1 copy in {folder}" | "{n} copies in {folder}"
+sections.vault.backups_unknown         = "Copies of the vault from before each change to it."
+sections.vault.while_locked            = "While the vault is locked"
+sections.vault.still_works             = "Still works"
+sections.vault.needs_unlock            = "Needs unlocking"
+sections.vault.still_works             = "Looking at jobs, containers, distributions and snapshots · starting and stopping containers · opening a terminal · editing a job" | "Looking at jobs and snapshots · opening a terminal · editing a job"
+sections.vault.needs_unlock            = "Running a backup · restoring · testing a destination · showing a hidden environment value" | "Running a backup · restoring · testing a destination"
+sections.vault.reset                   = "Reset the vault"
+sections.vault.reset_body              = "Destroys every stored secret. Repositories whose passphrase was generated here cannot be opened again without an export."
+sections.vault.reset_action            = "Reset and start over…"
+```
+
+### Settings: Containers & WSL
+
+```
+sections.containers.card_engine        = "Docker engine"
+sections.containers.show               = "Show the Containers section"
+sections.containers.show_body          = "Auto shows it when an engine is found on this PC."
+sections.containers.auto               = "Auto"
+sections.containers.always             = "Always"
+sections.containers.never              = "Never"
+sections.containers.follow             = "Follow the docker command's current context"
+sections.containers.follow_body        = "When docker context use changes it, superbackup follows."
+sections.containers.no_contexts        = "No Docker engine was found on this PC, so there are no contexts to choose between."
+sections.containers.jobs_remember      = "Jobs remember the context they were made on."
+sections.containers.card_backups       = "Container backups"
+sections.containers.mode               = "While a container's volumes are copied"
+sections.containers.mode_body          = "The default for new jobs. Each job can choose its own."
+sections.containers.mode_stop          = "Stop the container — safest"
+sections.containers.mode_pause         = "Pause the container"
+sections.containers.mode_live          = "Copy while it runs — may be inconsistent"
+sections.containers.databases          = "Always stop known databases"
+sections.containers.databases_body     = "postgres, mysql, mariadb, mongo, redis and 9 more."
+sections.containers.timeout            = "Give a container this long to stop"
+sections.containers.timeout_body       = "After that it is left running and the run reports it."
+sections.containers.timeout            = "1 minute" | "{} minutes" | "{s} seconds"
+sections.containers.images             = "In a backup, keep images as"
+sections.containers.images_body        = "Images built on this PC are always kept in full."
+sections.containers.images_reference   = "Reference only"
+sections.containers.images_full        = "Full copy"
+sections.containers.card_wsl           = "WSL"
+sections.containers.show_wsl           = "Show the WSL section"
+sections.containers.show_wsl_body      = "Auto shows it when WSL is installed. Windows only."
+sections.containers.managed            = "Leave out distributions managed by other apps"
+sections.containers.managed_none       = "Distributions that Docker Desktop and similar apps set up are listed, dimmed, and never backed up."
+sections.containers.managed_body       = "Found: {}. They are listed, dimmed, and never backed up." | ", "
+sections.containers.in_use             = "If a distribution is in use when a scheduled backup starts"
+sections.containers.in_use_body        = "A whole-distribution backup has to stop it."
+sections.containers.in_use_wait        = "Wait up to 30 min, then skip"
+sections.containers.in_use_stop        = "Stop it anyway"
+sections.containers.in_use_skip        = "Skip this run"
+sections.containers.restart            = "Start it again afterwards"
+sections.containers.restart_body       = "Only if it was running before the backup."
+sections.containers.card_staging       = "Staging folder"
+sections.containers.staging_change     = "Change…"
+sections.containers.staging_default    = "The default folder, in this account's cache"
+sections.containers.staging_body       = "Whole-distribution exports and full image copies are written here first, backed up, then deleted. It needs room for the largest one."
+sections.containers.staging_inside_job = "That folder is inside a folder a job backs up. Choose one that no job copies."
+sections.containers.staging_largest    = "Largest item: {size} ({name})"
+sections.containers.staging_free       = "{size} free on {drive}"
+sections.containers.staging_short      = "Not enough room for {name}"
+sections.containers.staging_delete     = "Delete staging files after every run"
+sections.containers.staging_delete_body = "Off keeps the last export, which makes the next run faster to compare."
+```
+
+### Settings: Terminal
+
+```
+sections.terminal.card_shell           = "Shell and text"
+sections.terminal.shell                = "Default shell"
+sections.terminal.shell_body           = "What a new terminal opens. Opening another shell from the terminal's own menu changes it."
+sections.terminal.shell_looking        = "Open the terminal once and the shells found on this PC are listed here."
+sections.terminal.font                 = "Font size"
+sections.terminal.font_body            = "10 to 24. Ctrl+= and Ctrl+- change it in the terminal itself."
+sections.terminal.font_unit            = "px"
+sections.terminal.card_safety          = "Copying and pasting"
+sections.terminal.copy_on_select       = "Copy a selection as soon as it is made"
+sections.terminal.copy_on_select_body  = "It replaces whatever is on the clipboard, including a password copied a moment ago."
+sections.terminal.confirm_paste        = "Confirm multi-line paste"
+sections.terminal.confirm_paste_body   = "A paste with a line break in it runs the moment it lands. Into an administrator terminal the question is asked whatever this says."
+sections.terminal.card_elevated        = "Administrator terminals"
+sections.terminal.close_on_lock        = "Close administrator terminals when the vault locks"
+sections.terminal.close_on_lock_body   = "Ordinary terminals are never closed by a lock; they only stop taking input."
+```
