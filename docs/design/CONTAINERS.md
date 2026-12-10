@@ -297,14 +297,32 @@ executes. The helper carries the labels `com.superbackup.role=helper` and
 `com.superbackup.run=<run id>` and is removed as soon as its stream ends; a
 crashed run's helpers are found by label and removed on the next start.
 
-**Which image the helper uses when the machine is offline.** It is never
-started, so *any* image works — it needs no shell. In order: the image of a
-container that uses the volume (certainly present); any other local image; and
-if the engine has no images at all, one we build from nothing: `POST
-/images/create?fromSrc=-` with a 10 KB tar holding one empty directory.
+**Which image the helper uses.** It is never started, so *any* image works —
+it needs no shell — and nothing is ever pulled. The first choice is one we
+build from nothing, once per engine: `POST /images/create?fromSrc=-` with a
+10 KB tar holding one empty directory, tagged `superbackup/helper:1`.
 **Measured on Kiri:** that produced a 10,240-byte image, and a never-started
 container from it read the volume to the same bytes as the alpine helper. No
 network at any point.
+
+An image that is already there (the image of a container that uses the volume
+is certainly present) is the fallback, not the first choice, for one reason
+found while building the client: an image that declares `VOLUME` makes the
+engine create an **anonymous volume** for every container made from it —
+including a helper that never runs. Database images all declare one. The
+helper is therefore removed with `?force=1&v=1`, which takes the container's
+anonymous volumes with it and leaves named ones alone. **Measured on Kiri**
+with the Rust client: after removing a helper that way, the named volume it
+had mounted was still there with its contents. That an anonymous volume
+appears for a `VOLUME` image is Docker's documented behaviour and was not
+separately measured.
+
+**Restore goes the same way in reverse**: a helper with the volume mounted
+read-write and a streamed `PUT …/archive` with no declared length (chunked).
+**Measured on Kiri** with the Rust client: a 300 KB tar streamed in 64 KiB
+pieces arrived whole, and the volume read back with contents, modes and
+owners intact; the archive of that volume restored into a second volume read
+back identical.
 
 **Fidelity of the tar.** **Measured on Kiri** with a volume built to be
 awkward, then confirmed against Kiri's source (`kiri-init/src/linux/copy.rs`):
@@ -807,7 +825,7 @@ unless told not to.
 | Network exists with another subnet | network inspect | use the existing one, warn | same |
 | Image tag now points at a different image | image list | **do not load** (loading moves the tag); warn; the user decides | load |
 | Image in reference-only mode, not present | image list | pull step | same |
-| Volume used by a running container | container list | n/a (new name) | must stop it first (destructive) |
+| Volume referred to by a container that is not being replaced | container list (running or not) | n/a (new name) | **blocked**: the engine will not delete a volume a container refers to, and unpacking over what is there leaves stale files behind. Restore it under a new name, or include that container in the restore |
 | Engine OS/architecture differs from the backup | `/version` | warn: images may not run | same |
 
 A port held by a *non-container* process cannot be seen from the API; the
@@ -815,7 +833,9 @@ start simply fails with the engine's message. Stated, not solved.
 
 ### 5.4 Partial restores
 
-- **Volumes only** — into new names or over existing ones.
+- **Volumes only** — into new names; or, with Replace, in place of an existing
+  volume that no container refers to (it is removed and made again, never
+  unpacked over — see the table above).
 - **One part to a file** — hand the user `volumes/<key>.tar` or
   `images/<key>.tar` in a folder they choose. This is the existing "restore a
   file from a snapshot" path, unchanged.
@@ -1491,6 +1511,20 @@ Collected, so none of it is mistaken for fact.
 11. `tar` from inside a distribution as a whole-system backup: not run.
 12. The inbox (pre-Store) `wsl.exe`: its listing format, name rules and flags.
 13. The forced stop before export on WSL older than 2.6.2 (hard stop assumed).
+14. The state words of `wsl --list --verbose` in languages other than
+    English. The parser goes by shape and treats a word it does not know as
+    "might be running", so a translation costs a needless warning, not a
+    wrong backup.
+15. From building the client (`crates/core/src/containers`): the streamed
+    (chunked) `PUT …/archive` and `POST /images/load`, and helper creation
+    with `HostConfig.Binds`, on any engine but Kiri; building the
+    `superbackup/helper:1` image through the Rust client on a real engine
+    (the request was run by hand in section 2.3; the client's version of it
+    is tested against a pretend engine only, because the real-engine tests
+    create nothing that is not named `sbtest-…`); that an engine refuses to
+    delete a volume a stopped container refers to (assumed by the restore
+    planner, which blocks instead of trying); and the anonymous volume a
+    `VOLUME`-declaring image gives a never-started helper.
 
 ## 11. Evidence log
 
@@ -1505,6 +1539,16 @@ removed. Read-only calls against the engine: `/_ping`, `/version`, `/info`,
 `/containers/json`, `/images/json`, `/volumes`, `/networks`, `/system/df`, and
 `GET /images/alpine/get`. WSL: `--version`, `--help`, `--list` and a registry
 read; nothing else.
+
+The client's own tests against the real engine
+(`crates/core/tests/containers_real_engine.rs`, all `#[ignore]`d) were run
+against Kiri and passed. Each run creates, under a fresh `sbtest-<random>`
+name and the same label, two volumes, three never-started helpers and one
+never-started bystander container (the volume round trip), or one container
+that is started, paused, resumed and stopped (the lifecycle test), and removes
+exactly those by id. The listings filtered on the label were empty afterwards,
+and the engine's containers (with their states), volumes and images were
+compared before and after and were identical.
 
 Kopia: the managed binary, run with a throwaway password against repositories
 under the session's temporary directory with their own `--config-file`,
