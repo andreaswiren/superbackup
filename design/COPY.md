@@ -2036,6 +2036,15 @@ the five `choosers.new_destination.name_*` suggestions. Nothing here says
 that a thing is unfinished: a kind that cannot be made into a job yet says
 where `Continue` goes instead.
 
+Keys in the sections above whose string is no longer drawn anywhere have no
+constant in `copy.rs` any more: `job.tab.*`, `job.dest.title`,
+`job.excl.title`, the total line of the exclusions panel, the schedule
+tooltips, `job.danger.title`, `dest.name.placeholder`, `onboarding.job.name`,
+`template.dev.eyebrow`, and of the old Settings pages `set.theme*` and those of
+`set.sec.*`, `set.remote.*` and the `settings.section.*` titles that the
+rebuilt Settings replaced. They stay written down here as the record of what
+the screens said.
+
 ### New job: what do you want to back up
 
 ```

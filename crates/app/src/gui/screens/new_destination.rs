@@ -549,11 +549,16 @@ impl App {
 
     pub(crate) fn show_new_destination(&mut self, ui: &mut Ui) {
         if self.screens.new_destination.machine.is_none() {
-            self.screens.new_destination.machine = Some(Machine::probe(&self.data.destinations));
-            self.screens
-                .destination_editor
-                .gdrive
-                .get_or_insert_with(superbackup_core::platform::gdrive::detect);
+            let looks = self.looks_at_this_pc;
+            let machine =
+                if looks { Machine::probe(&self.data.destinations) } else { Machine::default() };
+            self.screens.new_destination.machine = Some(machine);
+            if looks {
+                self.screens
+                    .destination_editor
+                    .gdrive
+                    .get_or_insert_with(superbackup_core::platform::gdrive::detect);
+            }
         }
         if !self.new_destination_offered(self.screens.new_destination.selected) {
             self.screens.new_destination.selected = Kind::Local;

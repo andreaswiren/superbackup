@@ -581,7 +581,8 @@ impl App {
 
     pub(crate) fn show_new_job(&mut self, ui: &mut Ui) {
         if self.screens.new_job.machine.is_none() {
-            self.screens.new_job.machine = Some(Machine::probe());
+            let machine = if self.looks_at_this_pc { Machine::probe() } else { Machine::default() };
+            self.screens.new_job.machine = Some(machine);
         }
         // A selection that is no longer offered — the engine stopped, the
         // section was hidden — falls back to the kind that always is.

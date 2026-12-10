@@ -133,6 +133,11 @@ pub struct App {
     /// The sidebar's `Start Docker Desktop` was pressed. Starting an engine
     /// is the daemon's to do; this is the request, waiting for it.
     pub engine_start_requested: bool,
+    /// The choosers may look at this PC — its folders, its disks, the
+    /// OneDrive and Google Drive apps — for their found lines. Only the
+    /// window that talks to a real daemon may: a test or a screenshot is
+    /// told what there is, and reads nothing of the machine it runs on.
+    pub(crate) looks_at_this_pc: bool,
     tokens: Tokens,
     style_installed: bool,
     system_dark: bool,
@@ -150,7 +155,9 @@ impl App {
     /// A window talking to a real daemon.
     pub fn new(ctx: &Context, endpoint: String, timeout: Duration) -> App {
         let daemon: Arc<dyn Daemon> = Arc::new(daemon::IpcDaemon::new(endpoint, timeout));
-        App::new_with_daemon(ctx, daemon)
+        let mut app = App::new_with_daemon(ctx, daemon);
+        app.looks_at_this_pc = true;
+        app
     }
 
     /// The same, told where its configuration lives.
@@ -216,6 +223,7 @@ impl App {
             found: sections::Found::default(),
             sections: sections::Store::unsaved(),
             engine_start_requested: false,
+            looks_at_this_pc: false,
             tokens,
             style_installed: true,
             system_dark,

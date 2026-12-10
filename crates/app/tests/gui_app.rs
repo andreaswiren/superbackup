@@ -3645,4 +3645,31 @@ mod choosers_and_the_job_editor {
             app.modal = None;
         }
     }
+
+    /// The found lines come from looking at the PC: its folders, its disks,
+    /// the OneDrive and Google Drive apps. Only the window that talks to a
+    /// real daemon does that. One built any other way — every test here, the
+    /// gallery — is told what there is, and where nobody told it, it has
+    /// found nothing rather than gone and looked.
+    #[test]
+    fn a_window_without_a_real_daemon_looks_at_nothing_on_this_pc() {
+        let (mut app, ctx, _) = seeded_app();
+        // As if nobody had told it anything, which is what a window built
+        // without `preview_mode` would be.
+        app.screens.new_job.machine = None;
+        app.screens.new_destination = Default::default();
+        app.screens.destination_editor.gdrive = None;
+
+        app.go(Route::NewJob);
+        frame(&mut app, &ctx, WIDE);
+        assert_eq!(app.screens.new_job.machine, Some(new_job::Machine::default()));
+
+        app.go(Route::NewDestination);
+        frame(&mut app, &ctx, WIDE);
+        assert_eq!(app.screens.new_destination.machine, Some(new_destination::Machine::default()));
+        assert!(
+            app.screens.destination_editor.gdrive.is_none(),
+            "the chooser looked for the Google Drive app"
+        );
+    }
 }
