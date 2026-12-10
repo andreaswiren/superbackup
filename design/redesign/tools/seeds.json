@@ -1,0 +1,255 @@
+{
+ "accents": [
+  {
+   "id": "copper",
+   "name": "Copper",
+   "dark": "#E08A5C",
+   "light": "#B04E25"
+  },
+  {
+   "id": "gold",
+   "name": "Gold",
+   "dark": "#D9B24C",
+   "light": "#8A6500"
+  },
+  {
+   "id": "rose",
+   "name": "Rose",
+   "dark": "#E57C93",
+   "light": "#B83B5E"
+  },
+  {
+   "id": "orchid",
+   "name": "Orchid",
+   "dark": "#C792EA",
+   "light": "#8E44B8"
+  },
+  {
+   "id": "iris",
+   "name": "Iris",
+   "dark": "#9D8CF0",
+   "light": "#5F4BC9"
+  },
+  {
+   "id": "azure",
+   "name": "Azure",
+   "dark": "#5B9BFF",
+   "light": "#1F62C7"
+  },
+  {
+   "id": "teal",
+   "name": "Teal",
+   "dark": "#45B8AC",
+   "light": "#0F766E"
+  },
+  {
+   "id": "fern",
+   "name": "Fern",
+   "dark": "#7BBF6A",
+   "light": "#3E7B2F"
+  }
+ ],
+ "themes": [
+  {
+   "id": "graphite",
+   "name": "Graphite",
+   "dark": true,
+   "description": "The default. Pure neutral dark gray with a copper accent; no colour cast in any surface.",
+   "seeds": {
+    "shell": "#161616",
+    "canvas": "#1E1E1E",
+    "surface": "#262626",
+    "raised": "#2F2F2F",
+    "border": "#383838",
+    "text": "#EDEDED",
+    "text_muted": "#9C9C9C",
+    "accent": "#E08A5C",
+    "success": "#5FBF77",
+    "warning": "#E2B341",
+    "danger": "#F26D6D",
+    "info": "#56B9B0"
+   }
+  },
+  {
+   "id": "ash",
+   "name": "Ash",
+   "dark": true,
+   "description": "A lighter, softer gray for bright rooms; lower contrast between shell and panels, sand accent.",
+   "seeds": {
+    "shell": "#272727",
+    "canvas": "#2F2F2F",
+    "surface": "#383838",
+    "raised": "#424242",
+    "border": "#4D4D4D",
+    "text": "#EBEBEB",
+    "text_muted": "#B0B0B0",
+    "accent": "#D8B483",
+    "success": "#6CC784",
+    "warning": "#E6BC55",
+    "danger": "#F58080",
+    "info": "#66C2BA"
+   }
+  },
+  {
+   "id": "carbon",
+   "name": "Carbon",
+   "dark": true,
+   "description": "True black for OLED panels. Shell and canvas are #000000; panels are separated by hairlines, not fills.",
+   "seeds": {
+    "shell": "#000000",
+    "canvas": "#000000",
+    "surface": "#0D0D0D",
+    "raised": "#1A1A1A",
+    "border": "#2A2A2A",
+    "text": "#F2F2F2",
+    "text_muted": "#9E9E9E",
+    "accent": "#F0935F",
+    "success": "#5FCB7C",
+    "warning": "#EDBB45",
+    "danger": "#FF7373",
+    "info": "#57C4BA"
+   }
+  },
+  {
+   "id": "umber",
+   "name": "Umber",
+   "dark": true,
+   "description": "Warm brown-gray, like a dim desk lamp; terracotta accent.",
+   "seeds": {
+    "shell": "#1A1613",
+    "canvas": "#221D19",
+    "surface": "#2B2520",
+    "raised": "#352E28",
+    "border": "#413831",
+    "text": "#F0E9E1",
+    "text_muted": "#A99C90",
+    "accent": "#E3826A",
+    "success": "#7DBE6E",
+    "warning": "#E5B549",
+    "danger": "#F0696B",
+    "info": "#5FB8A8"
+   }
+  },
+  {
+   "id": "plum",
+   "name": "Plum",
+   "dark": true,
+   "description": "Aubergine-tinted dark with an orchid accent.",
+   "seeds": {
+    "shell": "#18141B",
+    "canvas": "#201B24",
+    "surface": "#29232E",
+    "raised": "#332C39",
+    "border": "#3F3747",
+    "text": "#EEE9F2",
+    "text_muted": "#A49AAD",
+    "accent": "#C792EA",
+    "success": "#62C482",
+    "warning": "#E3B548",
+    "danger": "#F56F7C",
+    "info": "#5CBFC0"
+   }
+  },
+  {
+   "id": "slate",
+   "name": "Slate",
+   "dark": true,
+   "description": "The previous superbackup look: blue-tinted slate with a blue accent. The only blue-leaning theme.",
+   "seeds": {
+    "shell": "#101318",
+    "canvas": "#14171C",
+    "surface": "#1B1F26",
+    "raised": "#232833",
+    "border": "#2A303B",
+    "text": "#E8ECF2",
+    "text_muted": "#8A94A1",
+    "accent": "#5B9BFF",
+    "success": "#4FBF6B",
+    "warning": "#E0A83A",
+    "danger": "#FF6B72",
+    "info": "#69AEFF"
+   }
+  },
+  {
+   "id": "contrast",
+   "name": "Contrast",
+   "dark": true,
+   "high_contrast": true,
+   "description": "High contrast: black surfaces, white text, visible borders on everything, yellow accent. Text meets 7:1.",
+   "seeds": {
+    "shell": "#000000",
+    "canvas": "#000000",
+    "surface": "#0A0A0A",
+    "raised": "#161616",
+    "border": "#8F8F8F",
+    "text": "#FFFFFF",
+    "text_muted": "#D6D6D6",
+    "accent": "#FFD21F",
+    "success": "#5CFF95",
+    "warning": "#FFB833",
+    "danger": "#FF8080",
+    "info": "#66E5E5"
+   }
+  },
+  {
+   "id": "paper",
+   "name": "Paper",
+   "dark": false,
+   "description": "Neutral light: gray shell, white panels, dark copper accent.",
+   "seeds": {
+    "shell": "#E9E9E9",
+    "canvas": "#F6F6F6",
+    "surface": "#FFFFFF",
+    "raised": "#EFEFEF",
+    "border": "#DCDCDC",
+    "text": "#1B1B1B",
+    "text_muted": "#666666",
+    "accent": "#B04E25",
+    "success": "#1B7A3D",
+    "warning": "#8A5B00",
+    "danger": "#C1292F",
+    "info": "#0E7470"
+   }
+  },
+  {
+   "id": "sand",
+   "name": "Sand",
+   "dark": false,
+   "description": "Warm light: cream panels on a linen shell, rust accent. Easy on the eyes at night.",
+   "seeds": {
+    "shell": "#E8E1D5",
+    "canvas": "#F5F0E6",
+    "surface": "#FFFCF6",
+    "raised": "#EEE8DC",
+    "border": "#DAD2C3",
+    "text": "#2A2520",
+    "text_muted": "#6B6257",
+    "accent": "#A44A1C",
+    "success": "#2F7436",
+    "warning": "#855600",
+    "danger": "#B92F2F",
+    "info": "#1D726B"
+   }
+  },
+  {
+   "id": "sage",
+   "name": "Sage",
+   "dark": false,
+   "description": "Light gray-green, calm and low-saturation; deep green accent.",
+   "seeds": {
+    "shell": "#E1E7DF",
+    "canvas": "#F0F4EE",
+    "surface": "#FBFDFA",
+    "raised": "#E8EEE5",
+    "border": "#D1D9CE",
+    "text": "#1D241F",
+    "text_muted": "#5C675E",
+    "accent": "#2A7658",
+    "success": "#2B7A3B",
+    "warning": "#845700",
+    "danger": "#BC2E35",
+    "info": "#256E86"
+   }
+  }
+ ]
+}
