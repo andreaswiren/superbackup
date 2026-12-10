@@ -51,6 +51,7 @@ pub mod remote;
 pub mod s3;
 pub mod secret;
 pub mod state;
+pub mod terminal;
 pub mod update;
 
 pub use error::{Error, ErrorCode, Result};

@@ -88,6 +88,14 @@ fn daemon_is_listening(paths: &Paths) -> bool {
 fn main() -> ExitCode {
     let parsed = cli::Cli::parse();
 
+    // -- terminal dock: the elevated half of an administrator terminal.
+    // Answered here, before a path is resolved or a file is read: it runs
+    // with more rights than whoever started it and needs none of that.
+    #[cfg(windows)]
+    if let Some(cli::Command::PtyHost(args)) = &parsed.command {
+        return cli::pty_host::run(args);
+    }
+
     // Modes that own a window rather than a terminal give the console back.
     // `daemon` deliberately keeps it: it logs to stdout and is usually run in a
     // terminal on purpose.

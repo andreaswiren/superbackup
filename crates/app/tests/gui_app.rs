@@ -584,3 +584,704 @@ fn visit(dir: &std::path::Path, f: &mut impl FnMut(&std::path::Path, &str)) {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// The terminal dock
+// ---------------------------------------------------------------------------
+//
+// Every terminal in these tests is a scripted one. A window built by
+// `App::new_with_daemon` has not been told where its data directory is, and
+// the dock takes that to mean "this is not the application": it starts no
+// shell, reads no preferences and writes none. See `gui::terminal`.
+
+mod terminal_dock {
+    use super::*;
+    use egui::{Event, Key, Modifiers};
+    use gui::terminal::layout::Axis;
+
+    const SIZE: egui::Vec2 = egui::vec2(1100.0, 720.0);
+    /// What the toolkit reports for the Ctrl key on Windows and Linux.
+    const CTRL: Modifiers = Modifiers::COMMAND.plus(Modifiers::CTRL);
+    const CTRL_SHIFT: Modifiers = CTRL.plus(Modifiers::SHIFT);
+
+    fn press(key: Key, modifiers: Modifiers) -> Event {
+        Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    /// One frame with keyboard input in it.
+    fn frame_with(
+        app: &mut App,
+        ctx: &egui::Context,
+        modifiers: Modifiers,
+        events: Vec<Event>,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SIZE)),
+            modifiers,
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| app.frame(ctx))
+    }
+
+    /// A window with one terminal open and holding the keyboard.
+    fn with_a_terminal() -> (App, egui::Context, Arc<MockHandler>) {
+        let (mut app, ctx, handler) = seeded_app();
+        app.go(gui::nav::Route::Dashboard);
+        app.terminal.new_tab();
+        // One frame to open it, and two for the focus to settle: the toolkit
+        // lets a widget keep Tab for itself only once it has had the focus
+        // for a whole frame.
+        for _ in 0..3 {
+            frame(&mut app, &ctx, SIZE);
+        }
+        assert_eq!(app.terminal.tab_count(), 1);
+        assert!(app.terminal.captures_keyboard(), "a new terminal did not take the keyboard");
+        // What a scripted shell "printed" when it opened is not input.
+        let _ = app.terminal.focused_script().expect("a scripted terminal").take_written();
+        (app, ctx, handler)
+    }
+
+    fn typed(app: &App) -> Vec<u8> {
+        app.terminal.focused_script().expect("a scripted terminal").written()
+    }
+
+    #[test]
+    fn ctrl_backtick_opens_the_dock_and_starts_nothing() {
+        let (mut app, ctx, _handler) = seeded_app();
+        frame(&mut app, &ctx, SIZE);
+        assert!(!app.terminal.is_open());
+        frame_with(&mut app, &ctx, CTRL, vec![press(Key::Backtick, CTRL)]);
+        assert!(app.terminal.is_open());
+        frame(&mut app, &ctx, SIZE);
+        assert_eq!(app.terminal.tab_count(), 0, "opening the dock must not start a shell");
+        frame_with(&mut app, &ctx, CTRL, vec![press(Key::Backtick, CTRL)]);
+        assert!(!app.terminal.is_open());
+    }
+
+    #[test]
+    fn ctrl_shift_t_opens_the_dock_with_a_terminal_in_it() {
+        let (mut app, ctx, _handler) = seeded_app();
+        frame(&mut app, &ctx, SIZE);
+        frame_with(&mut app, &ctx, CTRL_SHIFT, vec![press(Key::T, CTRL_SHIFT)]);
+        frame(&mut app, &ctx, SIZE);
+        assert!(app.terminal.is_open());
+        assert_eq!(app.terminal.tab_count(), 1);
+        assert!(app.terminal.captures_keyboard());
+    }
+
+    #[test]
+    fn what_is_typed_reaches_the_shell_including_tab_and_escape() {
+        let (mut app, ctx, _handler) = with_a_terminal();
+        frame_with(
+            &mut app,
+            &ctx,
+            Modifiers::NONE,
+            vec![
+                press(Key::L, Modifiers::NONE),
+                Event::Text("l".into()),
+                press(Key::S, Modifiers::NONE),
+                Event::Text("s".into()),
+                press(Key::Tab, Modifiers::NONE),
+                press(Key::Escape, Modifiers::NONE),
+                press(Key::Enter, Modifiers::NONE),
+            ],
+        );
+        assert_eq!(typed(&app), b"ls\t\x1b\r");
+        // And the terminal still has the keyboard: Tab did not move the
+        // focus to the next control, and Escape did not give it up.
+        frame(&mut app, &ctx, SIZE);
+        assert!(app.terminal.captures_keyboard());
+    }
+
+    /// The reason the window's shortcuts stand down while a terminal has the
+    /// keyboard. `Ctrl+R` is "search my history" to anyone in a shell; here it
+    /// was about to be "run every backup job".
+    #[test]
+    fn ctrl_r_in_a_terminal_is_the_shells_and_runs_no_job() {
+        let (mut app, ctx, handler) = with_a_terminal();
+        frame_with(&mut app, &ctx, CTRL, vec![press(Key::R, CTRL)]);
+        assert_eq!(typed(&app), b"\x12");
+        for _ in 0..10 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            frame(&mut app, &ctx, SIZE);
+        }
+        assert_eq!(handler.calls("job.run"), 0, "a key typed into a shell started a backup");
+
+        // The control: with the dock closed, the same key is the window's.
+        let (mut app, ctx, handler) = seeded_app();
+        app.go(gui::nav::Route::Dashboard);
+        frame(&mut app, &ctx, SIZE);
+        frame_with(&mut app, &ctx, CTRL, vec![press(Key::R, CTRL)]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline && handler.calls("job.run") == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            frame(&mut app, &ctx, SIZE);
+        }
+        assert!(handler.calls("job.run") > 0, "Ctrl+R stopped working outside the terminal");
+    }
+
+    #[test]
+    fn the_text_size_keys_change_the_terminal_and_stop_at_the_limits() {
+        let (mut app, ctx, _handler) = with_a_terminal();
+        assert_eq!(app.terminal.font_size(), 13.0);
+        frame_with(&mut app, &ctx, CTRL, vec![press(Key::Equals, CTRL)]);
+        assert_eq!(app.terminal.font_size(), 14.0);
+        for _ in 0..40 {
+            frame_with(&mut app, &ctx, CTRL, vec![press(Key::Equals, CTRL)]);
+        }
+        assert_eq!(app.terminal.font_size(), 24.0);
+        for _ in 0..40 {
+            frame_with(&mut app, &ctx, CTRL, vec![press(Key::Minus, CTRL)]);
+        }
+        assert_eq!(app.terminal.font_size(), 10.0);
+        frame_with(&mut app, &ctx, CTRL, vec![press(Key::Num0, CTRL)]);
+        assert_eq!(app.terminal.font_size(), 13.0);
+        assert_eq!(typed(&app), b"", "a text-size key was also sent to the shell");
+        // The window's own zoom must not have moved with it.
+        assert_eq!(ctx.zoom_factor(), 1.0);
+    }
+
+    #[test]
+    fn a_tab_splits_into_the_shapes_the_design_allows_and_no_further() {
+        let (mut app, ctx, _handler) = with_a_terminal();
+        app.terminal.split(Axis::SideBySide);
+        frame(&mut app, &ctx, SIZE);
+        assert_eq!(app.terminal.pane_count(), 2);
+        // The new pane has the focus. Beside its sibling, it can only be
+        // split the other way.
+        app.terminal.split(Axis::SideBySide);
+        frame(&mut app, &ctx, SIZE);
+        assert_eq!(app.terminal.pane_count(), 2, "three panes in a row were allowed");
+        app.terminal.split(Axis::Stacked);
+        frame(&mut app, &ctx, SIZE);
+        assert_eq!(app.terminal.pane_count(), 3);
+        // And a pane that is already a half of a half is as deep as it goes.
+        app.terminal.split(Axis::SideBySide);
+        app.terminal.split(Axis::Stacked);
+        frame(&mut app, &ctx, SIZE);
+        assert_eq!(app.terminal.pane_count(), 3);
+    }
+
+    #[test]
+    fn closing_the_last_pane_leaves_the_dock_open_and_empty() {
+        let (mut app, ctx, _handler) = with_a_terminal();
+        app.terminal.split(Axis::SideBySide);
+        frame(&mut app, &ctx, SIZE);
+        frame(&mut app, &ctx, SIZE);
+        frame_with(&mut app, &ctx, CTRL_SHIFT, vec![press(Key::W, CTRL_SHIFT)]);
+        assert_eq!(app.terminal.pane_count(), 1);
+        frame(&mut app, &ctx, SIZE);
+        frame(&mut app, &ctx, SIZE);
+        frame_with(&mut app, &ctx, CTRL_SHIFT, vec![press(Key::W, CTRL_SHIFT)]);
+        assert_eq!(app.terminal.tab_count(), 0);
+        assert!(app.terminal.is_open());
+        frame(&mut app, &ctx, SIZE);
+        assert!(!app.terminal.captures_keyboard());
+    }
+
+    #[test]
+    fn a_paste_of_more_than_one_line_waits_for_an_answer() {
+        let (mut app, ctx, _handler) = with_a_terminal();
+        frame_with(&mut app, &ctx, Modifiers::NONE, vec![Event::Paste("echo one".into())]);
+        assert_eq!(typed(&app), b"echo one");
+
+        frame_with(&mut app, &ctx, Modifiers::NONE, vec![Event::Paste("cd /\nrm -rf *".into())]);
+        assert!(app.terminal.paste_is_pending());
+        assert_eq!(typed(&app), b"echo one", "a multi-line paste ran before it was confirmed");
+
+        // Nothing typed while the question is up reaches the shell either.
+        frame_with(&mut app, &ctx, Modifiers::NONE, vec![Event::Text("y".into())]);
+        frame_with(&mut app, &ctx, Modifiers::NONE, vec![press(Key::Enter, Modifiers::NONE)]);
+        assert!(app.terminal.paste_is_pending());
+        assert_eq!(typed(&app), b"echo one");
+
+        frame_with(&mut app, &ctx, Modifiers::NONE, vec![press(Key::Escape, Modifiers::NONE)]);
+        assert!(!app.terminal.paste_is_pending());
+        assert_eq!(typed(&app), b"echo one", "Escape pasted");
+
+        frame_with(&mut app, &ctx, Modifiers::NONE, vec![Event::Paste("a\nb".into())]);
+        app.terminal.answer_paste(true);
+        assert_eq!(typed(&app), b"echo onea\rb");
+    }
+
+    #[test]
+    fn the_dock_takes_no_input_while_the_vault_is_locked() {
+        let (mut app, ctx, _handler) = with_a_terminal();
+        if let Some(s) = &mut app.data.snapshot {
+            s.unlocked = false;
+        }
+        frame(&mut app, &ctx, SIZE);
+        assert!(!app.terminal.captures_keyboard());
+        frame_with(&mut app, &ctx, Modifiers::NONE, vec![Event::Text("whoami".into())]);
+        assert_eq!(typed(&app), b"", "text typed at the lock screen reached a shell");
+        // The shell is still there when the vault opens again.
+        assert_eq!(app.terminal.tab_count(), 1);
+    }
+
+    #[test]
+    fn a_modal_takes_the_keyboard_from_the_terminal() {
+        let (mut app, ctx, _handler) = with_a_terminal();
+        let modal = gui::modals::Modal::every(&app.data).into_iter().next().expect("a modal");
+        app.open_modal(modal);
+        frame(&mut app, &ctx, SIZE);
+        frame_with(&mut app, &ctx, Modifiers::NONE, vec![Event::Text("x".into())]);
+        assert_eq!(typed(&app), b"");
+    }
+
+    #[test]
+    fn a_terminal_can_be_opened_in_a_folder_or_with_a_command() {
+        let (mut app, ctx, _handler) = seeded_app();
+        app.terminal.open_terminal_at(&std::env::temp_dir());
+        frame(&mut app, &ctx, SIZE);
+        assert!(app.terminal.is_open());
+        assert_eq!(app.terminal.tab_count(), 1);
+
+        let argv: Vec<String> = ["docker", "--context", "default", "exec", "-it", "abc123", "sh"]
+            .map(String::from)
+            .into();
+        app.terminal.open_with_argv("web-1", &argv, None).expect("a command to run");
+        frame(&mut app, &ctx, SIZE);
+        assert_eq!(app.terminal.tab_count(), 2);
+
+        assert!(app.terminal.open_with_argv("nothing", &[], None).is_err());
+        assert!(app.terminal.open_with_argv("nothing", &[String::new()], None).is_err());
+        frame(&mut app, &ctx, SIZE);
+        assert_eq!(app.terminal.tab_count(), 2);
+    }
+
+    #[test]
+    fn inserted_text_is_typed_but_never_run() {
+        use gui::terminal::InsertRefused;
+        let (mut app, ctx, _handler) = with_a_terminal();
+        assert_eq!(app.terminal.insert_into_focused("git status"), Ok(()));
+        assert_eq!(typed(&app), b"git status");
+        assert_eq!(app.terminal.insert_into_focused("git status\n"), Err(InsertRefused::WouldRun));
+        assert_eq!(typed(&app), b"git status");
+        frame(&mut app, &ctx, SIZE);
+
+        let (mut app, _ctx, _handler) = seeded_app();
+        assert_eq!(app.terminal.insert_into_focused("ls"), Err(InsertRefused::NoTerminal));
+    }
+
+    #[test]
+    fn every_screen_renders_with_the_dock_open_split_and_maximised() {
+        for theme in [superbackup_core::model::Theme::Light, superbackup_core::model::Theme::Dark] {
+            let (mut app, ctx, _handler) = with_a_terminal();
+            app.data.settings.theme = theme;
+            app.terminal.split(Axis::Stacked);
+            for size in [SIZE, egui::vec2(900.0, 600.0), egui::vec2(320.0, 200.0)] {
+                for route in gui::nav::Route::every() {
+                    app.go(route.clone());
+                    frame(&mut app, &ctx, size);
+                }
+            }
+            app.terminal.maximise(true);
+            for size in [SIZE, egui::vec2(900.0, 600.0), egui::vec2(320.0, 200.0)] {
+                frame(&mut app, &ctx, size);
+                frame(&mut app, &ctx, size);
+            }
+            assert!(app.terminal.is_maximised());
+            // The empty state, too.
+            app.terminal.maximise(false);
+            for _ in 0..4 {
+                frame_with(&mut app, &ctx, CTRL_SHIFT, vec![press(Key::W, CTRL_SHIFT)]);
+                frame(&mut app, &ctx, SIZE);
+            }
+            frame(&mut app, &ctx, egui::vec2(900.0, 600.0));
+        }
+    }
+
+    /// The dock must not cost a laptop its battery: a terminal with nothing
+    /// happening in it asks for no frames at all.
+    #[test]
+    fn an_idle_terminal_asks_for_no_repaints() {
+        let (mut app, ctx, _handler) = with_a_terminal();
+        if let Some(s) = &mut app.data.snapshot {
+            s.active_runs.clear();
+        }
+        app.data.settings.auto_lock_minutes = 0;
+        app.toasts.clear();
+        // The daemon's replies wake the window from another thread, whenever
+        // they happen to land, and a wake that lands just before a frame
+        // makes that frame ask for another. That is not the terminal's
+        // doing and not this test's subject, so it is waited out: what is
+        // asserted is that the window *becomes* idle and stays idle, which
+        // a terminal that kept asking for frames never would.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut quiet = 0;
+        while quiet < 5 && std::time::Instant::now() < deadline {
+            let output = frame_with(&mut app, &ctx, Modifiers::NONE, Vec::new());
+            let idle = output
+                .viewport_output
+                .values()
+                .all(|v| v.repaint_delay >= std::time::Duration::from_secs(1));
+            if idle {
+                quiet += 1;
+            } else {
+                quiet = 0;
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        assert!(quiet >= 5, "an idle terminal kept scheduling repaints");
+    }
+
+    // -- administrator terminals ------------------------------------------
+    //
+    // Scripted, every one of them: no test here asks Windows for anything.
+    // What is tested is what the dock does with an administrator's pane
+    // once it has one, and with each answer Windows can give.
+
+    /// A window with an ordinary tab and an administrator's tab, the second
+    /// selected and holding the keyboard.
+    fn with_an_administrator_terminal() -> (App, egui::Context, Arc<MockHandler>) {
+        let (mut app, ctx, handler) = seeded_app();
+        app.go(gui::nav::Route::Dashboard);
+        app.terminal.demo_elevation();
+        app.terminal.open_profile("pwsh", false);
+        app.terminal.open_profile("pwsh", true);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, SIZE);
+        }
+        assert_eq!(app.terminal.tab_count(), 2);
+        assert_eq!(app.terminal.elevated_panes(), 1);
+        assert!(app.terminal.focused_is_elevated());
+        assert!(app.terminal.captures_keyboard());
+        // Its first line is superbackup's, saying what it is.
+        let shown = app.terminal.focused_text().unwrap_or_default();
+        assert_eq!(
+            shown.lines().next().map(str::trim),
+            Some(gui::terminal::copy::ELEVATED_BANNER),
+            "{shown}"
+        );
+        let _ = app.terminal.focused_script().expect("a scripted terminal").take_written();
+        (app, ctx, handler)
+    }
+
+    /// One frame of the dock alone, so that what it has to say can be read
+    /// before the window turns it into a toast.
+    fn dock_frame(app: &mut App, ctx: &egui::Context) -> Vec<String> {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SIZE)),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            app.terminal.show(ctx, true);
+        });
+        app.terminal.take_notices()
+    }
+
+    fn lock(app: &mut App) {
+        if let Some(snapshot) = &mut app.data.snapshot {
+            snapshot.unlocked = false;
+        }
+    }
+
+    #[test]
+    fn splitting_an_administrator_pane_opens_an_ordinary_shell() {
+        for axis in [Axis::SideBySide, Axis::Stacked] {
+            let (mut app, ctx, _handler) = with_an_administrator_terminal();
+            app.terminal.split(axis);
+            for _ in 0..3 {
+                frame(&mut app, &ctx, SIZE);
+            }
+            assert_eq!(app.terminal.pane_count(), 2);
+            assert!(!app.terminal.focused_is_elevated(), "a split inherited administrator rights");
+            assert_eq!(app.terminal.elevated_panes(), 1);
+            // The new pane is an ordinary one in every other way too.
+            assert_eq!(app.terminal.insert_into_focused("git status"), Ok(()));
+        }
+    }
+
+    #[test]
+    fn only_the_keyboard_and_a_paste_reach_an_administrator_pane() {
+        use gui::terminal::InsertRefused;
+        let (mut app, ctx, _handler) = with_an_administrator_terminal();
+        assert_eq!(app.terminal.insert_into_focused("git status"), Err(InsertRefused::Elevated));
+        assert_eq!(typed(&app), b"", "text was inserted into an administrator's shell");
+
+        frame_with(&mut app, &ctx, Modifiers::NONE, vec![Event::Text("w".into())]);
+        assert_eq!(typed(&app), b"w");
+
+        // A tab opened from a command line is never an administrator's,
+        // whichever pane had the keyboard when it was asked for.
+        let argv = ["wsl.exe".to_string(), "-d".to_string(), "Ubuntu".to_string()];
+        app.terminal.open_with_argv("Ubuntu", &argv, None).expect("a command to run");
+        frame(&mut app, &ctx, SIZE);
+        assert_eq!(app.terminal.tab_count(), 3);
+        assert!(!app.terminal.focused_is_elevated());
+        assert_eq!(app.terminal.elevated_panes(), 1);
+    }
+
+    #[test]
+    fn a_paste_into_an_administrator_pane_asks_even_when_asking_is_turned_off() {
+        let (mut app, ctx, _handler) = with_an_administrator_terminal();
+        app.terminal.set_confirm_multiline_paste(false);
+        // Several lines, and one line that would run itself.
+        for text in ["cd /\nrm -rf *", "format c:\r\n", "whoami\n"] {
+            frame_with(&mut app, &ctx, Modifiers::NONE, vec![Event::Paste(text.into())]);
+            assert!(app.terminal.paste_is_pending(), "{text:?} was not asked about");
+            assert_eq!(typed(&app), b"", "{text:?} reached an administrator's shell unasked");
+            app.terminal.answer_paste(false);
+            frame(&mut app, &ctx, SIZE);
+            frame(&mut app, &ctx, SIZE);
+            assert_eq!(typed(&app), b"", "a paste that was refused was pasted");
+        }
+        // A line with nothing to run it is typed, as it would be anywhere.
+        frame_with(&mut app, &ctx, Modifiers::NONE, vec![Event::Paste("whoami".into())]);
+        assert!(!app.terminal.paste_is_pending());
+        assert_eq!(typed(&app), b"whoami");
+
+        // The switch that was turned off is the ordinary pane's, and there
+        // it is honoured.
+        app.terminal.split(Axis::SideBySide);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, SIZE);
+        }
+        let _ = app.terminal.focused_script().expect("a scripted terminal").take_written();
+        frame_with(&mut app, &ctx, Modifiers::NONE, vec![Event::Paste("a\nb".into())]);
+        assert!(!app.terminal.paste_is_pending());
+        assert_eq!(typed(&app), b"a\rb");
+    }
+
+    #[test]
+    fn locking_the_vault_closes_administrator_terminals_and_no_others() {
+        let (mut app, ctx, _handler) = with_an_administrator_terminal();
+        // An ordinary pane beside the administrator's, in the same tab.
+        app.terminal.split(Axis::SideBySide);
+        frame(&mut app, &ctx, SIZE);
+        // And a request Windows has not answered.
+        app.terminal.demo_elevation_pending();
+        assert_eq!(app.terminal.elevations_pending(), 1);
+        assert_eq!(app.terminal.sessions_alive(), 3);
+
+        lock(&mut app);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, SIZE);
+        }
+        assert_eq!(app.terminal.elevated_panes(), 0, "an administrator's shell outlived the lock");
+        assert_eq!(app.terminal.elevations_pending(), 0, "a request outlived the lock");
+        assert_eq!(app.terminal.tab_count(), 2);
+        assert_eq!(app.terminal.pane_count(), 1);
+        assert_eq!(app.terminal.sessions_alive(), 2, "an ordinary shell was closed by the lock");
+        // Said once, however long the window stays locked.
+        assert_eq!(
+            app.terminal.take_notices(),
+            [gui::terminal::copy::ELEVATED_CLOSED_ON_LOCK.to_string()]
+        );
+    }
+
+    #[test]
+    fn administrator_terminals_outlive_a_lock_only_where_the_owner_said_so() {
+        let (mut app, ctx, _handler) = with_an_administrator_terminal();
+        app.terminal.set_close_elevated_on_lock(false);
+        app.terminal.demo_elevation_pending();
+        lock(&mut app);
+        frame(&mut app, &ctx, SIZE);
+        assert_eq!(app.terminal.elevated_panes(), 1);
+        assert_eq!(app.terminal.elevations_pending(), 1);
+        assert!(app.terminal.take_notices().is_empty());
+        // It is still not typed into from the lock screen.
+        frame_with(&mut app, &ctx, Modifiers::NONE, vec![Event::Text("whoami".into())]);
+        assert_eq!(typed(&app), b"");
+    }
+
+    #[test]
+    fn a_declined_prompt_is_answered_quietly_and_opens_nothing() {
+        use superbackup_core::terminal::elevation::Elevation;
+        let (mut app, ctx, _handler) = with_a_terminal();
+        app.terminal.demo_elevation();
+        app.terminal.demo_elevation_pending();
+        // Waiting is not a terminal: nothing is opened on the strength of
+        // having asked.
+        frame(&mut app, &ctx, SIZE);
+        assert_eq!(app.terminal.elevations_pending(), 1);
+        assert_eq!(app.terminal.tab_count(), 1);
+        assert!(!app.terminal.any_elevated());
+
+        app.terminal.demo_elevation_answer(Some(Elevation::Declined));
+        assert_eq!(
+            dock_frame(&mut app, &ctx),
+            [gui::terminal::copy::ELEVATION_DECLINED.to_string()]
+        );
+        assert_eq!(app.terminal.elevations_pending(), 0);
+        assert_eq!(app.terminal.tab_count(), 1);
+        assert!(!app.terminal.any_elevated());
+        // And said once.
+        assert!(dock_frame(&mut app, &ctx).is_empty());
+    }
+
+    #[test]
+    fn a_request_that_fails_or_is_lost_says_why_and_opens_nothing() {
+        use superbackup_core::terminal::elevation::Elevation;
+        let (mut app, ctx, _handler) = with_a_terminal();
+        app.terminal.demo_elevation();
+
+        app.terminal.demo_elevation_pending();
+        let failed = Elevation::Failed("the host did not call back".into());
+        app.terminal.demo_elevation_answer(Some(failed));
+        let said = dock_frame(&mut app, &ctx);
+        assert_eq!(said.len(), 1);
+        assert!(said[0].contains("the host did not call back"), "{said:?}");
+
+        app.terminal.demo_elevation_pending();
+        app.terminal.demo_elevation_answer(None);
+        let said = dock_frame(&mut app, &ctx);
+        assert_eq!(said.len(), 1);
+        assert!(said[0].contains(gui::terminal::copy::ELEVATION_LOST), "{said:?}");
+
+        assert_eq!(app.terminal.elevations_pending(), 0);
+        assert_eq!(app.terminal.tab_count(), 1);
+        assert!(!app.terminal.any_elevated());
+    }
+
+    #[test]
+    fn a_granted_prompt_opens_a_tab_that_is_marked_and_takes_the_keyboard() {
+        use superbackup_core::terminal::elevation::Elevation;
+        use superbackup_core::terminal::{Session, Size};
+        let (mut app, ctx, _handler) = with_a_terminal();
+        app.terminal.demo_elevation();
+        app.terminal.demo_elevation_pending();
+        let (session, script) = Session::scripted(Size::DEFAULT, Arc::new(|| {}));
+        app.terminal.demo_elevation_answer(Some(Elevation::Opened(session)));
+        for _ in 0..3 {
+            frame(&mut app, &ctx, SIZE);
+        }
+        assert_eq!(app.terminal.elevations_pending(), 0);
+        assert_eq!(app.terminal.tab_count(), 2);
+        assert!(app.terminal.focused_is_elevated());
+        assert!(app.terminal.captures_keyboard());
+
+        let _ = script.take_written();
+        frame_with(&mut app, &ctx, Modifiers::NONE, vec![Event::Text("whoami".into())]);
+        assert_eq!(script.written(), b"whoami");
+    }
+
+    /// A dock nobody asked an administrator's shell of has none and is
+    /// waiting for none, whatever else is done with it.
+    #[test]
+    fn a_dock_starts_with_nothing_elevated_and_nothing_asked_for() {
+        let (mut app, ctx, _handler) = seeded_app();
+        app.terminal.set_open(true);
+        frame(&mut app, &ctx, SIZE);
+        assert_eq!(app.terminal.tab_count(), 0);
+        assert_eq!(app.terminal.elevated_panes(), 0);
+        assert_eq!(app.terminal.elevations_pending(), 0);
+        app.terminal.new_tab();
+        app.terminal.split(Axis::SideBySide);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, SIZE);
+        }
+        assert_eq!(app.terminal.pane_count(), 2);
+        assert!(!app.terminal.any_elevated());
+    }
+
+    #[test]
+    fn the_administrator_states_render_at_every_size_in_both_themes() {
+        for theme in [superbackup_core::model::Theme::Light, superbackup_core::model::Theme::Dark] {
+            let (mut app, ctx, _handler) = with_an_administrator_terminal();
+            app.data.settings.theme = theme;
+            app.terminal.split(Axis::Stacked);
+            app.terminal.demo_elevation_pending();
+            app.terminal.demo_menu();
+            frame_with(&mut app, &ctx, Modifiers::NONE, vec![Event::Paste("a\nb".into())]);
+            for size in [SIZE, egui::vec2(900.0, 600.0), egui::vec2(320.0, 200.0)] {
+                frame(&mut app, &ctx, size);
+                frame(&mut app, &ctx, size);
+            }
+            app.terminal.maximise(true);
+            for size in [SIZE, egui::vec2(320.0, 200.0)] {
+                frame(&mut app, &ctx, size);
+            }
+        }
+    }
+}
+
+/// The one test in this file that starts a real shell, and so the only one
+/// that shows the dock, the pseudo-terminal and a real program working
+/// together. It is run by hand:
+///
+/// ```text
+/// cargo test -p superbackup --test gui_app -- --ignored a_real_shell
+/// ```
+///
+/// It is not run with the rest because a dock that has been told it is the
+/// application's also looks for the machine's WSL distributions, which means
+/// running a program this test does not control.
+#[test]
+#[ignore = "starts a real shell and looks for the machine's own"]
+fn a_real_shell_in_the_dock_runs_what_is_typed() {
+    use egui::{Event, Key, Modifiers};
+    use std::time::{Duration, Instant};
+
+    const SIZE: egui::Vec2 = egui::vec2(1100.0, 720.0);
+    let dir = std::env::temp_dir().join(format!("superbackup-dock-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+
+    let (mut app, ctx, _handler) = seeded_app();
+    app.go(gui::nav::Route::Dashboard);
+    app.terminal.attach(&dir);
+    // The plainest shell there is, told to run nothing of the user's.
+    let argv: Vec<String> = if cfg!(windows) {
+        let root = std::env::var("SystemRoot").expect("SystemRoot");
+        vec![format!(r"{root}\System32\cmd.exe"), "/d".into()]
+    } else {
+        vec!["/bin/sh".into()]
+    };
+    app.terminal.open_with_argv("test shell", &argv, Some(&dir)).expect("a command");
+    for _ in 0..3 {
+        frame(&mut app, &ctx, SIZE);
+    }
+    assert_eq!(app.terminal.sessions_alive(), 1);
+    assert!(app.terminal.captures_keyboard());
+
+    let send = |app: &mut App, text: &str| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SIZE)),
+            events: vec![
+                Event::Text(text.to_string()),
+                Event::Key {
+                    key: Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.frame(ctx));
+    };
+
+    send(&mut app, "echo got:hello");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut seen = String::new();
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+        frame(&mut app, &ctx, SIZE);
+        seen = app.terminal.focused_text().unwrap_or_default();
+        // On a line of its own: the command line that was typed has the
+        // same words in it, after `echo`.
+        if seen.lines().any(|line| line.trim() == "got:hello") {
+            break;
+        }
+    }
+    assert!(
+        seen.lines().any(|line| line.trim() == "got:hello"),
+        "the shell did not run what was typed. It shows:\n{seen}"
+    );
+
+    send(&mut app, "exit");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline && app.terminal.sessions_alive() > 0 {
+        std::thread::sleep(Duration::from_millis(25));
+        frame(&mut app, &ctx, SIZE);
+    }
+    assert_eq!(app.terminal.sessions_alive(), 0, "the shell did not exit");
+    frame(&mut app, &ctx, SIZE);
+    let seen = app.terminal.focused_text().unwrap_or_default();
+    assert!(seen.contains("[process exited with code 0]"), "no exit line:\n{seen}");
+
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -174,6 +174,8 @@ being acceptable that day.
 | `keyring` | MIT / Apache-2.0 | Optional OS keychain storage |
 | `croner` | MIT | Cron expression evaluation |
 | `globset`, `walkdir` | MIT / Unlicense | Exclusion matching, tree walking |
+| `portable-pty` | MIT | Pseudo-terminals for the terminal dock: ConPTY on Windows, `openpty` elsewhere |
+| `vt100` | MIT | The terminal emulator: turns what a shell writes into a grid of cells. Parses untrusted bytes, and is why `vte` is in the tree |
 
 ---
 

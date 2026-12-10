@@ -47,6 +47,7 @@ pub mod identity;
 pub mod notify;
 pub mod onedrive;
 pub mod power;
+pub mod pty;
 pub mod service;
 pub mod shortcut;
 pub mod single_instance;

@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<bom xmlns="http://cyclonedx.org/schema/bom/1.5" serialNumber="urn:uuid:c3f6368a-04b9-57c9-9610-416029eea75b" version="1">
+<bom xmlns="http://cyclonedx.org/schema/bom/1.5" serialNumber="urn:uuid:e400f20b-b5d1-5968-a8be-6640fe01632a" version="1">
   <metadata>
-    <timestamp>2026-12-09T23:31:33Z</timestamp>
+    <timestamp>2026-12-10T01:41:37Z</timestamp>
     <lifecycles>
       <lifecycle>
         <phase>build</phase>
@@ -2154,6 +2154,34 @@
         <property name="superbackup:targets">all</property>
       </properties>
     </component>
+    <component type="library" bom-ref="registry+https://github.com/rust-lang/crates.io-index#cfg_aliases@0.1.1">
+      <author>Zicklag &lt;zicklag@katharostech.com&gt;</author>
+      <name>cfg_aliases</name>
+      <version>0.1.1</version>
+      <description>A tiny utility to help save you a lot of effort with long winded `#[cfg()]` checks.</description>
+      <scope>excluded</scope>
+      <hashes>
+        <hash alg="SHA-256">fd16c4719339c4530435d38e511904438d07cce7950afa3718a84ac36c10e89e</hash>
+      </hashes>
+      <licenses>
+        <expression>MIT</expression>
+      </licenses>
+      <purl>pkg:cargo/cfg_aliases@0.1.1</purl>
+      <externalReferences>
+        <reference type="documentation">
+          <url>https://docs.rs/cfg_aliases</url>
+        </reference>
+        <reference type="website">
+          <url>https://github.com/katharostech/cfg_aliases</url>
+        </reference>
+        <reference type="vcs">
+          <url>https://github.com/katharostech/cfg_aliases</url>
+        </reference>
+      </externalReferences>
+      <properties>
+        <property name="superbackup:targets">all</property>
+      </properties>
+    </component>
     <component type="library" bom-ref="registry+https://github.com/rust-lang/crates.io-index#cfg_aliases@0.2.2">
       <author>Zicklag &lt;zicklag@katharostech.com&gt;</author>
       <name>cfg_aliases</name>
@@ -3524,7 +3552,7 @@
         </reference>
       </externalReferences>
       <properties>
-        <property name="superbackup:targets">aarch64-unknown-linux-gnu,x86_64-unknown-linux-gnu</property>
+        <property name="superbackup:targets">all</property>
       </properties>
     </component>
     <component type="library" bom-ref="registry+https://github.com/rust-lang/crates.io-index#dpi@0.1.2">
@@ -4255,6 +4283,31 @@
       </externalReferences>
       <properties>
         <property name="superbackup:targets">aarch64-unknown-linux-gnu,x86_64-unknown-linux-gnu</property>
+      </properties>
+    </component>
+    <component type="library" bom-ref="registry+https://github.com/rust-lang/crates.io-index#filedescriptor@0.8.3">
+      <author>Wez Furlong</author>
+      <name>filedescriptor</name>
+      <version>0.8.3</version>
+      <description>More ergonomic wrappers around RawFd and RawHandle</description>
+      <scope>required</scope>
+      <hashes>
+        <hash alg="SHA-256">e40758ed24c9b2eeb76c35fb0aebc66c626084edd827e07e1552279814c6682d</hash>
+      </hashes>
+      <licenses>
+        <expression>MIT</expression>
+      </licenses>
+      <purl>pkg:cargo/filedescriptor@0.8.3</purl>
+      <externalReferences>
+        <reference type="documentation">
+          <url>https://docs.rs/filedescriptor</url>
+        </reference>
+        <reference type="vcs">
+          <url>https://github.com/wezterm/wezterm</url>
+        </reference>
+      </externalReferences>
+      <properties>
+        <property name="superbackup:targets">all</property>
       </properties>
     </component>
     <component type="library" bom-ref="registry+https://github.com/rust-lang/crates.io-index#filetime@0.2.29">
@@ -7649,6 +7702,28 @@
         <property name="superbackup:targets">all</property>
       </properties>
     </component>
+    <component type="library" bom-ref="registry+https://github.com/rust-lang/crates.io-index#nix@0.28.0">
+      <author>The nix-rust Project Developers</author>
+      <name>nix</name>
+      <version>0.28.0</version>
+      <description>Rust friendly bindings to *nix APIs</description>
+      <scope>required</scope>
+      <hashes>
+        <hash alg="SHA-256">ab2156c4fce2f8df6c499cc1c763e4394b7482525bf2a9701c9d79d215f519e4</hash>
+      </hashes>
+      <licenses>
+        <expression>MIT</expression>
+      </licenses>
+      <purl>pkg:cargo/nix@0.28.0</purl>
+      <externalReferences>
+        <reference type="vcs">
+          <url>https://github.com/nix-rust/nix</url>
+        </reference>
+      </externalReferences>
+      <properties>
+        <property name="superbackup:targets">all</property>
+      </properties>
+    </component>
     <component type="library" bom-ref="registry+https://github.com/rust-lang/crates.io-index#nix@0.29.0">
       <author>The nix-rust Project Developers</author>
       <name>nix</name>
@@ -9152,6 +9227,31 @@
         </reference>
         <reference type="vcs">
           <url>https://github.com/RustCrypto/universal-hashes</url>
+        </reference>
+      </externalReferences>
+      <properties>
+        <property name="superbackup:targets">all</property>
+      </properties>
+    </component>
+    <component type="library" bom-ref="registry+https://github.com/rust-lang/crates.io-index#portable-pty@0.9.0">
+      <author>Wez Furlong</author>
+      <name>portable-pty</name>
+      <version>0.9.0</version>
+      <description>Cross platform pty interface</description>
+      <scope>required</scope>
+      <hashes>
+        <hash alg="SHA-256">b4a596a2b3d2752d94f51fac2d4a96737b8705dddd311a32b9af47211f08671e</hash>
+      </hashes>
+      <licenses>
+        <expression>MIT</expression>
+      </licenses>
+      <purl>pkg:cargo/portable-pty@0.9.0</purl>
+      <externalReferences>
+        <reference type="documentation">
+          <url>https://docs.rs/portable-pty</url>
+        </reference>
+        <reference type="vcs">
+          <url>https://github.com/wezterm/wezterm</url>
         </reference>
       </externalReferences>
       <properties>
@@ -10782,6 +10882,30 @@
         <property name="superbackup:targets">all</property>
       </properties>
     </component>
+    <component type="library" bom-ref="registry+https://github.com/rust-lang/crates.io-index#serial2@0.2.39">
+      <name>serial2</name>
+      <version>0.2.39</version>
+      <description>Cross platform serial ports</description>
+      <scope>required</scope>
+      <hashes>
+        <hash alg="SHA-256">c924c7ef58d1fb741cfecb65b9b38a9e049841edd1e419544089f0cbb5a127e7</hash>
+      </hashes>
+      <licenses>
+        <expression>BSD-2-Clause OR Apache-2.0</expression>
+      </licenses>
+      <purl>pkg:cargo/serial2@0.2.39</purl>
+      <externalReferences>
+        <reference type="documentation">
+          <url>https://docs.rs/serial2</url>
+        </reference>
+        <reference type="vcs">
+          <url>https://github.com/de-vri-es/serial2-rs</url>
+        </reference>
+      </externalReferences>
+      <properties>
+        <property name="superbackup:targets">all</property>
+      </properties>
+    </component>
     <component type="library" bom-ref="registry+https://github.com/rust-lang/crates.io-index#sha1@0.10.7">
       <author>RustCrypto Developers</author>
       <name>sha1</name>
@@ -10879,6 +11003,50 @@
         </reference>
         <reference type="vcs">
           <url>https://github.com/hawkw/sharded-slab</url>
+        </reference>
+      </externalReferences>
+      <properties>
+        <property name="superbackup:targets">all</property>
+      </properties>
+    </component>
+    <component type="library" bom-ref="registry+https://github.com/rust-lang/crates.io-index#shared_library@0.1.9">
+      <author>Pierre Krieger &lt;pierre.krieger1708@gmail.com&gt;</author>
+      <name>shared_library</name>
+      <version>0.1.9</version>
+      <description>Easily bind to and load shared libraries</description>
+      <scope>required</scope>
+      <hashes>
+        <hash alg="SHA-256">5a9e7e0f2bfae24d8a5b5a66c5b257a83c7412304311512a0c054cd5e619da11</hash>
+      </hashes>
+      <licenses>
+        <expression>Apache-2.0 OR MIT</expression>
+      </licenses>
+      <purl>pkg:cargo/shared_library@0.1.9</purl>
+      <externalReferences>
+        <reference type="vcs">
+          <url>https://github.com/tomaka/shared_library/</url>
+        </reference>
+      </externalReferences>
+      <properties>
+        <property name="superbackup:targets">x86_64-pc-windows-msvc</property>
+      </properties>
+    </component>
+    <component type="library" bom-ref="registry+https://github.com/rust-lang/crates.io-index#shell-words@1.1.1">
+      <author>Tomasz Miąsko &lt;tomasz.miasko@gmail.com&gt;</author>
+      <name>shell-words</name>
+      <version>1.1.1</version>
+      <description>Process command line according to parsing rules of UNIX shell</description>
+      <scope>required</scope>
+      <hashes>
+        <hash alg="SHA-256">dc6fe69c597f9c37bfeeeeeb33da3530379845f10be461a66d16d03eca2ded77</hash>
+      </hashes>
+      <licenses>
+        <expression>MIT OR Apache-2.0</expression>
+      </licenses>
+      <purl>pkg:cargo/shell-words@1.1.1</purl>
+      <externalReferences>
+        <reference type="vcs">
+          <url>https://github.com/tmiasko/shell-words</url>
         </reference>
       </externalReferences>
       <properties>
@@ -13110,6 +13278,31 @@
         <property name="superbackup:targets">all</property>
       </properties>
     </component>
+    <component type="library" bom-ref="registry+https://github.com/rust-lang/crates.io-index#unicode-width@0.2.3">
+      <author>kwantam &lt;kwantam@gmail.com&gt;, Manish Goregaokar &lt;manishsmail@gmail.com&gt;</author>
+      <name>unicode-width</name>
+      <version>0.2.3</version>
+      <description>Determine displayed width of `char` and `str` types according to Unicode Standard Annex #11 rules. </description>
+      <scope>required</scope>
+      <hashes>
+        <hash alg="SHA-256">ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557</hash>
+      </hashes>
+      <licenses>
+        <expression>MIT OR Apache-2.0</expression>
+      </licenses>
+      <purl>pkg:cargo/unicode-width@0.2.3</purl>
+      <externalReferences>
+        <reference type="website">
+          <url>https://github.com/unicode-rs/unicode-width</url>
+        </reference>
+        <reference type="vcs">
+          <url>https://github.com/unicode-rs/unicode-width</url>
+        </reference>
+      </externalReferences>
+      <properties>
+        <property name="superbackup:targets">all</property>
+      </properties>
+    </component>
     <component type="library" bom-ref="registry+https://github.com/rust-lang/crates.io-index#unicode-xid@0.2.6">
       <author>erick.tryzelaar &lt;erick.tryzelaar@gmail.com&gt;, kwantam &lt;kwantam@gmail.com&gt;, Manish Goregaokar &lt;manishsmail@gmail.com&gt;</author>
       <name>unicode-xid</name>
@@ -13365,6 +13558,56 @@
         </reference>
         <reference type="vcs">
           <url>https://github.com/SergioBenitez/version_check</url>
+        </reference>
+      </externalReferences>
+      <properties>
+        <property name="superbackup:targets">all</property>
+      </properties>
+    </component>
+    <component type="library" bom-ref="registry+https://github.com/rust-lang/crates.io-index#vt100@0.18.1">
+      <author>Jesse Luehrs &lt;doy@tozt.net&gt;</author>
+      <name>vt100</name>
+      <version>0.18.1</version>
+      <description>Library for parsing terminal data</description>
+      <scope>required</scope>
+      <hashes>
+        <hash alg="SHA-256">eb05cdd19ae8707bf6a0a269972c07e6358103a7079faec749dec318a5b3dc23</hash>
+      </hashes>
+      <licenses>
+        <expression>MIT</expression>
+      </licenses>
+      <purl>pkg:cargo/vt100@0.18.1</purl>
+      <externalReferences>
+        <reference type="website">
+          <url>https://github.com/doy/vt100-rust</url>
+        </reference>
+        <reference type="vcs">
+          <url>https://github.com/doy/vt100-rust</url>
+        </reference>
+      </externalReferences>
+      <properties>
+        <property name="superbackup:targets">all</property>
+      </properties>
+    </component>
+    <component type="library" bom-ref="registry+https://github.com/rust-lang/crates.io-index#vte@0.15.0">
+      <author>Joe Wilm &lt;joe@jwilm.com&gt;, Christian Duerr &lt;contact@christianduerr.com&gt;</author>
+      <name>vte</name>
+      <version>0.15.0</version>
+      <description>Parser for implementing terminal emulators</description>
+      <scope>required</scope>
+      <hashes>
+        <hash alg="SHA-256">a5924018406ce0063cd67f8e008104968b74b563ee1b85dde3ed1f7cb87d3dbd</hash>
+      </hashes>
+      <licenses>
+        <expression>Apache-2.0 OR MIT</expression>
+      </licenses>
+      <purl>pkg:cargo/vte@0.15.0</purl>
+      <externalReferences>
+        <reference type="documentation">
+          <url>https://docs.rs/vte/</url>
+        </reference>
+        <reference type="vcs">
+          <url>https://github.com/alacritty/vte</url>
         </reference>
       </externalReferences>
       <properties>
@@ -14846,6 +15089,31 @@
         <property name="superbackup:targets">all</property>
       </properties>
     </component>
+    <component type="library" bom-ref="registry+https://github.com/rust-lang/crates.io-index#winreg@0.10.1">
+      <author>Igor Shaula &lt;gentoo90@gmail.com&gt;</author>
+      <name>winreg</name>
+      <version>0.10.1</version>
+      <description>Rust bindings to MS Windows Registry API</description>
+      <scope>required</scope>
+      <hashes>
+        <hash alg="SHA-256">80d0f4e272c85def139476380b12f9ac60926689dd2e01d4923222f40580869d</hash>
+      </hashes>
+      <licenses>
+        <expression>MIT</expression>
+      </licenses>
+      <purl>pkg:cargo/winreg@0.10.1</purl>
+      <externalReferences>
+        <reference type="documentation">
+          <url>https://docs.rs/winreg</url>
+        </reference>
+        <reference type="vcs">
+          <url>https://github.com/gentoo90/winreg-rs</url>
+        </reference>
+      </externalReferences>
+      <properties>
+        <property name="superbackup:targets">x86_64-pc-windows-msvc</property>
+      </properties>
+    </component>
     <component type="library" bom-ref="registry+https://github.com/rust-lang/crates.io-index#winresource@0.1.31">
       <author>Max Resch &lt;resch.max@gmail.com&gt;</author>
       <name>winresource</name>
@@ -16004,6 +16272,7 @@
       <dependency ref="registry+https://github.com/rust-lang/crates.io-index#keyring@3.6.3" />
       <dependency ref="registry+https://github.com/rust-lang/crates.io-index#notify-rust@4.18.0" />
       <dependency ref="registry+https://github.com/rust-lang/crates.io-index#notify@8.2.0" />
+      <dependency ref="registry+https://github.com/rust-lang/crates.io-index#portable-pty@0.9.0" />
       <dependency ref="registry+https://github.com/rust-lang/crates.io-index#rand@0.9.5" />
       <dependency ref="registry+https://github.com/rust-lang/crates.io-index#reqwest@0.13.4" />
       <dependency ref="registry+https://github.com/rust-lang/crates.io-index#semver@1.0.28" />
@@ -16017,6 +16286,7 @@
       <dependency ref="registry+https://github.com/rust-lang/crates.io-index#tokio@1.53.3" />
       <dependency ref="registry+https://github.com/rust-lang/crates.io-index#tracing@0.1.44" />
       <dependency ref="registry+https://github.com/rust-lang/crates.io-index#uuid@1.26.0" />
+      <dependency ref="registry+https://github.com/rust-lang/crates.io-index#vt100@0.18.1" />
       <dependency ref="registry+https://github.com/rust-lang/crates.io-index#walkdir@2.5.0" />
       <dependency ref="registry+https://github.com/rust-lang/crates.io-index#which@8.0.6" />
       <dependency ref="registry+https://github.com/rust-lang/crates.io-index#whoami@2.1.3" />
@@ -16379,6 +16649,7 @@
       <dependency ref="registry+https://github.com/rust-lang/crates.io-index#target-lexicon@0.12.16" />
     </dependency>
     <dependency ref="registry+https://github.com/rust-lang/crates.io-index#cfg-if@1.0.4" />
+    <dependency ref="registry+https://github.com/rust-lang/crates.io-index#cfg_aliases@0.1.1" />
     <dependency ref="registry+https://github.com/rust-lang/crates.io-index#cfg_aliases@0.2.2" />
     <dependency ref="registry+https://github.com/rust-lang/crates.io-index#cgl@0.3.2">
       <dependency ref="registry+https://github.com/rust-lang/crates.io-index#libc@0.2.189" />
@@ -16762,6 +17033,11 @@
     <dependency ref="registry+https://github.com/rust-lang/crates.io-index#field-offset@0.3.6">
       <dependency ref="registry+https://github.com/rust-lang/crates.io-index#memoffset@0.9.1" />
       <dependency ref="registry+https://github.com/rust-lang/crates.io-index#rustc_version@0.4.1" />
+    </dependency>
+    <dependency ref="registry+https://github.com/rust-lang/crates.io-index#filedescriptor@0.8.3">
+      <dependency ref="registry+https://github.com/rust-lang/crates.io-index#libc@0.2.189" />
+      <dependency ref="registry+https://github.com/rust-lang/crates.io-index#thiserror@1.0.69" />
+      <dependency ref="registry+https://github.com/rust-lang/crates.io-index#winapi@0.3.9" />
     </dependency>
     <dependency ref="registry+https://github.com/rust-lang/crates.io-index#filetime@0.2.29">
       <dependency ref="registry+https://github.com/rust-lang/crates.io-index#cfg-if@1.0.4" />
@@ -17406,6 +17682,12 @@
       <dependency ref="registry+https://github.com/rust-lang/crates.io-index#thiserror@2.0.20" />
       <dependency ref="registry+https://github.com/rust-lang/crates.io-index#unicode-xid@0.2.6" />
     </dependency>
+    <dependency ref="registry+https://github.com/rust-lang/crates.io-index#nix@0.28.0">
+      <dependency ref="registry+https://github.com/rust-lang/crates.io-index#bitflags@2.13.1" />
+      <dependency ref="registry+https://github.com/rust-lang/crates.io-index#cfg-if@1.0.4" />
+      <dependency ref="registry+https://github.com/rust-lang/crates.io-index#cfg_aliases@0.1.1" />
+      <dependency ref="registry+https://github.com/rust-lang/crates.io-index#libc@0.2.189" />
+    </dependency>
     <dependency ref="registry+https://github.com/rust-lang/crates.io-index#nix@0.29.0">
       <dependency ref="registry+https://github.com/rust-lang/crates.io-index#bitflags@2.13.1" />
       <dependency ref="registry+https://github.com/rust-lang/crates.io-index#cfg-if@1.0.4" />
@@ -17673,6 +17955,21 @@
       <dependency ref="registry+https://github.com/rust-lang/crates.io-index#cpufeatures@0.2.17" />
       <dependency ref="registry+https://github.com/rust-lang/crates.io-index#opaque-debug@0.3.1" />
       <dependency ref="registry+https://github.com/rust-lang/crates.io-index#universal-hash@0.5.1" />
+    </dependency>
+    <dependency ref="registry+https://github.com/rust-lang/crates.io-index#portable-pty@0.9.0">
+      <dependency ref="registry+https://github.com/rust-lang/crates.io-index#anyhow@1.0.104" />
+      <dependency ref="registry+https://github.com/rust-lang/crates.io-index#bitflags@1.3.2" />
+      <dependency ref="registry+https://github.com/rust-lang/crates.io-index#downcast-rs@1.2.1" />
+      <dependency ref="registry+https://github.com/rust-lang/crates.io-index#filedescriptor@0.8.3" />
+      <dependency ref="registry+https://github.com/rust-lang/crates.io-index#lazy_static@1.5.0" />
+      <dependency ref="registry+https://github.com/rust-lang/crates.io-index#libc@0.2.189" />
+      <dependency ref="registry+https://github.com/rust-lang/crates.io-index#log@0.4.34" />
+      <dependency ref="registry+https://github.com/rust-lang/crates.io-index#nix@0.28.0" />
+      <dependency ref="registry+https://github.com/rust-lang/crates.io-index#serial2@0.2.39" />
+      <dependency ref="registry+https://github.com/rust-lang/crates.io-index#shared_library@0.1.9" />
+      <dependency ref="registry+https://github.com/rust-lang/crates.io-index#shell-words@1.1.1" />
+      <dependency ref="registry+https://github.com/rust-lang/crates.io-index#winapi@0.3.9" />
+      <dependency ref="registry+https://github.com/rust-lang/crates.io-index#winreg@0.10.1" />
     </dependency>
     <dependency ref="registry+https://github.com/rust-lang/crates.io-index#potential_utf@0.1.6">
       <dependency ref="registry+https://github.com/rust-lang/crates.io-index#zerovec@0.11.8" />
@@ -17992,6 +18289,11 @@
     <dependency ref="registry+https://github.com/rust-lang/crates.io-index#serde_spanned@1.1.1">
       <dependency ref="registry+https://github.com/rust-lang/crates.io-index#serde_core@1.0.230" />
     </dependency>
+    <dependency ref="registry+https://github.com/rust-lang/crates.io-index#serial2@0.2.39">
+      <dependency ref="registry+https://github.com/rust-lang/crates.io-index#cfg-if@1.0.4" />
+      <dependency ref="registry+https://github.com/rust-lang/crates.io-index#libc@0.2.189" />
+      <dependency ref="registry+https://github.com/rust-lang/crates.io-index#windows-sys@0.61.2" />
+    </dependency>
     <dependency ref="registry+https://github.com/rust-lang/crates.io-index#sha1@0.10.7">
       <dependency ref="registry+https://github.com/rust-lang/crates.io-index#cfg-if@1.0.4" />
       <dependency ref="registry+https://github.com/rust-lang/crates.io-index#cpufeatures@0.2.17" />
@@ -18010,6 +18312,11 @@
     <dependency ref="registry+https://github.com/rust-lang/crates.io-index#sharded-slab@0.1.7">
       <dependency ref="registry+https://github.com/rust-lang/crates.io-index#lazy_static@1.5.0" />
     </dependency>
+    <dependency ref="registry+https://github.com/rust-lang/crates.io-index#shared_library@0.1.9">
+      <dependency ref="registry+https://github.com/rust-lang/crates.io-index#lazy_static@1.5.0" />
+      <dependency ref="registry+https://github.com/rust-lang/crates.io-index#libc@0.2.189" />
+    </dependency>
+    <dependency ref="registry+https://github.com/rust-lang/crates.io-index#shell-words@1.1.1" />
     <dependency ref="registry+https://github.com/rust-lang/crates.io-index#shlex@2.0.1" />
     <dependency ref="registry+https://github.com/rust-lang/crates.io-index#signal-hook-registry@1.4.8">
       <dependency ref="registry+https://github.com/rust-lang/crates.io-index#errno@0.3.14" />
@@ -18401,6 +18708,7 @@
     <dependency ref="registry+https://github.com/rust-lang/crates.io-index#unicode-segmentation@1.13.3" />
     <dependency ref="registry+https://github.com/rust-lang/crates.io-index#unicode-vo@0.1.0" />
     <dependency ref="registry+https://github.com/rust-lang/crates.io-index#unicode-width@0.1.14" />
+    <dependency ref="registry+https://github.com/rust-lang/crates.io-index#unicode-width@0.2.3" />
     <dependency ref="registry+https://github.com/rust-lang/crates.io-index#unicode-xid@0.2.6" />
     <dependency ref="registry+https://github.com/rust-lang/crates.io-index#universal-hash@0.5.1">
       <dependency ref="registry+https://github.com/rust-lang/crates.io-index#crypto-common@0.1.7" />
@@ -18442,6 +18750,15 @@
     </dependency>
     <dependency ref="registry+https://github.com/rust-lang/crates.io-index#version-compare@0.2.1" />
     <dependency ref="registry+https://github.com/rust-lang/crates.io-index#version_check@0.9.5" />
+    <dependency ref="registry+https://github.com/rust-lang/crates.io-index#vt100@0.18.1">
+      <dependency ref="registry+https://github.com/rust-lang/crates.io-index#itoa@1.0.18" />
+      <dependency ref="registry+https://github.com/rust-lang/crates.io-index#unicode-width@0.2.3" />
+      <dependency ref="registry+https://github.com/rust-lang/crates.io-index#vte@0.15.0" />
+    </dependency>
+    <dependency ref="registry+https://github.com/rust-lang/crates.io-index#vte@0.15.0">
+      <dependency ref="registry+https://github.com/rust-lang/crates.io-index#arrayvec@0.7.8" />
+      <dependency ref="registry+https://github.com/rust-lang/crates.io-index#memchr@2.8.3" />
+    </dependency>
     <dependency ref="registry+https://github.com/rust-lang/crates.io-index#walkdir@2.5.0">
       <dependency ref="registry+https://github.com/rust-lang/crates.io-index#same-file@1.0.6" />
       <dependency ref="registry+https://github.com/rust-lang/crates.io-index#winapi-util@0.1.11" />
@@ -18782,6 +19099,9 @@
     </dependency>
     <dependency ref="registry+https://github.com/rust-lang/crates.io-index#winnow@1.0.4">
       <dependency ref="registry+https://github.com/rust-lang/crates.io-index#memchr@2.8.3" />
+    </dependency>
+    <dependency ref="registry+https://github.com/rust-lang/crates.io-index#winreg@0.10.1">
+      <dependency ref="registry+https://github.com/rust-lang/crates.io-index#winapi@0.3.9" />
     </dependency>
     <dependency ref="registry+https://github.com/rust-lang/crates.io-index#winresource@0.1.31">
       <dependency ref="registry+https://github.com/rust-lang/crates.io-index#toml@1.1.4+spec-1.1.0" />
