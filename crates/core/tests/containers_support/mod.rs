@@ -1,0 +1,874 @@
+//! A pretend Docker engine that remembers what was done to it.
+//!
+//! `containers_engine.rs` has a fake that answers each request from a
+//! closure, which is right for testing the client one call at a time. The
+//! tests that drive a whole daemon need something that behaves like an
+//! engine *over* time: a container that is stopped stays stopped, stopping
+//! it is announced on the event stream, a container created with `--rm`
+//! is gone afterwards. This is that.
+//!
+//! It listens on a loopback port in the test's own process. Nothing here
+//! talks to a real engine, and every name, id, path and secret in it is
+//! invented.
+//!
+//! What a test can ask of it afterwards is the half that matters most:
+//! [`FakeDocker::changes`] is every request that was not a read, so "the
+//! daemon stopped exactly this container and did nothing else to anything"
+//! is an assertion on a list.
+
+#![allow(dead_code)]
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use superbackup_core::containers::docker::Endpoint;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::broadcast;
+
+/// A secret planted in every place an engine keeps one — environment, label
+/// value, command line. No reply, event or log line may ever contain it.
+pub const ENGINE_SECRET: &str = "s3cr3t-hunter2-never-leaves-the-engine";
+
+/// The running compose container: `shop-db-1`.
+pub const DB_ID: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+/// A stopped container outside any project: `scratch`.
+pub const SCRATCH_ID: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+/// A running container created with `--rm`: `oneshot`.
+pub const ONESHOT_ID: &str = "3333333333333333333333333333333333333333333333333333333333333333";
+/// A running container whose *name* is twelve hex digits — the beginning of
+/// nobody's id.
+pub const HEXNAME_ID: &str = "4444444444444444444444444444444444444444444444444444444444444444";
+pub const HEXNAME: &str = "abcdef012345";
+
+/// One container, as the fake engine holds it.
+#[derive(Debug, Clone)]
+pub struct FakeContainer {
+    pub id: String,
+    pub name: String,
+    pub image: String,
+    pub image_id: String,
+    pub path: String,
+    pub args: Vec<String>,
+    pub running: bool,
+    pub auto_remove: bool,
+    pub tty: bool,
+    pub env: Vec<String>,
+    pub labels: BTreeMap<String, String>,
+    pub stop_timeout: Option<i64>,
+    /// `(stream, line)`: 1 is standard output, 2 is standard error.
+    pub log: Vec<(u8, String)>,
+    pub volume: Option<String>,
+    pub network: String,
+    /// The `t` the engine was last given on a stop or restart.
+    pub last_timeout: Option<String>,
+}
+
+impl FakeContainer {
+    pub fn new(id: &str, name: &str, image: &str, running: bool) -> FakeContainer {
+        FakeContainer {
+            id: id.to_string(),
+            name: name.to_string(),
+            image: image.to_string(),
+            image_id: format!("sha256:{}", id[..1].repeat(64)),
+            path: "sleep".into(),
+            args: vec!["infinity".into()],
+            running,
+            auto_remove: false,
+            tty: false,
+            env: vec!["PATH=/usr/bin".into()],
+            labels: BTreeMap::new(),
+            stop_timeout: None,
+            log: Vec::new(),
+            volume: None,
+            network: "bridge".into(),
+            last_timeout: None,
+        }
+    }
+
+    fn state(&self) -> &'static str {
+        if self.running {
+            "running"
+        } else {
+            "exited"
+        }
+    }
+
+    fn summary(&self) -> Value {
+        let mounts: Vec<Value> = self
+            .volume
+            .iter()
+            .map(|volume| {
+                json!({
+                    "Type": "volume",
+                    "Name": volume,
+                    "Source": format!("/var/lib/fake-engine/volumes/{volume}/_data"),
+                    "Destination": "/data",
+                    "RW": true
+                })
+            })
+            .collect();
+        json!({
+            "Id": self.id,
+            "Names": [format!("/{}", self.name)],
+            "Image": self.image,
+            "ImageID": self.image_id,
+            "Command": format!("{} {}", self.path, self.args.join(" ")),
+            "Created": 1_796_860_000,
+            "State": self.state(),
+            "Status": if self.running { "Up 2 hours" } else { "Exited (0) 6 hours ago" },
+            "Ports": if self.running && self.name == "shop-db-1" {
+                json!([{"IP": "127.0.0.1", "PrivatePort": 5432, "PublicPort": 5432, "Type": "tcp"}])
+            } else {
+                Value::Null
+            },
+            "Labels": self.labels,
+            "Mounts": mounts,
+            "NetworkSettings": {"Networks": {self.network.clone(): {"IPAddress": "172.20.0.2"}}}
+        })
+    }
+
+    fn inspect(&self) -> Value {
+        let mounts = self.summary()["Mounts"].clone();
+        json!({
+            "Id": self.id,
+            "Name": format!("/{}", self.name),
+            "Created": "2026-12-01T08:00:00.000000000Z",
+            "Path": self.path,
+            "Args": self.args,
+            "Image": self.image_id,
+            "Platform": "linux",
+            "State": {
+                "Status": self.state(),
+                "Running": self.running,
+                "Paused": false,
+                "StartedAt": "2026-12-10T07:00:00Z"
+            },
+            "Config": {
+                "Image": self.image,
+                "Env": self.env,
+                "Labels": self.labels,
+                "Tty": self.tty,
+                "StopTimeout": self.stop_timeout
+            },
+            "HostConfig": {
+                "AutoRemove": self.auto_remove,
+                "NetworkMode": self.network,
+                "RestartPolicy": {"Name": "unless-stopped", "MaximumRetryCount": 0}
+            },
+            "Mounts": mounts,
+            "NetworkSettings": {
+                "Networks": {self.network.clone(): {"IPAddress": "172.20.0.2", "Aliases": ["db"]}}
+            }
+        })
+    }
+}
+
+/// Everything the fake engine holds.
+#[derive(Debug)]
+pub struct State {
+    pub containers: Vec<FakeContainer>,
+    /// `(method, path and query)` of every request, in order, with the API
+    /// version prefix removed.
+    asked: Vec<(String, String)>,
+    /// How many `/events` subscriptions are open right now.
+    event_streams: usize,
+    /// How many have ever been opened.
+    event_streams_opened: usize,
+    /// How long `/system/df` takes to answer.
+    pub df_delay: Duration,
+    /// Answer `/events` with an error, as an engine without them would.
+    pub no_events: bool,
+    /// The API version announced by `/_ping`.
+    pub api_version: String,
+}
+
+struct Shared {
+    state: Mutex<State>,
+    events: broadcast::Sender<String>,
+}
+
+/// The engine. Dropping it stops it.
+pub struct FakeDocker {
+    pub endpoint: Endpoint,
+    shared: Arc<Shared>,
+    accept: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for FakeDocker {
+    fn drop(&mut self) {
+        self.accept.abort();
+    }
+}
+
+/// The containers every test starts with.
+pub fn fixture() -> Vec<FakeContainer> {
+    let mut db = FakeContainer::new(DB_ID, "shop-db-1", "postgres:16", true);
+    db.path = "docker-entrypoint.sh".into();
+    db.args = vec!["postgres".into(), "-c".into(), format!("password={ENGINE_SECRET}")];
+    db.env = vec![
+        format!("POSTGRES_PASSWORD={ENGINE_SECRET}"),
+        format!("DATABASE_URL=postgres://shop:{ENGINE_SECRET}@db/shop"),
+        format!("MOTD={ENGINE_SECRET}"),
+        "PATH=/usr/local/bin:/usr/bin".into(),
+    ];
+    db.labels = BTreeMap::from([
+        ("com.docker.compose.project".to_string(), "shop".to_string()),
+        ("com.docker.compose.service".to_string(), "db".to_string()),
+        ("com.docker.compose.project.working_dir".to_string(), "/work/shop".to_string()),
+        (
+            "com.docker.compose.project.config_files".to_string(),
+            "/work/shop/compose.yaml".to_string(),
+        ),
+        (
+            "traefik.http.middlewares.auth.basicauth.users".to_string(),
+            format!("admin:{ENGINE_SECRET}"),
+        ),
+    ]);
+    db.stop_timeout = Some(45);
+    db.volume = Some("shop_db".into());
+    db.network = "shop_default".into();
+    db.log = vec![
+        (1, "2026-12-10T09:15:01.000000000Z database system is starting".into()),
+        (2, "2026-12-10T09:15:02.000000000Z warning: slow checkpoint".into()),
+        (1, "2026-12-10T09:15:03.000000000Z ready to accept connections".into()),
+        (
+            1,
+            "2026-12-10T09:15:04.000000000Z connecting with AWS_SECRET_ACCESS_KEY=abc/def+123"
+                .into(),
+        ),
+    ];
+
+    let scratch = FakeContainer::new(SCRATCH_ID, "scratch", "scratchpad:dev", false);
+
+    let mut oneshot = FakeContainer::new(ONESHOT_ID, "oneshot", "alpine:3", true);
+    oneshot.auto_remove = true;
+
+    let hexname = FakeContainer::new(HEXNAME_ID, HEXNAME, "alpine:3", true);
+
+    vec![db, scratch, oneshot, hexname]
+}
+
+impl FakeDocker {
+    /// Start an engine holding [`fixture`].
+    pub async fn start() -> FakeDocker {
+        FakeDocker::with(fixture()).await
+    }
+
+    pub async fn with(containers: Vec<FakeContainer>) -> FakeDocker {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind a loopback port");
+        FakeDocker::on(listener, containers)
+    }
+
+    /// Start on a port chosen earlier — how an engine that was off comes
+    /// back at the address it had.
+    pub async fn at(port: u16, containers: Vec<FakeContainer>) -> FakeDocker {
+        let listener =
+            TcpListener::bind(("127.0.0.1", port)).await.expect("bind the engine's old port");
+        FakeDocker::on(listener, containers)
+    }
+
+    fn on(listener: TcpListener, containers: Vec<FakeContainer>) -> FakeDocker {
+        let port = listener.local_addr().expect("local address").port();
+        let (events, _) = broadcast::channel(256);
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State {
+                containers,
+                asked: Vec::new(),
+                event_streams: 0,
+                event_streams_opened: 0,
+                df_delay: Duration::ZERO,
+                no_events: false,
+                api_version: "1.47".into(),
+            }),
+            events,
+        });
+        let serving = Arc::clone(&shared);
+        let accept = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let shared = Arc::clone(&serving);
+                tokio::spawn(async move {
+                    let _ = serve(socket, &shared).await;
+                });
+            }
+        });
+        FakeDocker { endpoint: Endpoint::Tcp { host: "127.0.0.1".into(), port }, shared, accept }
+    }
+
+    /// A loopback port with nothing listening on it: an engine that is off.
+    pub async fn free_port() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind a loopback port");
+        listener.local_addr().expect("local address").port()
+    }
+
+    pub fn port(&self) -> u16 {
+        match &self.endpoint {
+            Endpoint::Tcp { port, .. } => *port,
+            _ => unreachable!("the fake engine is always on a port"),
+        }
+    }
+
+    /// The address, as `containers.engines` reports it.
+    pub fn url(&self) -> String {
+        self.endpoint.url()
+    }
+
+    /// Look at, or change, what the engine holds.
+    pub fn state<T>(&self, with: impl FnOnce(&mut State) -> T) -> T {
+        with(&mut self.shared.state.lock().expect("the fake engine's state"))
+    }
+
+    pub fn container(&self, name: &str) -> Option<FakeContainer> {
+        self.state(|s| s.containers.iter().find(|c| c.name == name).cloned())
+    }
+
+    /// Every request so far, the ping excluded.
+    pub fn asked(&self) -> Vec<(String, String)> {
+        self.state(|s| s.asked.iter().filter(|(_, target)| target != "/_ping").cloned().collect())
+    }
+
+    /// Every request that was not a read: the engine's whole record of what
+    /// was *done* to it.
+    pub fn changes(&self) -> Vec<String> {
+        self.asked()
+            .into_iter()
+            .filter(|(method, _)| method != "GET" && method != "HEAD")
+            .map(|(method, target)| format!("{method} {target}"))
+            .collect()
+    }
+
+    /// How many `/events` subscriptions are open now.
+    pub fn event_streams(&self) -> usize {
+        self.state(|s| s.event_streams)
+    }
+
+    pub fn event_streams_opened(&self) -> usize {
+        self.state(|s| s.event_streams_opened)
+    }
+
+    /// Announce something on the event stream, as the engine would when it
+    /// happened by somebody else's hand.
+    pub fn emit(&self, kind: &str, action: &str, id: &str) {
+        let _ = self.shared.events.send(event_line(kind, action, id));
+    }
+
+    /// Stop answering, and hang up on everybody: the engine is quit.
+    pub fn quit(&self) {
+        self.accept.abort();
+        let _ = self.shared.events.send(HANG_UP.to_string());
+    }
+}
+
+const HANG_UP: &str = "\u{0}hang-up";
+
+fn event_line(kind: &str, action: &str, id: &str) -> String {
+    json!({
+        "Type": kind,
+        "Action": action,
+        "Actor": {"ID": id, "Attributes": {"name": "not-for-the-wire"}},
+        "time": 1_796_860_100,
+        "timeNano": 1_796_860_100_000_000_000u64
+    })
+    .to_string()
+        + "\n"
+}
+
+struct Answer {
+    status: u16,
+    headers: Vec<(&'static str, String)>,
+    body: Vec<u8>,
+}
+
+impl Answer {
+    fn json(status: u16, value: &Value) -> Answer {
+        Answer {
+            status,
+            headers: vec![("Content-Type", "application/json".into())],
+            body: value.to_string().into_bytes(),
+        }
+    }
+
+    fn empty(status: u16) -> Answer {
+        Answer { status, headers: Vec::new(), body: Vec::new() }
+    }
+
+    fn error(status: u16, message: &str) -> Answer {
+        Answer::json(status, &json!({ "message": message }))
+    }
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// `/v1.47/containers/json` → `/containers/json`.
+fn without_version(target: &str) -> &str {
+    if let Some(rest) = target.strip_prefix("/v") {
+        if let Some(slash) = rest.find('/') {
+            if rest[..slash].chars().all(|c| c.is_ascii_digit() || c == '.') {
+                return &rest[slash..];
+            }
+        }
+    }
+    target
+}
+
+fn query_value(query: &str, key: &str) -> Option<String> {
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == key).then(|| v.to_string())
+    })
+}
+
+/// Find a container the way an engine does: by id, then by name, then by
+/// the beginning of an id when that is unambiguous.
+fn resolve(containers: &[FakeContainer], reference: &str) -> Result<usize, Answer> {
+    if let Some(at) = containers.iter().position(|c| c.id == reference) {
+        return Ok(at);
+    }
+    if let Some(at) = containers.iter().position(|c| c.name == reference) {
+        return Ok(at);
+    }
+    let matching: Vec<usize> = containers
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !reference.is_empty() && c.id.starts_with(reference))
+        .map(|(at, _)| at)
+        .collect();
+    match matching.as_slice() {
+        [one] => Ok(*one),
+        [] => Err(Answer::error(404, &format!("No such container: {reference}"))),
+        _ => Err(Answer::error(
+            400,
+            &format!("multiple IDs found with provided prefix: {reference}"),
+        )),
+    }
+}
+
+async fn serve(mut socket: TcpStream, shared: &Arc<Shared>) -> std::io::Result<()> {
+    let mut buffer = Vec::new();
+    let head_end = loop {
+        if let Some(at) = find(&buffer, b"\r\n\r\n") {
+            break at;
+        }
+        let mut piece = [0u8; 4096];
+        let n = socket.read(&mut piece).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        buffer.extend_from_slice(&piece[..n]);
+    };
+    let head = String::from_utf8_lossy(&buffer[..head_end]).into_owned();
+    let mut request_line = head.split("\r\n").next().unwrap_or_default().split(' ');
+    let method = request_line.next().unwrap_or_default().to_string();
+    let target = without_version(request_line.next().unwrap_or_default()).to_string();
+    let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
+    let (path, query) = (path.to_string(), query.to_string());
+
+    shared.state.lock().expect("state").asked.push((method.clone(), target.clone()));
+
+    if method == "GET" && path == "/events" {
+        return serve_events(socket, shared).await;
+    }
+    if method == "GET" && path == "/system/df" {
+        let delay = shared.state.lock().expect("state").df_delay;
+        tokio::time::sleep(delay).await;
+    }
+    let answer = answer(shared, &method, &path, &query);
+
+    let mut out =
+        format!("HTTP/1.1 {} Whatever\r\nConnection: close\r\n", answer.status).into_bytes();
+    for (name, value) in &answer.headers {
+        out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+    }
+    // 204 and 304 have no body and must not declare one.
+    if answer.status != 204 && answer.status != 304 {
+        out.extend_from_slice(format!("Content-Length: {}\r\n", answer.body.len()).as_bytes());
+    }
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(&answer.body);
+    socket.write_all(&out).await?;
+    socket.flush().await
+}
+
+/// An open `/events` subscription: one chunk per event until the client
+/// goes away or the engine quits.
+async fn serve_events(mut socket: TcpStream, shared: &Arc<Shared>) -> std::io::Result<()> {
+    if shared.state.lock().expect("state").no_events {
+        let body = json!({ "message": "events are not implemented" }).to_string();
+        let out = format!(
+            "HTTP/1.1 501 Whatever\r\nConnection: close\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        socket.write_all(out.as_bytes()).await?;
+        return socket.flush().await;
+    }
+    let mut events = shared.events.subscribe();
+    {
+        let mut state = shared.state.lock().expect("state");
+        state.event_streams += 1;
+        state.event_streams_opened += 1;
+    }
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                Transfer-Encoding: chunked\r\n\r\n";
+    let result: std::io::Result<()> = async {
+        socket.write_all(head.as_bytes()).await?;
+        socket.flush().await?;
+        let mut scrap = [0u8; 64];
+        loop {
+            tokio::select! {
+                line = events.recv() => {
+                    let Ok(line) = line else { break };
+                    if line == HANG_UP {
+                        break;
+                    }
+                    socket.write_all(format!("{:x}\r\n", line.len()).as_bytes()).await?;
+                    socket.write_all(line.as_bytes()).await?;
+                    socket.write_all(b"\r\n").await?;
+                    socket.flush().await?;
+                }
+                // The client says nothing more on this connection, so
+                // anything read here is it hanging up.
+                read = socket.read(&mut scrap) => {
+                    if matches!(read, Ok(0) | Err(_)) {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    .await;
+    shared.state.lock().expect("state").event_streams -= 1;
+    result
+}
+
+fn answer(shared: &Arc<Shared>, method: &str, path: &str, query: &str) -> Answer {
+    let mut state = shared.state.lock().expect("state");
+    let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+    match (method, segments.as_slice()) {
+        ("GET", ["_ping"]) => Answer {
+            status: 200,
+            headers: vec![
+                ("Api-Version", state.api_version.clone()),
+                ("Ostype", "linux".to_string()),
+            ],
+            body: b"OK".to_vec(),
+        },
+        ("GET", ["version"]) => Answer::json(
+            200,
+            &json!({
+                "Version": "27.5.1",
+                "ApiVersion": state.api_version,
+                "Os": "linux",
+                "Arch": "amd64",
+                "Platform": {"Name": "Fake Engine"}
+            }),
+        ),
+        ("GET", ["containers", "json"]) => {
+            let all = query_value(query, "all").is_some_and(|v| v == "1" || v == "true");
+            let rows: Vec<Value> = state
+                .containers
+                .iter()
+                .filter(|c| all || c.running)
+                .map(FakeContainer::summary)
+                .collect();
+            Answer::json(200, &Value::Array(rows))
+        }
+        ("GET", ["containers", reference, "json"]) => match resolve(&state.containers, reference) {
+            Ok(at) => Answer::json(200, &state.containers[at].inspect()),
+            Err(refusal) => refusal,
+        },
+        ("GET", ["containers", reference, "logs"]) => match resolve(&state.containers, reference) {
+            Ok(at) => {
+                let container = &state.containers[at];
+                let timestamps = query_value(query, "timestamps").is_some_and(|v| v == "1");
+                let tail = query_value(query, "tail").and_then(|v| v.parse::<usize>().ok());
+                let skip = tail.map(|n| container.log.len().saturating_sub(n)).unwrap_or(0);
+                let mut body = Vec::new();
+                for (stream, line) in container.log.iter().skip(skip) {
+                    let text = if timestamps {
+                        line.clone()
+                    } else {
+                        line.split_once(' ').map(|(_, rest)| rest.to_string()).unwrap_or_default()
+                    };
+                    let payload = format!("{text}\n");
+                    if container.tty {
+                        body.extend_from_slice(payload.as_bytes());
+                    } else {
+                        body.extend_from_slice(&[*stream, 0, 0, 0]);
+                        body.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                        body.extend_from_slice(payload.as_bytes());
+                    }
+                }
+                let kind = if container.tty {
+                    "application/vnd.docker.raw-stream"
+                } else {
+                    "application/vnd.docker.multiplexed-stream"
+                };
+                Answer { status: 200, headers: vec![("Content-Type", kind.into())], body }
+            }
+            Err(refusal) => refusal,
+        },
+        ("POST", ["containers", reference, verb @ ("start" | "stop" | "restart")]) => {
+            let at = match resolve(&state.containers, reference) {
+                Ok(at) => at,
+                Err(refusal) => return refusal,
+            };
+            let id = state.containers[at].id.clone();
+            let timeout = query_value(query, "t");
+            let was_running = state.containers[at].running;
+            let (status, announce): (u16, Vec<&str>) = match *verb {
+                "start" if was_running => (304, vec![]),
+                "start" => {
+                    state.containers[at].running = true;
+                    (204, vec!["start"])
+                }
+                "stop" if !was_running => (304, vec![]),
+                "stop" => {
+                    state.containers[at].running = false;
+                    state.containers[at].last_timeout = timeout;
+                    (204, vec!["kill", "die", "stop"])
+                }
+                _ => {
+                    state.containers[at].running = true;
+                    state.containers[at].last_timeout = timeout;
+                    (204, vec!["kill", "die", "stop", "start", "restart"])
+                }
+            };
+            let mut lines: Vec<String> =
+                announce.iter().map(|action| event_line("container", action, &id)).collect();
+            if *verb == "stop" && status == 204 && state.containers[at].auto_remove {
+                state.containers.remove(at);
+                lines.push(event_line("container", "destroy", &id));
+            }
+            drop(state);
+            for line in lines {
+                let _ = shared.events.send(line);
+            }
+            Answer::empty(status)
+        }
+        ("GET", ["volumes"]) => Answer::json(
+            200,
+            &json!({
+                "Volumes": [
+                    {
+                        "Name": "shop_db",
+                        "Driver": "local",
+                        "Mountpoint": "/var/lib/fake-engine/volumes/shop_db/_data",
+                        "Labels": {"com.docker.compose.project": "shop", "note": ENGINE_SECRET},
+                        "CreatedAt": "2026-11-30T10:00:00Z"
+                    },
+                    {
+                        "Name": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+                        "Driver": "local",
+                        "Mountpoint": "/var/lib/fake-engine/volumes/0f0f/_data",
+                        "Labels": {"com.docker.volume.anonymous": ""}
+                    }
+                ],
+                "Warnings": null
+            }),
+        ),
+        ("GET", ["images", "json"]) => Answer::json(
+            200,
+            &json!([
+                {
+                    "Id": format!("sha256:{}", "1".repeat(64)),
+                    "RepoTags": ["postgres:16"],
+                    "RepoDigests": ["postgres@sha256:abcd"],
+                    "Size": 430_000_000,
+                    "SharedSize": -1
+                },
+                {
+                    "Id": format!("sha256:{}", "2".repeat(64)),
+                    "RepoTags": ["scratchpad:dev"],
+                    "RepoDigests": [],
+                    "Size": 7_000_000,
+                    "SharedSize": -1
+                }
+            ]),
+        ),
+        ("GET", ["networks"]) => Answer::json(
+            200,
+            &json!([
+                {"Id": "a".repeat(64), "Name": "bridge", "Driver": "bridge", "Scope": "local",
+                 "IPAM": {"Config": [{"Subnet": "172.17.0.0/16"}]}},
+                {"Id": "b".repeat(64), "Name": "shop_default", "Driver": "bridge",
+                 "Scope": "local",
+                 "Labels": {"com.docker.compose.project": "shop"},
+                 "IPAM": {"Config": [{"Subnet": "172.20.0.0/16"}]}}
+            ]),
+        ),
+        ("GET", ["system", "df"]) => Answer::json(
+            200,
+            &json!({
+                "LayersSize": 437_000_000,
+                "Volumes": [
+                    {"Name": "shop_db", "UsageData": {"Size": 50_331_648, "RefCount": 1}}
+                ],
+                "Containers": [{"Id": DB_ID, "SizeRw": 4096, "SizeRootFs": 430_000_000}]
+            }),
+        ),
+        _ => Answer::error(404, "page not found"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A pretend machine
+// ---------------------------------------------------------------------------
+
+use superbackup_core::containers::docker::endpoint::{Candidate, EngineProduct, Source};
+use superbackup_core::containers::docker::Discovery;
+use superbackup_core::containers::host::{Account, Host, Pending, WslOutput};
+use superbackup_core::containers::wsl::{RegisteredDistro, WslCommand};
+
+/// What `wsl.exe --list --verbose` prints for [`FakeHost::with_wsl`].
+pub const WSL_LISTING: &str = "  NAME              STATE           VERSION\n\
+                               * Ubuntu            Running         2\n\
+                               \x20 docker-desktop    Stopped         2\n";
+/// What `wsl.exe --version` prints for [`FakeHost::with_wsl`].
+pub const WSL_VERSION: &str = "WSL version: 2.6.2.0\nKernel version: 6.6.87.2-1\n";
+
+/// What a [`FakeHost`] says the machine is like. Every field can be changed
+/// while a daemon is using it.
+#[derive(Debug, Clone)]
+pub struct Machine {
+    pub candidates: Vec<Candidate>,
+    pub notes: Vec<String>,
+    pub docker_cli: bool,
+    pub account: Account,
+    /// Whether this is a machine that can have WSL at all.
+    pub windows: bool,
+    /// `(exit success, standard output)` of `wsl --list --verbose`, or
+    /// `None` for "there is no wsl.exe".
+    pub wsl_list: Option<(bool, String)>,
+    pub wsl_version: Option<(bool, String)>,
+    pub registered: Vec<RegisteredDistro>,
+}
+
+/// A [`Host`] that answers from memory and records what it was asked to run.
+#[derive(Debug)]
+pub struct FakeHost {
+    machine: Mutex<Machine>,
+    ran: Mutex<Vec<Vec<String>>>,
+}
+
+/// One place an engine might be, as discovery would describe it.
+pub fn candidate(
+    label: &str,
+    source: Source,
+    context: Option<&str>,
+    endpoint: &Endpoint,
+) -> Candidate {
+    Candidate {
+        label: label.to_string(),
+        source,
+        context: context.map(str::to_string),
+        description: None,
+        address: endpoint.url(),
+        endpoint: Ok(endpoint.clone()),
+        product: EngineProduct::Unknown,
+    }
+}
+
+impl FakeHost {
+    /// A person's Linux-like machine with nothing on it.
+    pub fn empty() -> Arc<FakeHost> {
+        Arc::new(FakeHost {
+            machine: Mutex::new(Machine {
+                candidates: Vec::new(),
+                notes: Vec::new(),
+                docker_cli: true,
+                account: Account::User,
+                windows: false,
+                wsl_list: None,
+                wsl_version: None,
+                registered: Vec::new(),
+            }),
+            ran: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// A machine whose current Docker context, `fake`, is this engine.
+    pub fn with_engine(engine: &FakeDocker) -> Arc<FakeHost> {
+        let host = FakeHost::empty();
+        host.set(|m| {
+            m.candidates =
+                vec![candidate("fake", Source::CurrentContext, Some("fake"), &engine.endpoint)];
+        });
+        host
+    }
+
+    /// Add a healthy WSL with two distributions to this machine.
+    pub fn with_wsl(self: Arc<Self>) -> Arc<FakeHost> {
+        self.set(|m| {
+            m.windows = true;
+            m.wsl_list = Some((true, WSL_LISTING.to_string()));
+            m.wsl_version = Some((true, WSL_VERSION.to_string()));
+        });
+        self
+    }
+
+    pub fn set(&self, change: impl FnOnce(&mut Machine)) {
+        change(&mut self.machine.lock().expect("the fake machine"));
+    }
+
+    /// Every `wsl.exe` argument list this host was asked to run.
+    pub fn ran(&self) -> Vec<Vec<String>> {
+        self.ran.lock().expect("the fake machine's record").clone()
+    }
+
+    fn machine(&self) -> Machine {
+        self.machine.lock().expect("the fake machine").clone()
+    }
+}
+
+impl Host for FakeHost {
+    fn discover(&self) -> Discovery {
+        let machine = self.machine();
+        Discovery { candidates: machine.candidates, notes: machine.notes }
+    }
+
+    fn docker_cli(&self) -> bool {
+        self.machine().docker_cli
+    }
+
+    fn account(&self) -> Account {
+        self.machine().account
+    }
+
+    fn has_wsl(&self) -> bool {
+        self.machine().windows
+    }
+
+    fn run_wsl<'a>(&'a self, command: &'a WslCommand) -> Pending<'a, std::io::Result<WslOutput>> {
+        Box::pin(async move {
+            let args = command.args_lossy();
+            self.ran.lock().expect("the fake machine's record").push(args.clone());
+            let machine = self.machine();
+            let script = if args.iter().any(|a| a == "--version") {
+                machine.wsl_version
+            } else {
+                machine.wsl_list
+            };
+            match script {
+                Some((success, text)) => Ok(WslOutput { success, stdout: text.into_bytes() }),
+                None => Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no wsl.exe here")),
+            }
+        })
+    }
+
+    fn registered_distros(&self) -> Vec<RegisteredDistro> {
+        self.machine().registered
+    }
+
+    fn disk_size(&self, _distro: &RegisteredDistro) -> Option<u64> {
+        Some(8 * 1024 * 1024 * 1024)
+    }
+}

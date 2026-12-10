@@ -545,6 +545,43 @@ async fn every_command_answers_or_refuses_cleanly() {
     run!("service.install", Request::ServiceInstall {});
     run!("service.uninstall", Request::ServiceUninstall {});
 
+    // -- containers and WSL -----------------------------------------------
+    // The harness is on a machine with no engine and no WSL — a test daemon
+    // is never shown the developer's own (see `daemon::containers` and
+    // `containers::host::NoHost`). So the listings answer "there is none"
+    // and everything that needs an engine refuses with a sentence saying so,
+    // which is what this test is about. What they do when there *is* one is
+    // `daemon_containers.rs`.
+    let some_id = "1".repeat(64);
+    run!("containers.engines", Request::ContainersEngines {});
+    run!("containers.list", Request::ContainersList { engine: None });
+    run!("containers.inspect", Request::ContainersInspect { engine: None, id: some_id.clone() });
+    run!("containers.volumes", Request::ContainersVolumes { engine: None });
+    run!("containers.images", Request::ContainersImages { engine: None });
+    run!("containers.networks", Request::ContainersNetworks { engine: None });
+    run!("containers.sizes", Request::ContainersSizes { engine: None, refresh: None });
+    run!("containers.start", Request::ContainersStart { engine: None, id: some_id.clone() });
+    run!(
+        "containers.stop",
+        Request::ContainersStop { engine: None, id: some_id.clone(), timeout_secs: None }
+    );
+    run!(
+        "containers.restart",
+        Request::ContainersRestart { engine: None, id: some_id.clone(), timeout_secs: Some(1) }
+    );
+    run!(
+        "containers.logs",
+        Request::ContainersLogs {
+            engine: None,
+            id: some_id.clone(),
+            tail: Some(10),
+            timestamps: None
+        }
+    );
+    run!("containers.terminal", Request::ContainersTerminal { engine: None, id: some_id });
+    run!("wsl.list", Request::WslList {});
+    run!("wsl.terminal", Request::WslTerminal { name: "Ubuntu".into(), user: None });
+
     // -- streaming --------------------------------------------------------
     let stream = client.subscribe(vec![Topic::Status]).await.expect("subscribe");
     drop(stream);

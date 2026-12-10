@@ -136,6 +136,9 @@ pub struct Runtime {
     pub notifier: Arc<Notifier>,
     /// The Google sign-in in progress, if there is one. See `daemon::google`.
     pub google: super::google::GoogleSessions,
+    /// Container engines and WSL: which machine is being looked at, who is
+    /// watching, and the last sizes. See `daemon::containers`.
+    pub containers: Arc<super::containers::Containers>,
 
     kopia: RwLock<Option<KopiaBinary>>,
     scheduler: RwLock<Option<SchedulerHandle>>,
@@ -235,6 +238,7 @@ impl Runtime {
             environment,
             notifier,
             google: super::google::GoogleSessions::new(),
+            containers: super::containers::Containers::new(),
             kopia: RwLock::new(None),
             scheduler: RwLock::new(None),
             active: Mutex::new(BTreeMap::new()),
@@ -371,15 +375,29 @@ impl Runtime {
     /// Push one item to IPC subscribers. Never blocks; a send with no
     /// receivers is the normal case when nothing is connected.
     pub fn publish(&self, item: StreamItem) {
+        // Subscribers that asked for the `containers` topic read a stream of
+        // their own (see `subscribe_stream`), which has to carry everything
+        // this one does. With none of them, this is one integer compared.
+        self.containers.forward(&item);
         if self.stream.send(item).is_err() {
             self.lost_events.fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    pub fn subscribe_stream(&self, _topics: &[Topic]) -> broadcast::Receiver<StreamItem> {
-        // Filtering by topic is the transport's job — it already does it in
-        // `StreamItem::matches` — so every subscriber gets the same receiver
-        // and the daemon keeps exactly one fan-out.
+    pub fn subscribe_stream(&self, topics: &[Topic]) -> broadcast::Receiver<StreamItem> {
+        // A subscription that includes `containers` is the one kind that
+        // costs something to serve: while it lasts, the daemon holds an event
+        // stream open to every container engine. So it reads from a second
+        // fan-out, whose receiver count is exactly "is anybody watching
+        // containers" — the watcher runs while that is above zero and at no
+        // other time. The second fan-out mirrors the first, so such a
+        // subscriber misses nothing.
+        if topics.contains(&Topic::Containers) {
+            return self.containers.watch();
+        }
+        // Otherwise filtering by topic is the transport's job — it already
+        // does it in `StreamItem::matches` — so every subscriber gets the
+        // same receiver.
         self.stream.subscribe()
     }
 

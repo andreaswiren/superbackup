@@ -37,6 +37,7 @@
 //! **Shutdown unwinds in the reverse order.** Stop accepting, stop the engine,
 //! let in-flight runs unwind (or cancel them), flush state, drop the lock.
 
+pub mod containers;
 pub mod content;
 pub mod dryrun;
 pub mod environment;
@@ -219,6 +220,22 @@ pub async fn run(
     events::spawn_event_log(Arc::clone(&runtime));
     events::spawn_held_notifications(Arc::clone(&runtime));
     environment.spawn_sampler();
+
+    // Container engines and WSL. The runtime starts out looking at a machine
+    // with nothing on it, and is shown the real one here — except under a
+    // pinned endpoint, which only the tests use. A test daemon that listed
+    // the developer's own containers would pass or fail by what they happened
+    // to have running, and one that could *stop* them has no business
+    // existing; tests install a machine of their own making instead.
+    //
+    // The watcher costs nothing until a client subscribes to the `containers`
+    // topic: no connection, no timer.
+    if hooks.endpoint.is_none() {
+        runtime.containers.install_host(Arc::new(
+            superbackup_core::containers::host::SystemHost::new(paths.service_scope),
+        ));
+    }
+    containers::spawn_watcher(&runtime);
 
     runtime.record_event(Event::info(
         "daemon.started",
