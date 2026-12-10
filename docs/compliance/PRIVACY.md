@@ -176,6 +176,68 @@ that are cancelled or fail.
 Logs record file **counts and sizes**, and paths only when a specific file
 fails. Everything written to a log passes through credential redaction first.
 
+## Containers and WSL
+
+superbackup can list the Docker containers and WSL distributions on this
+machine, show the end of a container's log, and start, stop and restart a
+container. All of it is local. Nothing described in this section leaves the
+machine, and **nothing from a container or a distribution is backed up in
+this release**, so none of it is at any destination either.
+
+### What is looked at, and when
+
+| What | When | How |
+|---|---|---|
+| `DOCKER_HOST`, `DOCKER_CONTEXT`, `DOCKER_CONFIG`, and Docker's configuration folder (`config.json` and the contexts beside it) | When something asks about containers, and by `doctor` | Read, the way the `docker` command reads them, to find where engines are. Never written |
+| A Docker engine's named pipe or socket | The same; and held open for as long as a window showing containers is, so that the list stays current | Local IPC with the engine. An engine on another machine is refused: only a named pipe, a Unix socket, or `tcp://` on the loopback interface is spoken to, and a context that needs TLS keys is refused rather than used |
+| `wsl.exe --list --verbose` and `wsl.exe --version` | When WSL is listed, and by `doctor` | Run as child processes, with no window. No other `wsl.exe` command is run in this release: the function that runs them refuses any command not marked read-only before a process is started |
+| The registry under `HKCU\Software\Microsoft\Windows\CurrentVersion\Lxss`, and the size of each distribution's disk file | When WSL is listed | Read. Nothing is written, and no distribution is started by being looked at |
+| `PATH`, for a `docker` command | With the above | Looked up. Not run |
+
+A running superbackup that nobody is looking at containers through does not
+talk to an engine at all: it holds no connection and no timer for them. The
+connection opens when a window asks to be told about changes and closes when
+the last such window does.
+
+### What is taken out of an engine, and what is not
+
+An engine will tell whoever asks everything about a container, including the
+passwords in its environment. superbackup takes less than it is offered, and
+the list is short enough to state in full:
+
+- **Passed on to the window and the command line:** a container's name, id,
+  image, state, ports, networks, Compose project and service; what it mounts
+  (a volume by name, a folder of yours by its path); the *names* of its
+  environment variables, each with a flag for "this name looks like a
+  secret"; the *keys* of its labels; and the start of its command line, after
+  the same credential redaction every log line gets and with the word after
+  a flag such as `--requirepass` masked.
+- **Never passed on, logged or stored:** the value of any environment
+  variable; the value of any label; where on its own disk an engine keeps a
+  volume. They are read into memory with the rest of the engine's answer and
+  dropped there. There is no request that returns them and no setting that
+  would add one.
+- **A container's log** is read only when you ask for that container's log.
+  You get a bounded tail — at most 2000 lines and half a megabyte — after
+  the credential redaction pass. superbackup writes none of it to a file:
+  not to its own log, not to the activity log.
+
+### What is written down
+
+Starting, stopping or restarting a container *through superbackup* adds one
+line to the activity log (`events.ndjson`) with the container's name and the
+first twelve characters of its id, and one line to superbackup's own log with
+the engine's address, the short id and what was asked. Listing and inspecting
+write nothing.
+
+### As a service
+
+A Windows service running under the system account has no Docker contexts of
+its own and is shown no WSL distributions, whatever the person at the keyboard
+has. superbackup says so — `doctor` and the lists report "cannot be seen from
+this account", not "there are none" — and does not go looking in another
+user's profile to get round it.
+
 ## The machine identifier
 
 superbackup generates a random UUID on first run to name your machine's folder
