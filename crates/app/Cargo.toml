@@ -88,24 +88,37 @@ destination folder per machine, and knows which of your folders are git \
 repositories with nothing pushed anywhere."""
 section = "utils"
 priority = "optional"
+# Where these paths start is not where it looks. cargo-deb resolves a source
+# against the directory of *this* manifest, crates/app, and everything below
+# lives at the workspace root — hence `../../`, exactly as `license-file`
+# above already had it. The one exception is `target/release/`, which is not a
+# path at all but a marker cargo-deb replaces with the real target directory.
+#
+# 0.11.1 shipped without a .deb or an .rpm because these said
+# `packaging/linux/superbackup.desktop`, cargo-deb looked for it under
+# crates/app, and the packaging step is allowed to fail without failing the
+# release. cargo-generate-rpm, below, tries the directory it is run from
+# first, so its paths are right as they are and must *not* be given the same
+# prefix. CI now builds both packages on every push, which is the only reason
+# to believe any of this paragraph.
 assets = [
     ["target/release/superbackup", "usr/bin/", "755"],
-    ["packaging/linux/superbackup.desktop", "usr/share/applications/", "644"],
-    ["assets/icons/png/superbackup-16.png", "usr/share/icons/hicolor/16x16/apps/superbackup.png", "644"],
-    ["assets/icons/png/superbackup-22.png", "usr/share/icons/hicolor/22x22/apps/superbackup.png", "644"],
-    ["assets/icons/png/superbackup-24.png", "usr/share/icons/hicolor/24x24/apps/superbackup.png", "644"],
-    ["assets/icons/png/superbackup-32.png", "usr/share/icons/hicolor/32x32/apps/superbackup.png", "644"],
-    ["assets/icons/png/superbackup-48.png", "usr/share/icons/hicolor/48x48/apps/superbackup.png", "644"],
-    ["assets/icons/png/superbackup-64.png", "usr/share/icons/hicolor/64x64/apps/superbackup.png", "644"],
-    ["assets/icons/png/superbackup-128.png", "usr/share/icons/hicolor/128x128/apps/superbackup.png", "644"],
-    ["assets/icons/png/superbackup-256.png", "usr/share/icons/hicolor/256x256/apps/superbackup.png", "644"],
-    ["assets/icons/png/superbackup-512.png", "usr/share/icons/hicolor/512x512/apps/superbackup.png", "644"],
-    ["assets/icons/superbackup.svg", "usr/share/icons/hicolor/scalable/apps/superbackup.svg", "644"],
-    ["README.md", "usr/share/doc/superbackup/README.md", "644"],
+    ["../../packaging/linux/superbackup.desktop", "usr/share/applications/", "644"],
+    ["../../assets/icons/png/superbackup-16.png", "usr/share/icons/hicolor/16x16/apps/superbackup.png", "644"],
+    ["../../assets/icons/png/superbackup-22.png", "usr/share/icons/hicolor/22x22/apps/superbackup.png", "644"],
+    ["../../assets/icons/png/superbackup-24.png", "usr/share/icons/hicolor/24x24/apps/superbackup.png", "644"],
+    ["../../assets/icons/png/superbackup-32.png", "usr/share/icons/hicolor/32x32/apps/superbackup.png", "644"],
+    ["../../assets/icons/png/superbackup-48.png", "usr/share/icons/hicolor/48x48/apps/superbackup.png", "644"],
+    ["../../assets/icons/png/superbackup-64.png", "usr/share/icons/hicolor/64x64/apps/superbackup.png", "644"],
+    ["../../assets/icons/png/superbackup-128.png", "usr/share/icons/hicolor/128x128/apps/superbackup.png", "644"],
+    ["../../assets/icons/png/superbackup-256.png", "usr/share/icons/hicolor/256x256/apps/superbackup.png", "644"],
+    ["../../assets/icons/png/superbackup-512.png", "usr/share/icons/hicolor/512x512/apps/superbackup.png", "644"],
+    ["../../assets/icons/superbackup.svg", "usr/share/icons/hicolor/scalable/apps/superbackup.svg", "644"],
+    ["../../README.md", "usr/share/doc/superbackup/README.md", "644"],
     # The Lucide icons are compiled into the binary; ISC asks that its notice
     # travel with every copy. docs/compliance/THIRD_PARTY.md, "Assets".
-    ["assets/icons/lucide/LICENSE", "usr/share/doc/superbackup/licenses/lucide/LICENSE", "644"],
-    ["CHANGELOG.md", "usr/share/doc/superbackup/CHANGELOG.md", "644"],
+    ["../../assets/icons/lucide/LICENSE", "usr/share/doc/superbackup/licenses/lucide/LICENSE", "644"],
+    ["../../CHANGELOG.md", "usr/share/doc/superbackup/CHANGELOG.md", "644"],
 ]
 depends = "$auto, libayatana-appindicator3-1 | libappindicator3-1, libsecret-1-0"
 conf-files = []

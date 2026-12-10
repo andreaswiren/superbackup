@@ -102,6 +102,45 @@ jobs:
       - name: Build release binary
         run: cargo build --workspace --release
 
+      # The .deb and the .rpm, built here so that the release is not the first
+      # place they are built.
+      #
+      # 0.11.1 went out with neither. The packaging step in release.yml is
+      # allowed to fail — a broken installer must not hold back the archives —
+      # and it had failed on a path in crates/app/Cargo.toml that had never
+      # once been exercised, because nothing but a tag ran it. "Allowed to
+      # fail" and "never run anywhere else" together mean "silently absent".
+      # The same tools at the same versions as release.yml; keep them in step.
+      #
+      # The listing at the end is the check that matters: a package can build
+      # and still be missing the launcher or the icon, and the first anybody
+      # would hear of it is an application that is installed and cannot be
+      # found in the menu.
+      - name: Linux packages
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo install cargo-deb --locked --version 2.12.1
+          cargo install cargo-generate-rpm --locked --version 0.16.1
+          mkdir -p pkgcheck
+          cargo deb -p superbackup --no-build --no-strip --output pkgcheck/
+          cargo generate-rpm -p crates/app --output pkgcheck/
+          ls -l pkgcheck
+          deb=$(ls pkgcheck/*.deb)
+          rpm=$(ls pkgcheck/*.rpm)
+          dpkg-deb --contents "$deb" | tee deb.list
+          command -v rpm >/dev/null || sudo apt-get install -y rpm
+          rpm -qlp "$rpm" | tee rpm.list
+          wanted="usr/bin/superbackup
+            usr/share/applications/superbackup.desktop
+            usr/share/icons/hicolor/256x256/apps/superbackup.png
+            usr/share/icons/hicolor/scalable/apps/superbackup.svg"
+          for path in $wanted; do
+            grep -q "$path" deb.list || { echo "::error title=deb::missing $path"; exit 1; }
+            grep -q "$path" rpm.list || { echo "::error title=rpm::missing $path"; exit 1; }
+          done
+
       - name: Upload binary
         uses: actions/upload-artifact@v4
         with:
