@@ -186,7 +186,7 @@ impl App {
                                     t.neutral.mark,
                                     Some((
                                         status.mark,
-                                        if t.dark { t.bg_canvas } else { egui::Color32::WHITE },
+                                        if t.dark { t.bg_canvas } else { t.bg_surface },
                                     )),
                                     spin,
                                 );

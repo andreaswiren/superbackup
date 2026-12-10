@@ -6,8 +6,10 @@
 //! # Shape
 //!
 //! * [`theme`], [`widgets`], [`icons`], [`format`], [`copy`] — the design
-//!   system: tokens, the eighteen components, the icon set, the formatting
-//!   rules, and every user-facing string.
+//!   system: tokens and the engine that derives them from a theme's seeds, the
+//!   eighteen components, the icon set, the formatting rules, and every
+//!   user-facing string.
+//! * [`themes`] — the ten themes that ship and the eight accent swatches.
 //! * [`data`], [`viewmodel`], [`validation`] — what each screen *says*,
 //!   computed without a rendering context so it can be tested directly.
 //! * [`daemon`] — the IPC link, with a mock transport for development.
@@ -37,6 +39,7 @@ pub mod passkey;
 pub mod render;
 pub mod screens;
 pub mod theme;
+pub mod themes;
 pub mod toasts;
 pub mod validation;
 pub mod viewmodel;
