@@ -82,8 +82,7 @@ impl App {
                 ));
             }
             Some("new-job") => {
-                let wizard = crate::gui::screens::wizard::WizardState::new(&self.data);
-                self.open_modal(Modal::Wizard(Box::new(wizard)));
+                self.begin_new_job();
             }
             _ => {}
         }
@@ -97,8 +96,7 @@ impl App {
             let (primary, secondary) =
                 widgets::empty_state(ui, Icon::Repeat, &copy::empty::JOBS, None);
             if primary {
-                let wizard = crate::gui::screens::wizard::WizardState::new(&self.data);
-                self.open_modal(Modal::Wizard(Box::new(wizard)));
+                self.begin_new_job();
             }
             if secondary {
                 self.go_setting(crate::gui::nav::SettingsAnchor::Remote);
@@ -134,8 +132,7 @@ impl App {
                 }
             });
             if new_job {
-                let wizard = crate::gui::screens::wizard::WizardState::new(&self.data);
-                self.open_modal(Modal::Wizard(Box::new(wizard)));
+                self.begin_new_job();
             }
             ui.add_space(space::L);
             if idle.is_empty() {

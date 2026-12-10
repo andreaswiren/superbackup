@@ -409,7 +409,7 @@ impl App {
             return None;
         }
 
-        let mut job = crate::gui::screens::wizard::blank_job();
+        let mut job = crate::gui::screens::new_job::blank_job();
         job.content = superbackup_core::model::JobContent::Keys;
         job.name = crate::gui::validation::unique_name(
             copy::cred::BACKUP_JOB_NAME,

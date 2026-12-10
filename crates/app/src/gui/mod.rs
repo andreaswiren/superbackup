@@ -33,6 +33,7 @@ pub mod appearance;
 pub mod components;
 pub mod copy;
 pub mod copy_appearance;
+pub mod copy_choosers;
 pub mod copy_gdrive;
 pub mod copy_sections;
 pub mod daemon;

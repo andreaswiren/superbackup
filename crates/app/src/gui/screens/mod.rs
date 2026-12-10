@@ -19,6 +19,8 @@ pub mod job_detail;
 pub mod job_editor;
 pub mod jobs;
 pub mod locked;
+pub mod new_destination;
+pub mod new_job;
 pub mod onboarding;
 pub mod preview;
 pub mod provider_editor;
@@ -27,7 +29,6 @@ pub mod restore;
 pub mod run_detail;
 pub mod settings;
 pub mod settings_integrations;
-pub mod wizard;
 
 /// Every screen's state, owned by the app.
 #[derive(Default)]
@@ -50,7 +51,20 @@ pub struct Screens {
     pub about: about::State,
     pub appearance: appearance::State,
     pub google_setup: google_setup::State,
+    pub new_job: new_job::State,
+    pub new_destination: new_destination::State,
 }
+
+/// The number keys that pick an option on a chooser page with `Alt`
+/// (`SECTIONS_SPEC.md` §15.4).
+pub(crate) const OPTION_KEYS: [egui::Key; 6] = [
+    egui::Key::Num1,
+    egui::Key::Num2,
+    egui::Key::Num3,
+    egui::Key::Num4,
+    egui::Key::Num5,
+    egui::Key::Num6,
+];
 
 /// The six `keep_*` values plus the maintenance interval, shared by the job
 /// editor and the destination editor so one policy is never edited two ways.

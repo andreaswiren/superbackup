@@ -788,8 +788,7 @@ impl Pane {
         let mut left = header.left() + PAD.x;
         let mid = header.center().y;
         if self.elevated {
-            // TODO(icons): ShieldAlert
-            Icon::Shield.paint(
+            Icon::ShieldAlert.paint(
                 &painter,
                 Rect::from_center_size(Pos2::new(left + 7.0, mid), Vec2::splat(14.0)),
                 t.danger.mark,

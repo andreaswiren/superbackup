@@ -978,7 +978,10 @@ Below 1000px the left list becomes a single combo above the content.
 ## 12. New destination (S17)
 
 `New destination` opens a **page**, `Destinations › New destination`: heading `Where should backups go?` ·
-`Every destination is encrypted before anything leaves this PC. A job can send to several.`
+`Everything is encrypted before it leaves this PC, except a plain copy of the files, which says so. A job can
+send to several.` (As drawn the lead said every destination is encrypted. The plain folder copy is a
+destination kind, it is not encrypted, and it has a row here so that it can be reached; the lead was
+changed to be true rather than the row removed.)
 
 Four groups, each a label with one line under it at the left (132px) and one or more **rows** at the right.
 A row: radio · 34px icon tile · title and one sentence · a **Before you start** column · under it a **found**

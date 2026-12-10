@@ -484,13 +484,26 @@ pub enum Route {
     /// One job's status page: what it backs up, what it did, and what it has
     /// said for itself. Where a job card goes when clicked.
     JobDetail(Uuid),
-    /// The five-tab editor. `None` is a job that no longer exists, which the
-    /// editor renders as an error state rather than a blank screen.
+    /// The job editor: six sections behind a sub-navigation. An id that names
+    /// no job is rendered as an error state rather than a blank screen.
     JobEditor(Uuid),
+    /// "What do you want to back up?" — the page every `New job` control
+    /// opens (`SECTIONS_SPEC.md` §11.1).
+    NewJob,
+    /// The job editor over a job that has not been created yet: where the
+    /// chooser continues to for the kinds that are folders. The draft is the
+    /// editor's own state, not part of the route, for the reason
+    /// [`Route::ThemeEditor`] gives.
+    JobDraft,
     Destinations,
     DestinationEditor(Uuid),
-    /// A destination being created, not yet saved.
+    /// "Where should backups go?" — the page every `New destination` control
+    /// opens (`SECTIONS_SPEC.md` §12).
     NewDestination,
+    /// The destination editor over a destination that has not been saved
+    /// yet: where the chooser continues to, and where the Google setup and a
+    /// provider made on the way come back to.
+    DestinationDraft,
     /// The Google sign-in setup: eight steps, pushed over a destination that
     /// is being created or an account being signed in to again.
     GoogleSetup,
@@ -528,12 +541,16 @@ impl Route {
     pub fn section(&self) -> Section {
         match self {
             Route::Dashboard => Section::Dashboard,
-            Route::Jobs | Route::JobDetail(_) | Route::JobEditor(_) | Route::Preview(_) => {
-                Section::Jobs
-            }
+            Route::Jobs
+            | Route::JobDetail(_)
+            | Route::JobEditor(_)
+            | Route::NewJob
+            | Route::JobDraft
+            | Route::Preview(_) => Section::Jobs,
             Route::Destinations
             | Route::DestinationEditor(_)
             | Route::NewDestination
+            | Route::DestinationDraft
             | Route::GoogleSetup
             | Route::Providers
             | Route::ProviderEditor(_)
@@ -554,8 +571,11 @@ impl Route {
             self,
             Route::JobDetail(_)
                 | Route::JobEditor(_)
+                | Route::NewJob
+                | Route::JobDraft
                 | Route::DestinationEditor(_)
                 | Route::NewDestination
+                | Route::DestinationDraft
                 | Route::GoogleSetup
                 | Route::ProviderEditor(_)
                 | Route::NewProvider
@@ -587,6 +607,9 @@ impl Route {
             Route::Jobs,
             Route::JobEditor(super::fixtures::JOB_DEV),
             Route::JobEditor(Uuid::nil()),
+            Route::NewJob,
+            // With no draft begun: the editor's own "nothing is open" state.
+            Route::JobDraft,
             Route::Destinations,
             Route::DestinationEditor(super::fixtures::DEST_LOCAL),
             Route::DestinationEditor(super::fixtures::DEST_S3),
@@ -594,6 +617,7 @@ impl Route {
             Route::DestinationEditor(super::fixtures::DEST_ONEDRIVE),
             Route::DestinationEditor(Uuid::nil()),
             Route::NewDestination,
+            Route::DestinationDraft,
             Route::GoogleSetup,
             Route::Providers,
             Route::ProviderEditor(super::fixtures::PROVIDER_STORJ),

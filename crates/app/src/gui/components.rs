@@ -1,6 +1,8 @@
 //! The structural components of `SECTIONS_SPEC.md` §3.7 that more than one
 //! screen is built from: the folding group header, the sub-navigation, the
-//! settings card and its rows, underline tabs, and the state mark.
+//! settings card and its rows, underline tabs, the state mark, and what the
+//! two choosers are made of — the choice card, the choice row, the chip and
+//! the numbered steps.
 //!
 //! They are here rather than in [`widgets`](super::widgets) because they are
 //! compositions of what is there, and because the job editor and the two
@@ -983,5 +985,851 @@ pub fn state_mark(ui: &mut Ui, kind: MarkKind, label: &str, ty: Type) -> Respons
         );
     }
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, label));
+    response
+}
+
+// ---------------------------------------------------------------------------
+// Choosers: paragraphs with links, choice cards, choice rows, chips, steps
+// ---------------------------------------------------------------------------
+
+/// The fill of a selected card, and of a bar that speaks in the accent: the
+/// card surface mixed 14% toward the accent, which is what the mockups call
+/// `accent-soft`. Lighter than `bg_selected` (20%), so every text colour that
+/// passes there passes here.
+pub fn accent_soft(t: &Tokens) -> Color32 {
+    theme::lerp(t.bg_surface, t.accent, 0.14)
+}
+
+/// A rounded rectangle drawn in dashes. egui strokes are solid, so the
+/// outline is walked as a polyline and dashed along its length.
+pub fn dashed_rect(painter: &egui::Painter, rect: Rect, r: f32, stroke: Stroke) {
+    let mut points = Vec::new();
+    let corners = [
+        (Pos2::new(rect.right() - r, rect.top() + r), -90.0_f32),
+        (Pos2::new(rect.right() - r, rect.bottom() - r), 0.0),
+        (Pos2::new(rect.left() + r, rect.bottom() - r), 90.0),
+        (Pos2::new(rect.left() + r, rect.top() + r), 180.0),
+    ];
+    for (centre, start) in corners {
+        for step in 0..=6 {
+            let angle = (start + 90.0 * step as f32 / 6.0).to_radians();
+            points.push(centre + Vec2::new(angle.cos(), angle.sin()) * r);
+        }
+    }
+    if let Some(first) = points.first().copied() {
+        points.push(first);
+    }
+    painter.extend(egui::Shape::dashed_line(&points, stroke, 4.0, 3.0));
+}
+
+/// One piece of a paragraph: plain words, a name in mono, or a link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Span<'a> {
+    Text(&'a str),
+    Mono(&'a str),
+    Link(&'a str),
+}
+
+/// A sentence as spans: what is between a pair of backticks is mono, the rest
+/// is plain. There are no links in it; a paragraph with links is written out
+/// as spans by whoever knows where they lead.
+pub fn spans(text: &str) -> Vec<Span<'_>> {
+    text.split('`')
+        .enumerate()
+        .filter(|(_, part)| !part.is_empty())
+        .map(|(index, part)| if index % 2 == 1 { Span::Mono(part) } else { Span::Text(part) })
+        .collect()
+}
+
+/// The words of a run of spans, for a screen reader.
+fn spans_text(spans: &[Span]) -> String {
+    spans
+        .iter()
+        .map(|span| match span {
+            Span::Text(text) | Span::Mono(text) | Span::Link(text) => *text,
+        })
+        .collect()
+}
+
+fn spans_galley(ui: &Ui, spans: &[Span], ty: Type, colour: Color32, width: f32) -> Arc<Galley> {
+    let t = theme::tokens(ui.ctx());
+    let font = ty.font();
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = width.max(1.0);
+    for span in spans {
+        let (text, font_id, color) = match span {
+            Span::Text(text) => (*text, font.clone(), colour),
+            // A hair smaller: the mono face is wider and taller than the
+            // text it sits in.
+            Span::Mono(text) => (*text, FontId::monospace(font.size - 0.5), colour),
+            Span::Link(text) => (*text, font.clone(), t.text_link),
+        };
+        job.append(text, 0.0, TextFormat { font_id, color, ..Default::default() });
+    }
+    ui.fonts(|f| f.layout_job(job))
+}
+
+/// Paint a paragraph laid out by [`spans_galley`] and make its links answer.
+/// Returns the link that was clicked, counted among the links only.
+fn paint_spans(
+    ui: &mut Ui,
+    at: Pos2,
+    galley: Arc<Galley>,
+    spans: &[Span],
+    id: Id,
+) -> Option<usize> {
+    let t = theme::tokens(ui.ctx());
+    // Where each link landed: one rectangle per row it runs across.
+    let mut pieces: Vec<(usize, usize, Rect)> = Vec::new();
+    let mut link = 0;
+    for (section, span) in spans.iter().enumerate() {
+        let Span::Link(_) = span else { continue };
+        for (row_index, row) in galley.rows.iter().enumerate() {
+            let mut span_rect: Option<Rect> = None;
+            for glyph in row.glyphs.iter().filter(|g| g.section_index as usize == section) {
+                let rect = Rect::from_min_size(
+                    Pos2::new(at.x + glyph.pos.x, at.y + row.rect.top()),
+                    Vec2::new(glyph.advance_width, row.rect.height()),
+                );
+                span_rect = Some(span_rect.map_or(rect, |so_far| so_far.union(rect)));
+            }
+            if let Some(rect) = span_rect {
+                pieces.push((link, row_index, rect));
+            }
+        }
+        link += 1;
+    }
+    ui.painter().galley(at, galley, t.text_primary);
+    let labels: Vec<&str> = spans
+        .iter()
+        .filter_map(|span| match span {
+            Span::Link(text) => Some(*text),
+            _ => None,
+        })
+        .collect();
+    let mut clicked = None;
+    for (link, row, rect) in pieces {
+        let response = ui.interact(rect, id.with(("link", link, row)), Sense::click());
+        if response.hovered() {
+            ui.painter().line_segment(
+                [
+                    Pos2::new(rect.left(), rect.bottom() - 1.0),
+                    Pos2::new(rect.right(), rect.bottom() - 1.0),
+                ],
+                Stroke::new(1.0_f32, t.text_link),
+            );
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if response.has_focus() {
+            widgets::focus_ring(ui, rect, CornerRadius::same(2));
+        }
+        let label = labels.get(link).copied().unwrap_or_default();
+        response.widget_info(|| WidgetInfo::labeled(WidgetType::Link, true, label));
+        if response.clicked() {
+            clicked = Some(link);
+        }
+    }
+    clicked
+}
+
+/// How a found line reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FoundTone {
+    /// Something to know: muted.
+    Info,
+    /// It is there and ready: the success colour, with a tick.
+    Ready,
+    /// Something is missing: the warning colour.
+    Missing,
+}
+
+impl FoundTone {
+    fn colour(self, t: &Tokens) -> Color32 {
+        match self {
+            FoundTone::Info => t.text_muted,
+            FoundTone::Ready => t.success.tint_text,
+            FoundTone::Missing => t.warning.tint_text,
+        }
+    }
+
+    fn icon(self) -> Icon {
+        match self {
+            FoundTone::Info => Icon::Info,
+            FoundTone::Ready => Icon::Check,
+            FoundTone::Missing => Icon::AlertTriangle,
+        }
+    }
+}
+
+/// The 34px tile an icon sits in on a choice card or row.
+fn icon_tile(ui: &Ui, rect: Rect, icon: Icon, selected: bool, quiet: bool) {
+    let t = theme::tokens(ui.ctx());
+    if quiet {
+        dashed_rect(ui.painter(), rect.shrink(0.5), 8.0, Stroke::new(1.0_f32, t.border_strong));
+    } else {
+        let border = if selected { t.accent } else { t.border_subtle };
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(8),
+            t.bg_raised,
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        );
+    }
+    icon.paint(
+        ui.painter(),
+        Rect::from_center_size(rect.center(), Vec2::splat(18.0)),
+        if selected { t.accent } else { t.text_secondary },
+    );
+}
+
+/// The surface of a choice card or row: a card, a selected card (the accent
+/// as one 2px stroke inside the edge, on the soft accent fill), or an outline
+/// in dashes with nothing behind it.
+fn choice_surface(ui: &Ui, rect: Rect, selected: bool, dashed: bool, hovered: bool) {
+    let t = theme::tokens(ui.ctx());
+    if dashed {
+        dashed_rect(ui.painter(), rect.shrink(0.5), 10.0, Stroke::new(1.0_f32, t.border_strong));
+    } else if selected {
+        ui.painter().rect(
+            rect,
+            radius::CARD,
+            accent_soft(&t),
+            Stroke::new(2.0_f32, t.accent),
+            StrokeKind::Inside,
+        );
+    } else {
+        ui.painter().rect(
+            rect,
+            radius::CARD,
+            if hovered { t.bg_surface_hover } else { t.bg_surface },
+            Stroke::new(1.0_f32, t.border_subtle),
+            StrokeKind::Inside,
+        );
+    }
+}
+
+/// What a [`ChoiceCard`] reported.
+pub struct ChoiceResponse {
+    pub response: Response,
+    /// A link inside the card's sentence was clicked: its index among the
+    /// links.
+    pub link: Option<usize>,
+}
+
+/// One kind of thing to choose, as a card (`SECTIONS_SPEC.md` §11.1, S15): a
+/// 34px icon tile, a title, a sentence, and under a rule a **found line** —
+/// what is on this machine of that kind.
+///
+/// The card does not decide its own size. Cards in a row are the height of
+/// the tallest, so the caller asks each for [`ChoiceCard::height`] at the
+/// width it will have and then draws them all at one size.
+pub struct ChoiceCard<'a> {
+    icon: Icon,
+    title: &'a str,
+    spans: Vec<Span<'a>>,
+    found: Option<&'a str>,
+    selected: bool,
+    dashed: bool,
+    quiet: bool,
+}
+
+/// The least a choice card is tall, so that a row of short ones still reads
+/// as cards.
+pub const CHOICE_CARD_MIN_H: f32 = 138.0;
+
+impl<'a> ChoiceCard<'a> {
+    /// `body` may name things in backticks; they are set in mono.
+    pub fn new(icon: Icon, title: &'a str, body: &'a str) -> Self {
+        ChoiceCard {
+            icon,
+            title,
+            spans: spans(body),
+            found: None,
+            selected: false,
+            dashed: false,
+            quiet: false,
+        }
+    }
+
+    /// The sentence written out, for one that has links in it.
+    pub fn spans(mut self, spans: Vec<Span<'a>>) -> Self {
+        self.spans = spans;
+        self
+    }
+
+    /// The line under the rule, behind a `scan-search` mark.
+    pub fn found(mut self, line: &'a str) -> Self {
+        self.found = Some(line);
+        self
+    }
+
+    pub fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    /// An outline in dashes with no fill: the kind exists but cannot be used
+    /// as things are.
+    pub fn dashed(mut self, dashed: bool) -> Self {
+        self.dashed = dashed;
+        self
+    }
+
+    /// Not a choice at all: a dashed tile that explains, and whose sentence
+    /// may hold links. It cannot be selected and takes no click of its own.
+    pub fn quiet(mut self) -> Self {
+        self.quiet = true;
+        self.dashed = true;
+        self
+    }
+
+    fn text_width(width: f32) -> f32 {
+        // Padding, the icon tile and its gap, and room for the tick a
+        // selected card shows — reserved always, so selecting a card never
+        // re-wraps its sentence.
+        (width - 28.0 - 34.0 - 12.0 - 22.0).max(60.0)
+    }
+
+    fn top_height(&self, ui: &Ui, width: f32) -> f32 {
+        let t = theme::tokens(ui.ctx());
+        let title = widgets::galley(ui, self.title, Type::H3, t.text_primary).size().y;
+        let body =
+            spans_galley(ui, &self.spans, Type::Small, t.text_secondary, Self::text_width(width))
+                .size()
+                .y;
+        (title + 3.0 + body).max(34.0)
+    }
+
+    fn found_height(&self, ui: &Ui, width: f32) -> f32 {
+        let t = theme::tokens(ui.ctx());
+        match self.found {
+            Some(line) => {
+                let text = widgets::galley_wrapped(
+                    ui,
+                    line,
+                    Type::Small,
+                    t.text_muted,
+                    (width - 28.0 - 20.0).max(60.0),
+                );
+                // The gap, the rule, the space under it, the line.
+                6.0 + 1.0 + 8.0 + text.size().y
+            }
+            None => 0.0,
+        }
+    }
+
+    /// How tall the card needs to be at `width`.
+    pub fn height(&self, ui: &Ui, width: f32) -> f32 {
+        let content = 14.0 + self.top_height(ui, width) + self.found_height(ui, width) + 12.0;
+        if self.quiet {
+            content
+        } else {
+            content.max(CHOICE_CARD_MIN_H)
+        }
+    }
+
+    /// Draw it at exactly `size`, under the id the caller chose so that the
+    /// keyboard focus can be sent to it.
+    pub fn show(self, ui: &mut Ui, id: Id, size: Vec2) -> ChoiceResponse {
+        let t = theme::tokens(ui.ctx());
+        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+        let sense = if self.quiet { Sense::hover() } else { Sense::click() };
+        let response = ui.interact(rect, id, sense);
+        let mut link = None;
+        if ui.is_rect_visible(rect) {
+            let hovered = !self.quiet && response.hovered();
+            choice_surface(ui, rect, self.selected, self.dashed, hovered);
+            if response.has_focus() {
+                widgets::focus_ring(ui, rect, radius::CARD);
+            }
+            // A quiet tile is as tall as its row, and its words sit in the
+            // middle of it.
+            let top = if self.quiet {
+                rect.center().y - self.top_height(ui, size.x) / 2.0
+            } else {
+                rect.top() + 14.0
+            };
+            let tile = Rect::from_min_size(Pos2::new(rect.left() + 14.0, top), Vec2::splat(34.0));
+            icon_tile(ui, tile, self.icon, self.selected, self.quiet);
+
+            let x = tile.right() + 12.0;
+            let title_ty = if self.quiet { Type::BodyStrong } else { Type::H3 };
+            let title = widgets::galley(ui, self.title, title_ty, t.text_primary);
+            let title_h = title.size().y;
+            ui.painter().galley(Pos2::new(x, tile.top()), title, t.text_primary);
+            if self.selected {
+                Icon::CheckCircle.paint(
+                    ui.painter(),
+                    Rect::from_min_size(
+                        Pos2::new(rect.right() - 14.0 - 16.0, tile.top() + title_h / 2.0 - 8.0),
+                        Vec2::splat(16.0),
+                    ),
+                    t.accent,
+                );
+            }
+            let body = spans_galley(
+                ui,
+                &self.spans,
+                Type::Small,
+                t.text_secondary,
+                Self::text_width(size.x),
+            );
+            link = paint_spans(ui, Pos2::new(x, tile.top() + title_h + 3.0), body, &self.spans, id);
+
+            if let Some(line) = self.found {
+                let colour = if self.selected { t.text_secondary } else { t.text_muted };
+                let text = widgets::galley_wrapped(
+                    ui,
+                    line,
+                    Type::Small,
+                    colour,
+                    (size.x - 28.0 - 20.0).max(60.0),
+                );
+                // Against the bottom edge, whatever the card's height.
+                let found_top = rect.bottom() - 12.0 - text.size().y;
+                ui.painter().rect_filled(
+                    Rect::from_min_max(
+                        Pos2::new(rect.left() + 14.0, found_top - 9.0),
+                        Pos2::new(rect.right() - 14.0, found_top - 8.0),
+                    ),
+                    0,
+                    if self.selected { t.border_strong } else { t.border_subtle },
+                );
+                Icon::ScanSearch.paint(
+                    ui.painter(),
+                    Rect::from_min_size(
+                        Pos2::new(rect.left() + 14.0, found_top + 1.5),
+                        Vec2::splat(13.0),
+                    ),
+                    colour,
+                );
+                ui.painter().galley(Pos2::new(rect.left() + 14.0 + 20.0, found_top), text, colour);
+            }
+        }
+        let name = match self.found {
+            Some(found) => format!("{}. {} {}", self.title, spans_text(&self.spans), found),
+            None => format!("{}. {}", self.title, spans_text(&self.spans)),
+        };
+        let (quiet, selected) = (self.quiet, self.selected);
+        response.widget_info(|| {
+            if quiet {
+                WidgetInfo::labeled(WidgetType::Label, true, &name)
+            } else {
+                WidgetInfo::selected(WidgetType::RadioButton, true, selected, &name)
+            }
+        });
+        ChoiceResponse { response, link }
+    }
+}
+
+/// A chip inside a [`ChoiceRow`]: a preset, or one of several ways.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChoiceChip<'a> {
+    pub label: &'a str,
+    /// Drawn with an accent edge and a tick before the label.
+    pub selected: bool,
+}
+
+/// What a [`ChoiceRow`] reported.
+pub struct ChoiceRowResponse {
+    pub response: Response,
+    /// A chip was clicked: its index.
+    pub chip: Option<usize>,
+}
+
+/// One kind of thing to choose, as a row (`SECTIONS_SPEC.md` §12, S17): a
+/// radio, a 34px icon tile, a title and a sentence with optional chips under
+/// it, and beside them — past a hairline — what is needed before starting and
+/// a found line.
+///
+/// Rows rather than cards because each carries a sentence about
+/// prerequisites, and rows keep those sentences aligned and comparable. When
+/// the row is too narrow for two columns the second goes under the first.
+pub struct ChoiceRow<'a> {
+    icon: Icon,
+    title: &'a str,
+    body: &'a str,
+    chips: &'a [ChoiceChip<'a>],
+    before_label: &'a str,
+    before: &'a str,
+    found: Option<(&'a str, FoundTone)>,
+    selected: bool,
+    dashed: bool,
+}
+
+const CHIP_H: f32 = 24.0;
+const CHIP_GAP: f32 = 6.0;
+
+impl<'a> ChoiceRow<'a> {
+    pub fn new(icon: Icon, title: &'a str, body: &'a str) -> Self {
+        ChoiceRow {
+            icon,
+            title,
+            body,
+            chips: &[],
+            before_label: "",
+            before: "",
+            found: None,
+            selected: false,
+            dashed: false,
+        }
+    }
+
+    pub fn chips(mut self, chips: &'a [ChoiceChip<'a>]) -> Self {
+        self.chips = chips;
+        self
+    }
+
+    /// The second column: a small label and what has to be in hand first.
+    pub fn before(mut self, label: &'a str, text: &'a str) -> Self {
+        self.before_label = label;
+        self.before = text;
+        self
+    }
+
+    pub fn found(mut self, line: &'a str, tone: FoundTone) -> Self {
+        self.found = Some((line, tone));
+        self
+    }
+
+    pub fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    /// An outline in dashes: the kind cannot be chosen as things are, and the
+    /// found line says why. It takes no click.
+    pub fn dashed(mut self, dashed: bool) -> Self {
+        self.dashed = dashed;
+        self
+    }
+
+    fn chip_width(ui: &Ui, chip: &ChoiceChip) -> f32 {
+        let t = theme::tokens(ui.ctx());
+        let text = widgets::galley(ui, chip.label, Type::Small, t.text_secondary).size().x;
+        8.0 + if chip.selected { 12.0 + 6.0 } else { 0.0 } + text + 8.0
+    }
+
+    /// Where each chip goes, flowing into `width`, and the height of the
+    /// flow.
+    fn chip_flow(&self, ui: &Ui, width: f32) -> (Vec<Rect>, f32) {
+        let mut rects = Vec::with_capacity(self.chips.len());
+        let (mut x, mut y) = (0.0_f32, 0.0_f32);
+        for chip in self.chips {
+            let w = Self::chip_width(ui, chip);
+            if x > 0.0 && x + w > width {
+                x = 0.0;
+                y += CHIP_H + CHIP_GAP;
+            }
+            rects.push(Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, CHIP_H)));
+            x += w + CHIP_GAP;
+        }
+        let height = if self.chips.is_empty() { 0.0 } else { y + CHIP_H };
+        (rects, height)
+    }
+
+    /// The id of the `index`-th chip of the row drawn under `id`.
+    pub fn chip_id(id: Id, index: usize) -> Id {
+        id.with(("chip", index))
+    }
+
+    pub fn show(self, ui: &mut Ui, id: Id) -> ChoiceRowResponse {
+        let t = theme::tokens(ui.ctx());
+        let full = ui.available_width();
+        // Radio, gap, tile, gap.
+        let lead = 16.0 + 14.0 + 34.0 + 14.0;
+        let inner = (full - 28.0 - lead).max(120.0);
+        let side_by_side = inner >= 420.0 && !self.before.is_empty();
+        let (text_w, before_w) = if side_by_side {
+            let shared = inner - 14.0;
+            (shared * 1.1 / 2.1, shared / 2.1 - 14.0)
+        } else {
+            (inner, inner)
+        };
+
+        let muted = if self.dashed { t.text_muted } else { t.text_secondary };
+        let title_colour = if self.dashed { t.text_secondary } else { t.text_primary };
+        let title = widgets::galley(ui, self.title, Type::H3, title_colour);
+        let body = widgets::galley_wrapped(ui, self.body, Type::Small, muted, text_w);
+        let (chip_rects, chips_h) = self.chip_flow(ui, text_w);
+        let text_h =
+            title.size().y + 2.0 + body.size().y + if chips_h > 0.0 { 8.0 + chips_h } else { 0.0 };
+
+        let label = widgets::galley(ui, self.before_label, Type::Micro, t.text_muted);
+        let before = widgets::galley_wrapped(ui, self.before, Type::Small, muted, before_w);
+        let found = self.found.map(|(line, tone)| {
+            let colour = tone.colour(&t);
+            (
+                widgets::galley_wrapped(ui, line, Type::Small, colour, (before_w - 19.0).max(60.0)),
+                tone,
+                colour,
+            )
+        });
+        let before_h = if self.before.is_empty() {
+            0.0
+        } else {
+            label.size().y
+                + 3.0
+                + before.size().y
+                + found.as_ref().map_or(0.0, |(g, _, _)| 4.0 + g.size().y)
+        };
+
+        let content_h = if side_by_side {
+            text_h.max(before_h).max(34.0)
+        } else {
+            (text_h + if before_h > 0.0 { 10.0 + before_h } else { 0.0 }).max(34.0)
+        };
+        let (rect, _) =
+            ui.allocate_exact_size(Vec2::new(full, 12.0 + content_h + 12.0), Sense::hover());
+        let sense = if self.dashed { Sense::hover() } else { Sense::click() };
+        let response = ui.interact(rect, id, sense);
+        let mut chip_clicked = None;
+
+        if ui.is_rect_visible(rect) {
+            let hovered = !self.dashed && response.hovered();
+            choice_surface(ui, rect, self.selected, self.dashed, hovered);
+            if response.has_focus() {
+                widgets::focus_ring(ui, rect, radius::CARD);
+            }
+            let top = rect.top() + 12.0;
+
+            // The radio, level with the middle of the icon tile.
+            let centre = Pos2::new(rect.left() + 14.0 + 8.0, top + 17.0);
+            let ring = if self.selected {
+                t.accent
+            } else if self.dashed {
+                t.border_subtle
+            } else {
+                t.border_control
+            };
+            ui.painter().circle(
+                centre,
+                8.0,
+                if self.dashed { t.bg_raised } else { t.bg_input },
+                Stroke::new(1.0_f32, ring),
+            );
+            if self.selected {
+                ui.painter().circle_filled(centre, 4.0, t.accent);
+            }
+
+            let tile = Rect::from_min_size(
+                Pos2::new(rect.left() + 14.0 + 16.0 + 14.0, top),
+                Vec2::splat(34.0),
+            );
+            icon_tile(ui, tile, self.icon, self.selected, false);
+
+            let x = tile.right() + 14.0;
+            let title_h = title.size().y;
+            ui.painter().galley(Pos2::new(x, top), title, title_colour);
+            let body_h = body.size().y;
+            ui.painter().galley(Pos2::new(x, top + title_h + 2.0), body, muted);
+
+            let chips_top = top + title_h + 2.0 + body_h + 8.0;
+            for (index, (chip, at)) in self.chips.iter().zip(&chip_rects).enumerate() {
+                let chip_rect = at.translate(Vec2::new(x, chips_top));
+                let chip_response =
+                    ui.interact(chip_rect, Self::chip_id(id, index), Sense::click());
+                let edge = if chip.selected {
+                    t.accent
+                } else if chip_response.hovered() {
+                    t.border_strong
+                } else {
+                    t.border_subtle
+                };
+                ui.painter().rect(
+                    chip_rect,
+                    radius::BADGE,
+                    t.bg_raised,
+                    Stroke::new(1.0_f32, edge),
+                    StrokeKind::Inside,
+                );
+                let mut text_x = chip_rect.left() + 8.0;
+                if chip.selected {
+                    Icon::Check.paint(
+                        ui.painter(),
+                        Rect::from_min_size(
+                            Pos2::new(text_x, chip_rect.center().y - 6.0),
+                            Vec2::splat(12.0),
+                        ),
+                        t.accent,
+                    );
+                    text_x += 12.0 + 6.0;
+                }
+                let colour = if chip.selected || chip_response.hovered() {
+                    t.text_primary
+                } else {
+                    t.text_secondary
+                };
+                let g = widgets::galley(ui, chip.label, Type::Small, colour);
+                let h = g.size().y;
+                ui.painter().galley(Pos2::new(text_x, chip_rect.center().y - h / 2.0), g, colour);
+                if chip_response.has_focus() {
+                    widgets::focus_ring(ui, chip_rect, radius::BADGE);
+                }
+                let (chip_label, on) = (chip.label, chip.selected);
+                chip_response
+                    .widget_info(|| WidgetInfo::selected(WidgetType::Button, true, on, chip_label));
+                if chip_response.clicked() {
+                    chip_clicked = Some(index);
+                }
+            }
+
+            if !self.before.is_empty() {
+                let (bx, by) = if side_by_side {
+                    let column = x + text_w + 14.0;
+                    ui.painter().rect_filled(
+                        Rect::from_min_max(
+                            Pos2::new(column, top),
+                            Pos2::new(column + 1.0, rect.bottom() - 12.0),
+                        ),
+                        0,
+                        t.border_subtle,
+                    );
+                    (column + 14.0, top)
+                } else {
+                    (x, top + text_h + 10.0)
+                };
+                let label_h = label.size().y;
+                ui.painter().galley(Pos2::new(bx, by), label, t.text_muted);
+                let before_text_h = before.size().y;
+                ui.painter().galley(Pos2::new(bx, by + label_h + 3.0), before, muted);
+                if let Some((g, tone, colour)) = found {
+                    let y = by + label_h + 3.0 + before_text_h + 4.0;
+                    tone.icon().paint(
+                        ui.painter(),
+                        Rect::from_min_size(Pos2::new(bx, y + 1.5), Vec2::splat(13.0)),
+                        colour,
+                    );
+                    ui.painter().galley(Pos2::new(bx + 19.0, y), g, colour);
+                }
+            }
+        }
+
+        let name = match self.found {
+            Some((found, _)) => format!("{}. {} {} {}", self.title, self.body, self.before, found),
+            None => format!("{}. {} {}", self.title, self.body, self.before),
+        };
+        let (enabled, selected) = (!self.dashed, self.selected);
+        response.widget_info(|| {
+            WidgetInfo::selected(WidgetType::RadioButton, enabled, selected, &name)
+        });
+        ChoiceRowResponse { response, chip: chip_clicked }
+    }
+}
+
+/// A chip: a 13px icon and a short label on the raised fill, 24px high. What
+/// a job is of, beside its name.
+pub fn chip(ui: &mut Ui, icon: Option<Icon>, label: &str) -> Response {
+    let t = theme::tokens(ui.ctx());
+    let g = widgets::galley(ui, label, Type::Small, t.text_secondary);
+    let icon_w = if icon.is_some() { 13.0 + 6.0 } else { 0.0 };
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(8.0 + icon_w + g.size().x + 8.0, CHIP_H), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect(
+            rect,
+            radius::BADGE,
+            t.bg_raised,
+            Stroke::new(1.0_f32, t.border_subtle),
+            StrokeKind::Inside,
+        );
+        if let Some(icon) = icon {
+            icon.paint(
+                ui.painter(),
+                Rect::from_min_size(
+                    Pos2::new(rect.left() + 8.0, rect.center().y - 6.5),
+                    Vec2::splat(13.0),
+                ),
+                t.text_secondary,
+            );
+        }
+        let h = g.size().y;
+        ui.painter().galley(
+            Pos2::new(rect.left() + 8.0 + icon_w, rect.center().y - h / 2.0),
+            g,
+            t.text_secondary,
+        );
+    }
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, label));
+    response
+}
+
+/// The 18px numbered disc of a step: filled with the accent when it is the
+/// current one.
+pub fn step_disc(ui: &Ui, centre: Pos2, number: usize, current: bool) {
+    let t = theme::tokens(ui.ctx());
+    let (fill, edge, ink) = if current {
+        (t.accent_fill, t.accent_fill_border, t.text_oncolor)
+    } else {
+        (t.bg_raised, t.border_subtle, t.text_secondary)
+    };
+    ui.painter().circle(centre, 9.0, fill, Stroke::new(1.0_f32, edge));
+    let g = ui.fonts(|f| {
+        f.layout_no_wrap(
+            number.to_string(),
+            FontId::new(11.0, FontFamily::Name("bold".into())),
+            ink,
+        )
+    });
+    let size = g.size();
+    ui.painter().galley(Pos2::new(centre.x - size.x / 2.0, centre.y - size.y / 2.0), g, ink);
+}
+
+/// The width one step's label is given: the wider of its two faces, so that
+/// which step is current does not move the ones after it.
+fn step_label_width(ui: &Ui, label: &str) -> f32 {
+    let t = theme::tokens(ui.ctx());
+    widgets::galley(ui, label, Type::Small, t.text_muted)
+        .size()
+        .x
+        .max(widgets::galley(ui, label, Type::SmallStrong, t.text_muted).size().x)
+}
+
+/// How wide [`steps`] is for these labels.
+pub fn steps_width(ui: &Ui, labels: &[&str]) -> f32 {
+    let words: f32 = labels.iter().map(|label| 18.0 + 7.0 + step_label_width(ui, label)).sum();
+    words + labels.len().saturating_sub(1) as f32 * (8.0 + 13.0 + 8.0)
+}
+
+/// The steps of a page, in a line: `① What › ② Choose and include › ③ Where
+/// and when`, the current one in the text colour with its disc filled. Not a
+/// control — where a step leads is the page's business — so it is painted
+/// into the rectangle it is given, starting at the left edge.
+pub fn steps(ui: &mut Ui, rect: Rect, labels: &[&str], current: usize) -> Response {
+    let t = theme::tokens(ui.ctx());
+    let response = ui.interact(rect, ui.id().with(("steps", labels.len())), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let mut x = rect.left();
+        let y = rect.center().y;
+        for (index, label) in labels.iter().enumerate() {
+            if index > 0 {
+                x += 8.0;
+                Icon::ChevronRight.paint(
+                    ui.painter(),
+                    Rect::from_min_size(Pos2::new(x, y - 6.5), Vec2::splat(13.0)),
+                    t.text_muted,
+                );
+                x += 13.0 + 8.0;
+            }
+            let is_current = index == current;
+            step_disc(ui, Pos2::new(x + 9.0, y), index + 1, is_current);
+            x += 18.0 + 7.0;
+            let (ty, colour) = if is_current {
+                (Type::SmallStrong, t.text_primary)
+            } else {
+                (Type::Small, t.text_muted)
+            };
+            let g = widgets::galley(ui, *label, ty, colour);
+            let h = g.size().y;
+            ui.painter().galley(Pos2::new(x, y - h / 2.0), g, colour);
+            x += step_label_width(ui, label);
+        }
+    }
+    let name = labels
+        .get(current)
+        .map(|label| format!("Step {} of {}: {label}", current + 1, labels.len()))
+        .unwrap_or_default();
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, &name));
     response
 }

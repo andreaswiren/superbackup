@@ -1,39 +1,75 @@
-//! `J-2`. Five tabs over one job: folders, destinations, schedule, exclusions
-//! and advanced. Editing is allowed while the vault is locked, because none of
-//! it needs a secret resolved.
+//! `J-2`, as redrawn in `design/redesign/sections/SECTIONS_SPEC.md` §11.2
+//! (mockup S16). One job behind a sub-navigation of six sections — sources,
+//! destinations, schedule, exclusions, retention and retry — each showing its
+//! current value, so the whole job reads top to bottom without opening
+//! anything.
+//!
+//! The same editor makes a job: [`App::begin_job_draft`] opens it over a job
+//! that has not been created, and the primary button says `Create job`.
+//!
+//! Editing is allowed while the vault is locked, because none of it needs a
+//! secret resolved.
 
 use chrono::Utc;
-use egui::{Align, Layout, Sense, Ui, Vec2};
+use egui::{Align, Layout, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 use uuid::Uuid;
 
 use superbackup_core::ipc::protocol::Request;
 use superbackup_core::model::{
-    ExclusionPreset, ExclusionSet, Job, RetentionPolicy, Schedule, Source, TimeOfDay,
+    ExclusionPreset, ExclusionSet, Job, JobContent, RetentionPolicy, Schedule, Source, TimeOfDay,
 };
 
 use crate::gui::app::App;
+use crate::gui::components::{self, Subnav, SubnavItem};
 use crate::gui::copy;
+use crate::gui::copy_choosers::job as words;
 use crate::gui::daemon::Intent;
 use crate::gui::data::Action;
 use crate::gui::format;
 use crate::gui::icons::Icon;
 use crate::gui::modals::{self, Modal};
 use crate::gui::nav::Route;
-use crate::gui::theme::{self, size, space, Type};
+use crate::gui::screens::new_job::{self, Template};
+use crate::gui::theme::{self, radius, size, space, Type};
 use crate::gui::validation::{self, Field};
 use crate::gui::viewmodel;
 use crate::gui::widgets::{self, Button};
 
-pub const TABS: [&str; 5] = [
-    copy::job::TAB_SOURCES,
-    copy::job::TAB_DESTINATIONS,
-    copy::job::TAB_SCHEDULE,
-    copy::job::TAB_EXCLUSIONS,
-    copy::job::TAB_ADVANCED,
+/// The sections, by their place in the sub-navigation.
+pub const SOURCES: usize = 0;
+pub const DESTINATIONS: usize = 1;
+pub const SCHEDULE: usize = 2;
+pub const EXCLUSIONS: usize = 3;
+pub const RETENTION: usize = 4;
+pub const RETRY: usize = 5;
+
+pub const SECTIONS: [&str; 6] = [
+    words::SOURCES,
+    words::DESTINATIONS,
+    words::SCHEDULE,
+    words::EXCLUSIONS,
+    words::RETENTION,
+    words::RETRY,
 ];
+
+/// The width of the sub-navigation (`SECTIONS_SPEC.md` §11.2).
+pub const SUBNAV_W: f32 = 232.0;
+/// The id the sub-navigation is drawn under, for [`Subnav::item_id`].
+pub const SUBNAV_ID: &str = "job-editor";
+/// The bar at the bottom of the content.
+const BAR_H: f32 = 44.0;
+
+/// Hourly, 08:00–17:00, Monday to Friday.
+///
+/// Expressed as cron rather than as a new `Schedule` variant: the scheduler
+/// already evaluates cron in local time with the daylight-saving behaviour this
+/// needs, so a new variant would be a second implementation of something that
+/// already works.
+pub const WORK_HOURS_CRON: &str = "0 8-17 * * 1-5";
 
 #[derive(Default)]
 pub struct State {
+    /// The section that is open: an index into [`SECTIONS`].
     pub tab: usize,
     /// The job being edited, held in memory so a cross-screen trip to create a
     /// destination does not lose unsaved work.
@@ -44,83 +80,202 @@ pub struct State {
     pub expanded_preset: Option<usize>,
     pub show_effective: bool,
     pub schedule_time: (u32, u32),
+    /// The draft is a job that has not been created: `original` is what the
+    /// chooser filled in, and saving creates it.
+    pub creating: bool,
+    /// What a new job was started from, for the presets inside Folders.
+    pub template: Option<Template>,
+    /// Run a new job as soon as it has been created.
+    pub run_after: bool,
+}
+
+/// One thing that differs between the draft and what is saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Change {
+    /// An index into [`SECTIONS`].
+    pub section: usize,
+    /// What changed, as the end of a sentence: `the schedule`.
+    pub what: &'static str,
 }
 
 impl State {
+    /// Open a section by its index. The name is from when they were tabs.
     pub fn open_tab(&mut self, tab: usize) {
-        self.tab = tab.min(TABS.len() - 1);
+        self.tab = tab.min(SECTIONS.len() - 1);
     }
 
     fn load(&mut self, job: &Job) {
-        if self.original.as_ref().map(|o| o.id) != Some(job.id) {
+        if self.creating || self.original.as_ref().map(|o| o.id) != Some(job.id) {
             self.draft = Some(job.clone());
             self.original = Some(job.clone());
             self.patterns_text = job.exclusions.patterns.join("\n");
             self.tag_input.clear();
             self.schedule_time = (2, 0);
+            self.creating = false;
+            self.template = None;
+            self.run_after = false;
+        }
+    }
+
+    /// Start a job that has not been created.
+    fn begin(&mut self, job: Job, template: Template) {
+        self.patterns_text = job.exclusions.patterns.join("\n");
+        self.draft = Some(job.clone());
+        self.original = Some(job);
+        self.tag_input.clear();
+        self.schedule_time = (2, 0);
+        self.creating = true;
+        self.template = Some(template);
+        self.run_after = true;
+        self.tab = SOURCES;
+        self.expanded_preset = None;
+        self.show_effective = false;
+    }
+
+    /// Let go of the job: nothing is open any more.
+    pub fn close(&mut self) {
+        self.draft = None;
+        self.original = None;
+        self.creating = false;
+        self.template = None;
+        self.patterns_text.clear();
+        self.tag_input.clear();
+    }
+
+    /// Let go of `job` if it is the one that is open — it is being deleted.
+    pub fn forget(&mut self, job: Uuid) {
+        if !self.creating && self.original.as_ref().map(|o| o.id) == Some(job) {
+            self.close();
         }
     }
 
     pub fn dirty(&self) -> bool {
-        match (&self.draft, &self.original) {
-            (Some(draft), Some(original)) => !same_job(draft, original),
-            _ => false,
-        }
+        !self.changes().is_empty()
     }
 
-    /// Which tabs carry unsaved changes, for the 6px dot after their label.
-    pub fn dirty_tabs(&self) -> Vec<usize> {
+    /// Everything that differs between the draft and what is saved, in the
+    /// order of the sections.
+    pub fn changes(&self) -> Vec<Change> {
+        use words::changed as w;
         let (Some(draft), Some(original)) = (&self.draft, &self.original) else {
             return Vec::new();
         };
         let mut out = Vec::new();
-        if draft.name != original.name
-            || draft.description != original.description
-            || !same_sources(&draft.sources, &original.sources)
-            || draft.tags != original.tags
-            || draft.project_id != original.project_id
-        {
-            out.push(0);
-        }
-        if draft.destination_ids != original.destination_ids
-            || draft.continue_on_destination_error != original.continue_on_destination_error
-            || draft.retry != original.retry
-        {
-            out.push(1);
-        }
-        if draft.schedule != original.schedule || draft.timeout_minutes != original.timeout_minutes
-        {
-            out.push(2);
-        }
-        if !same_exclusions(&draft.exclusions, &original.exclusions) {
-            out.push(3);
-        }
-        if draft.bandwidth.is_some() != original.bandwidth.is_some()
-            || draft.retention.is_some() != original.retention.is_some()
-            || !same_hooks(&draft.hooks, &original.hooks)
-        {
-            out.push(4);
-        }
+        let mut note = |differs: bool, section: usize, what: &'static str| {
+            if differs {
+                out.push(Change { section, what });
+            }
+        };
+        note(draft.name != original.name, SOURCES, w::NAME);
+        note(draft.description != original.description, SOURCES, w::DESCRIPTION);
+        note(draft.project_id != original.project_id, SOURCES, w::PROJECT);
+        note(draft.tags != original.tags, SOURCES, w::TAGS);
+        note(
+            draft.content != original.content || !same_sources(&draft.sources, &original.sources),
+            SOURCES,
+            w::FOLDERS,
+        );
+        note(draft.destination_ids != original.destination_ids, DESTINATIONS, w::DESTINATIONS);
+        note(
+            draft.continue_on_destination_error != original.continue_on_destination_error,
+            DESTINATIONS,
+            w::ON_FAILURE,
+        );
+        note(draft.schedule != original.schedule, SCHEDULE, w::SCHEDULE);
+        note(draft.exclusions.presets != original.exclusions.presets, EXCLUSIONS, w::PRESETS);
+        note(draft.exclusions.patterns != original.exclusions.patterns, EXCLUSIONS, w::PATTERNS);
+        note(
+            !same_exclusion_options(&draft.exclusions, &original.exclusions),
+            EXCLUSIONS,
+            w::OPTIONS,
+        );
+        note(!same_value(&draft.retention, &original.retention), RETENTION, w::RETENTION);
+        note(draft.retry != original.retry, RETRY, w::RETRY);
+        note(draft.timeout_minutes != original.timeout_minutes, RETRY, w::TIMEOUT);
+        note(!same_value(&draft.bandwidth, &original.bandwidth), RETRY, w::BANDWIDTH);
+        note(!same_hooks(&draft.hooks, &original.hooks), RETRY, w::HOOKS);
         out
+    }
+
+    /// Which sections carry unsaved changes, for the 6px dot after their
+    /// label.
+    pub fn dirty_sections(&self) -> Vec<usize> {
+        let mut out: Vec<usize> = self.changes().iter().map(|c| c.section).collect();
+        out.dedup();
+        out
+    }
+
+    /// The second line of each row of the sub-navigation: the section's
+    /// current value.
+    pub fn values(&self, data: &crate::gui::data::Data) -> [String; 6] {
+        let Some(draft) = &self.draft else {
+            return Default::default();
+        };
+        let sources = match draft.content {
+            JobContent::Vault => words::CHIP_VAULT.to_string(),
+            JobContent::Keys => words::CHIP_KEYS.to_string(),
+            JobContent::Files if draft.sources.is_empty() => words::NO_FOLDERS.to_string(),
+            JobContent::Files => words::folders(draft.sources.len()),
+        };
+        let names: Vec<String> =
+            draft.destination_ids.iter().map(|id| data.destination_name(id)).collect();
+        let destinations = match names.as_slice() {
+            [] => words::NO_DESTINATIONS.to_string(),
+            [one] => one.clone(),
+            [one, two] => format!("{one} · {two}"),
+            [one, two, rest @ ..] => words::destinations_more(one, two, rest.len()),
+        };
+        let exclusions = match (draft.exclusions.presets.len(), draft.exclusions.patterns.len()) {
+            (0, 0) => words::NO_EXCLUSIONS.to_string(),
+            (presets, 0) => words::presets(presets),
+            (0, patterns) => words::patterns(patterns),
+            (presets, patterns) => {
+                format!("{} · {}", words::presets(presets), words::patterns(patterns))
+            }
+        };
+        let retention = match &draft.retention {
+            None => words::RETENTION_PER_DESTINATION.to_string(),
+            Some(policy) => retention_value(policy),
+        };
+        let retry = if draft.retry.enabled {
+            words::retry(draft.retry.max_attempts, draft.retry.after_minutes)
+        } else {
+            words::RETRY_OFF.to_string()
+        };
+        [
+            sources,
+            destinations,
+            viewmodel::schedule_string(&draft.schedule),
+            exclusions,
+            retention,
+            retry,
+        ]
     }
 }
 
-fn same_job(a: &Job, b: &Job) -> bool {
-    a.name == b.name
-        && a.description == b.description
-        && a.project_id == b.project_id
-        && same_sources(&a.sources, &b.sources)
-        && a.destination_ids == b.destination_ids
-        && a.schedule == b.schedule
-        && same_exclusions(&a.exclusions, &b.exclusions)
-        && a.enabled == b.enabled
-        && a.timeout_minutes == b.timeout_minutes
-        && same_hooks(&a.hooks, &b.hooks)
-        && a.continue_on_destination_error == b.continue_on_destination_error
-        && a.retry == b.retry
-        && a.tags == b.tags
-        && a.retention.is_some() == b.retention.is_some()
-        && a.bandwidth.is_some() == b.bandwidth.is_some()
+/// `30 daily · 12 monthly`: the two longest-reaching rules of a policy.
+fn retention_value(policy: &RetentionPolicy) -> String {
+    let rules = [
+        (policy.keep_daily, "daily"),
+        (policy.keep_weekly, "weekly"),
+        (policy.keep_monthly, "monthly"),
+        (policy.keep_annual, "yearly"),
+        (policy.keep_hourly, "hourly"),
+        (policy.keep_latest, "latest"),
+    ];
+    let mut kept: Vec<(usize, String)> = rules
+        .iter()
+        .enumerate()
+        .filter(|(_, (count, _))| *count > 0)
+        .map(|(order, (count, word))| (order, format!("{count} {word}")))
+        .take(2)
+        .collect();
+    kept.sort_by_key(|(order, _)| *order);
+    if kept.is_empty() {
+        words::RETENTION_NOTHING.to_string()
+    } else {
+        kept.into_iter().map(|(_, text)| text).collect::<Vec<_>>().join(" · ")
+    }
 }
 
 /// `Source` and `JobHooks` are plain data in the core with no `PartialEq`, so
@@ -144,30 +299,233 @@ fn same_hooks(
         && a.abort_on_before_failure == b.abort_on_before_failure
 }
 
-fn same_exclusions(a: &ExclusionSet, b: &ExclusionSet) -> bool {
-    a.presets == b.presets
-        && a.patterns == b.patterns
-        && a.use_gitignore == b.use_gitignore
+/// The switches and the size limit of an exclusion set — everything in it
+/// but the presets and the patterns, which are told apart in the bar.
+fn same_exclusion_options(a: &ExclusionSet, b: &ExclusionSet) -> bool {
+    a.use_gitignore == b.use_gitignore
         && a.max_file_size_mb == b.max_file_size_mb
         && a.respect_cachedir_tag == b.respect_cachedir_tag
         && a.skip_unreadable_files == b.skip_unreadable_files
 }
 
+/// Two values that have no `PartialEq` in the core, compared as what would be
+/// written to disk.
+///
+/// A custom retention policy and a custom bandwidth limit used to be compared
+/// only by whether there *was* one, so changing `keep daily` from 14 to 30 on
+/// a job that already had its own policy never lit Save.
+fn same_value<T: serde::Serialize>(a: &T, b: &T) -> bool {
+    match (serde_json::to_value(a), serde_json::to_value(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// What a job is of, for the chip beside its name.
+pub fn content_chip(job: &Job) -> (Icon, &'static str) {
+    match job.content {
+        JobContent::Vault => (Icon::Shield, words::CHIP_VAULT),
+        JobContent::Keys => (Icon::KeyRound, words::CHIP_KEYS),
+        JobContent::Files => (Icon::Folder, words::CHIP_FOLDERS),
+    }
+}
+
+/// `Save changes  Ctrl+S`, with the modifier this platform calls it by.
+fn save_with_hint() -> String {
+    let key = if cfg!(target_os = "macos") { "Cmd+S" } else { words::SAVE_HINT };
+    format!("{}  {key}", words::SAVE)
+}
+
 impl App {
-    pub fn save_open_job(&mut self) {
+    // -- the job that is open -------------------------------------------------
+
+    /// Open the editor over a job that has not been created, filled in from
+    /// `template`. `sources` are the folders the chooser found for it.
+    pub fn begin_job_draft(&mut self, template: Template, sources: Vec<Source>) {
+        let mut job = new_job::blank_job();
+        let schedule = job.schedule.clone();
+        new_job::apply_template_with(&mut job, template, &self.data, sources);
+        if template == Template::Blank {
+            // "Start from scratch" in setup means no schedule either. Here it
+            // is the ordinary way to make a job, and a job that never runs on
+            // its own is a poor thing to make by default.
+            job.schedule = schedule;
+        }
+        self.screens.job_editor.begin(job, template);
+        self.go(Route::JobDraft);
+    }
+
+    /// Save the open job — or create it, if it is new. `false` when there was
+    /// nothing to save or the job is not valid; the reason is then on screen.
+    pub fn save_open_job(&mut self) -> bool {
         let Some(draft) = self.screens.job_editor.draft.clone() else {
-            return;
+            return false;
         };
+        let report = self.job_report();
+        if !report.ok() {
+            if let Some(summary) = report.summary() {
+                self.toasts.warning(summary);
+            }
+            return false;
+        }
+        if self.screens.job_editor.creating {
+            let name = draft.name.clone();
+            // Run it now only if it was asked for *and* the vault can actually
+            // run it. The job is created either way; the run is the part that
+            // waits.
+            let wanted = self.screens.job_editor.run_after;
+            let run_after = wanted && self.data.unlocked();
+            if wanted && !run_after {
+                self.toasts.warning(copy::locked::ACTION_BLOCKED);
+            }
+            // The run is issued from the reply, not here: `job.create` on the
+            // daemon assigns a fresh id on purpose, so the draft's id names a
+            // job that never existed.
+            let intent = if run_after {
+                Intent::SaveJobAndRun(name.clone())
+            } else {
+                Intent::SaveJob(name.clone())
+            };
+            self.ask(intent, Request::JobCreate { job: Box::new(draft) });
+            self.screens.job_editor.close();
+            if matches!(self.nav.current(), Route::JobDraft) {
+                self.go(Route::Jobs);
+            }
+            return true;
+        }
         self.ask(
             Intent::SaveJob(draft.name.clone()),
             Request::JobUpdate { job: Box::new(draft.clone()) },
         );
         self.screens.job_editor.original = Some(draft);
+        true
     }
 
+    /// Put the open job back to what is saved; a new job is let go of.
     pub fn discard_open_job(&mut self) {
-        self.screens.job_editor.draft = self.screens.job_editor.original.clone();
+        let state = &mut self.screens.job_editor;
+        if state.creating {
+            state.close();
+            return;
+        }
+        state.draft = state.original.clone();
+        state.patterns_text =
+            state.draft.as_ref().map(|d| d.exclusions.patterns.join("\n")).unwrap_or_default();
+        state.tag_input.clear();
     }
+
+    /// Where the open job lives, if one is open.
+    fn job_editor_home(&self) -> Option<Route> {
+        let state = &self.screens.job_editor;
+        let draft = state.draft.as_ref()?;
+        Some(if state.creating { Route::JobDraft } else { Route::JobEditor(draft.id) })
+    }
+
+    /// Where making a destination ends: back at the job it was an errand
+    /// for, if one is waiting with work in it, and otherwise the list.
+    pub(crate) fn after_destination_errand(&self) -> Route {
+        let state = &self.screens.job_editor;
+        match self.job_editor_home() {
+            Some(home) if state.creating || state.dirty() => home,
+            _ => Route::Destinations,
+        }
+    }
+
+    /// Called once a frame, before anything is drawn: leaving a job with
+    /// unsaved changes asks once.
+    ///
+    /// Here rather than in the editor's own drawing code for the reason
+    /// `sync_theme_editor` gives: it has to catch every way of leaving — the
+    /// sidebar, a shortcut, Back, the tray — and those all happen on frames
+    /// where the editor is no longer what is drawn.
+    pub(crate) fn sync_job_editor(&mut self) {
+        let Some(home) = self.job_editor_home() else {
+            return;
+        };
+        let current = self.nav.current().clone();
+        if current == home {
+            return;
+        }
+        // An errand for this job: making or looking at a destination, or
+        // rehearsing a run. The draft waits.
+        if matches!(
+            current,
+            Route::NewDestination
+                | Route::DestinationDraft
+                | Route::GoogleSetup
+                | Route::NewProvider
+                | Route::DestinationEditor(_)
+                | Route::ProviderEditor(_)
+                | Route::Preview(_)
+        ) {
+            return;
+        }
+        let creating = self.screens.job_editor.creating;
+        if let (false, Some(job)) = (creating, &self.screens.job_editor.original) {
+            // Deleted, here or in another window: there is nothing to save to.
+            if !self.data.loading && self.data.job(&job.id).is_none() {
+                self.screens.job_editor.close();
+                return;
+            }
+        }
+        if !self.screens.job_editor.dirty() {
+            if creating {
+                self.screens.job_editor.close();
+            }
+            return;
+        }
+        if self.modal.is_some() {
+            return;
+        }
+        // Put the window back on the job and ask.
+        let sections = self.screens.job_editor.dirty_sections();
+        let names: Vec<&str> =
+            sections.iter().filter_map(|index| SECTIONS.get(*index).copied()).collect();
+        let what = self
+            .screens
+            .job_editor
+            .draft
+            .as_ref()
+            .map(|d| d.name.trim().to_string())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| copy::jobs::NEW.to_lowercase());
+        self.nav.go(home);
+        self.modal = Some(Modal::Unsaved(modals::UnsavedState {
+            what,
+            tabs: names.join(", "),
+            then: Box::new(current),
+        }));
+    }
+
+    /// `Ctrl+S`, and `Ctrl+Up` / `Ctrl+Down` between sections (§15.4).
+    pub(crate) fn job_editor_keys(&mut self, ctx: &egui::Context) {
+        if self.screens.job_editor.draft.is_none() {
+            return;
+        }
+        let (mut save, mut step) = (false, 0_i32);
+        ctx.input_mut(|i| {
+            use egui::{Key, Modifiers};
+            if i.consume_key(Modifiers::COMMAND, Key::S) {
+                save = true;
+            }
+            if i.consume_key(Modifiers::COMMAND, Key::ArrowDown) {
+                step = 1;
+            }
+            if i.consume_key(Modifiers::COMMAND, Key::ArrowUp) {
+                step = -1;
+            }
+        });
+        if step != 0 {
+            let last = SECTIONS.len() as i32 - 1;
+            let tab = (self.screens.job_editor.tab as i32 + step).clamp(0, last) as usize;
+            self.screens.job_editor.tab = tab;
+        }
+        if save && (self.screens.job_editor.creating || self.screens.job_editor.dirty()) {
+            self.save_open_job();
+        }
+    }
+
+    // -- the header -----------------------------------------------------------
 
     pub(crate) fn job_editor_actions(&mut self, ui: &mut Ui, id: Uuid) {
         let Some(job) = self.data.job(&id).cloned() else {
@@ -175,23 +533,29 @@ impl App {
         };
         self.screens.job_editor.load(&job);
         let report = self.job_report();
+        let summary = report.summary();
         let dirty = self.screens.job_editor.dirty();
 
         let mut save = false;
-        let mut cancel = false;
+        let mut discard = false;
         let mut run = false;
         let mut preview = false;
         let mut menu: Option<&'static str> = None;
 
-        let mut button = Button::primary(copy::action::SAVE_CHANGES).enabled(dirty && report.ok());
-        if let Some(summary) = report.summary() {
-            button = button.disabled_because(Box::leak(summary.into_boxed_str()));
-        }
-        if button.show(ui).clicked() {
-            save = true;
-        }
-        if Button::ghost(copy::action::CANCEL).enabled(dirty).show(ui).clicked() {
-            cancel = true;
+        // Right to left. Save and Discard are there only when there is
+        // something to save or discard.
+        if dirty {
+            let mut button = Button::primary(copy::action::SAVE_CHANGES).enabled(report.ok());
+            if let Some(summary) = &summary {
+                button = button.disabled_because(summary);
+            }
+            if button.show(ui).clicked() {
+                save = true;
+            }
+            if Button::ghost(words::DISCARD).show(ui).clicked() {
+                discard = true;
+            }
+            widgets::vertical_rule(ui, 18.0);
         }
         widgets::overflow_menu(ui, ("job-editor", id), "More actions for this job", |ui| {
             if widgets::menu_item(ui, copy::action::DUPLICATE, true) {
@@ -232,7 +596,7 @@ impl App {
         if save {
             self.save_open_job();
         }
-        if cancel {
+        if discard {
             self.discard_open_job();
         }
         if run {
@@ -263,6 +627,36 @@ impl App {
         }
     }
 
+    /// The header of a job that has not been created: `Create job` and
+    /// `Cancel`, right to left.
+    pub(crate) fn job_draft_actions(&mut self, ui: &mut Ui) {
+        if self.screens.job_editor.draft.is_none() || !self.screens.job_editor.creating {
+            return;
+        }
+        let report = self.job_report();
+        let summary = report.summary();
+        let mut button = Button::primary(words::CREATE).icon(Icon::Check).enabled(report.ok());
+        if let Some(summary) = &summary {
+            button = button.disabled_because(summary);
+        }
+        if button.show(ui).clicked() {
+            self.save_open_job();
+            return;
+        }
+        if Button::ghost(copy::action::CANCEL).show(ui).clicked() {
+            self.screens.job_editor.close();
+            self.go(Route::Jobs);
+        }
+    }
+
+    /// Which of the chooser's three steps the open section belongs to.
+    pub(crate) fn job_draft_step(&self) -> usize {
+        match self.screens.job_editor.tab {
+            SOURCES | EXCLUSIONS => 1,
+            _ => 2,
+        }
+    }
+
     fn job_report(&self) -> validation::Report {
         match &self.screens.job_editor.draft {
             Some(draft) => {
@@ -274,8 +668,9 @@ impl App {
         }
     }
 
+    // -- the page -------------------------------------------------------------
+
     pub(crate) fn show_job_editor(&mut self, ui: &mut Ui, id: Uuid) {
-        let t = theme::tokens(ui.ctx());
         let Some(job) = self.data.job(&id).cloned() else {
             // The way out of an editor whose job no longer exists.
             //
@@ -301,38 +696,327 @@ impl App {
             return;
         };
         self.screens.job_editor.load(&job);
+        self.job_editor_body(ui);
+    }
 
-        let dirty_tabs = self.screens.job_editor.dirty_tabs();
-        let mut tab = self.screens.job_editor.tab;
-        widgets::segmented_marked(ui, &mut tab, &TABS, &dirty_tabs);
-        self.screens.job_editor.tab = tab;
-        ui.add_space(space::XL);
+    /// The editor over a job that has not been created.
+    pub(crate) fn show_job_draft(&mut self, ui: &mut Ui) {
+        if self.screens.job_editor.draft.is_none() || !self.screens.job_editor.creating {
+            // Reached by Back after the job was created or let go of.
+            let mut start = false;
+            widgets::banner(
+                ui,
+                widgets::BannerKind::Info,
+                words::NOTHING_OPEN,
+                Some(words::NOTHING_OPEN_BODY),
+                |ui| {
+                    if Button::secondary(copy::jobs::NEW).compact().show(ui).clicked() {
+                        start = true;
+                    }
+                },
+            );
+            if start {
+                self.begin_new_job();
+            }
+            return;
+        }
+        self.job_editor_body(ui);
+    }
 
+    /// The sub-navigation and the open section beside it; in a narrow window
+    /// a combo above the section instead.
+    fn job_editor_body(&mut self, ui: &mut Ui) {
+        let t = theme::tokens(ui.ctx());
         let report = self.job_report();
-        if !report.warnings.is_empty() {
+        let values = self.screens.job_editor.values(&self.data);
+        let dirty = self.screens.job_editor.dirty_sections();
+        let creating = self.screens.job_editor.creating;
+        let tab = self.screens.job_editor.tab.min(SECTIONS.len() - 1);
+        let source_icon = self
+            .screens
+            .job_editor
+            .draft
+            .as_ref()
+            .map(|d| match (self.screens.job_editor.template, content_chip(d).0) {
+                (Some(Template::Development), _) => Icon::FolderCode,
+                (_, icon) => icon,
+            })
+            .unwrap_or(Icon::Folder);
+        let icons = [
+            source_icon,
+            Icon::HardDrive,
+            Icon::CalendarClock,
+            Icon::FilterX,
+            Icon::History,
+            Icon::RotateCw,
+        ];
+        let mut pick: Option<usize> = None;
+        let mut delete = false;
+
+        let narrow = ui.ctx().screen_rect().width() < size::BREAKPOINT;
+        if narrow {
+            let options: Vec<String> = SECTIONS
+                .iter()
+                .zip(&values)
+                .enumerate()
+                .map(|(index, (name, value))| {
+                    let mark = if dirty.contains(&index) { " •" } else { "" };
+                    format!("{name}{mark} — {value}")
+                })
+                .collect();
+            let mut index = tab;
+            let width = (ui.available_width() - widgets::SCROLL_RESERVE).min(420.0);
+            if widgets::combo_labelled(
+                ui,
+                "job-editor-section",
+                None,
+                &mut index,
+                &options,
+                width,
+                true,
+            ) {
+                pick = Some(index);
+            }
+            ui.add_space(space::L);
+            self.job_editor_content(ui, tab, &report);
+        } else {
+            ui.horizontal_top(|ui| {
+                // The column and the page are placed by hand; what is inside
+                // the page gets the ordinary gap back.
+                let gap = ui.spacing().item_spacing.x;
+                ui.spacing_mut().item_spacing.x = 0.0;
+                let height = ui.available_height();
+                ui.allocate_ui_with_layout(
+                    Vec2::new(SUBNAV_W, height),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_width(SUBNAV_W);
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        // A job that does not exist yet has nothing to delete.
+                        let foot = if creating { 0.0 } else { 6.0 + 1.0 + 6.0 + size::RAIL_ITEM_H };
+                        let mut nav = Subnav::new(SUBNAV_ID).width(SUBNAV_W);
+                        for (index, name) in SECTIONS.iter().enumerate() {
+                            nav = nav.item(
+                                SubnavItem::new(name)
+                                    .icon(icons[index])
+                                    .value(&values[index])
+                                    .dirty(dirty.contains(&index)),
+                            );
+                        }
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(SUBNAV_W, (height - foot).max(0.0)),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                if let Some(index) = nav.show(ui, tab) {
+                                    pick = Some(index);
+                                }
+                            },
+                        );
+                        if !creating {
+                            ui.add_space(6.0);
+                            let (rule, _) =
+                                ui.allocate_exact_size(Vec2::new(SUBNAV_W, 1.0), Sense::hover());
+                            ui.painter().rect_filled(rule, 0, t.border_subtle);
+                            ui.add_space(6.0);
+                            if danger_row(ui, Icon::Trash, words::DELETE).clicked() {
+                                delete = true;
+                            }
+                        }
+                    },
+                );
+                ui.add_space(space::XL);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    self.job_editor_content(ui, tab, &report);
+                });
+            });
+        }
+
+        if let Some(index) = pick {
+            self.screens.job_editor.tab = index;
+        }
+        if delete {
+            let job = self.screens.job_editor.original.clone();
+            self.open_modal(Modal::Confirm(modals::delete_job_confirm(job.as_ref())));
+        }
+    }
+
+    /// The open section, scrolling, over the bar that says what changed.
+    fn job_editor_content(&mut self, ui: &mut Ui, tab: usize, report: &validation::Report) {
+        let t = theme::tokens(ui.ctx());
+        let creating = self.screens.job_editor.creating;
+        let changes = self.screens.job_editor.changes();
+        let bar = creating || !changes.is_empty();
+        let full = ui.available_rect_before_wrap();
+        let bar_space = if bar { BAR_H + space::L } else { 0.0 };
+        let page = Rect::from_min_max(full.min, Pos2::new(full.right(), full.bottom() - bar_space));
+
+        let prepared =
+            self.screens.job_editor.draft.as_ref().is_some_and(|d| d.content.is_prepared());
+        let lead = match tab {
+            SOURCES if prepared => words::SOURCES_LEAD_PREPARED,
+            SOURCES => words::SOURCES_LEAD,
+            DESTINATIONS => copy::job::DEST_LEAD,
+            SCHEDULE => words::SCHEDULE_LEAD,
+            EXCLUSIONS => copy::job::EXCL_LEAD,
+            RETENTION => words::RETENTION_LEAD,
+            _ => words::RETRY_LEAD,
+        };
+
+        let mut page_ui = ui
+            .new_child(egui::UiBuilder::new().max_rect(page).layout(Layout::top_down(Align::Min)));
+        widgets::scroll_area(&mut page_ui, ("job-editor", tab), |ui| {
+            ui.add_space(6.0);
+            widgets::text(ui, SECTIONS[tab], Type::H2, t.text_primary);
+            ui.add_space(2.0);
+            let lead_w = ui.available_width().min(720.0);
+            widgets::paragraph_at(ui, lead, Type::Small, t.text_secondary, lead_w);
+            ui.add_space(14.0);
+
             for warning in report.warnings.iter().take(2) {
                 widgets::banner(ui, widgets::BannerKind::Warning, warning, None, |_| {});
                 ui.add_space(space::L);
             }
-        }
 
-        widgets::scroll_area(ui, "job-editor", |ui| {
             match tab {
-                0 => self.job_tab_sources(ui, &report),
-                1 => self.job_tab_destinations(ui, &report),
-                2 => self.job_tab_schedule(ui, &report),
-                3 => self.job_tab_exclusions(ui, &report),
-                _ => self.job_tab_advanced(ui, &report),
+                SOURCES => self.job_tab_sources(ui, report),
+                DESTINATIONS => self.job_tab_destinations(ui, report),
+                SCHEDULE => self.job_tab_schedule(ui, report),
+                EXCLUSIONS => self.job_tab_exclusions(ui, report),
+                RETENTION => self.job_tab_retention(ui, report),
+                _ => self.job_tab_retry(ui),
             }
             ui.add_space(space::H2);
-            let _ = t;
         });
+
+        if bar {
+            let rect = Rect::from_min_max(
+                Pos2::new(full.left(), full.bottom() - BAR_H),
+                Pos2::new(full.right() - widgets::SCROLL_RESERVE, full.bottom()),
+            );
+            self.job_change_bar(ui, rect, &changes, report);
+        }
+        ui.allocate_rect(full, Sense::hover());
+    }
+
+    /// The bar at the bottom of the content: what changed, with `Discard` and
+    /// `Save changes`; for a new job, what it still needs, with `Create job`.
+    fn job_change_bar(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        changes: &[Change],
+        report: &validation::Report,
+    ) {
+        let t = theme::tokens(ui.ctx());
+        let creating = self.screens.job_editor.creating;
+        let summary = report.summary();
+        ui.painter().rect(
+            rect,
+            radius::PANE,
+            components::accent_soft(&t),
+            Stroke::new(1.0_f32, t.accent),
+            StrokeKind::Inside,
+        );
+        let inner = rect.shrink2(Vec2::new(14.0, 0.0));
+        let mut bar = ui.new_child(
+            egui::UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)),
+        );
+        bar.spacing_mut().item_spacing.x = space::M;
+        let (icon_rect, _) = bar.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
+        let icon = if creating { Icon::Plus } else { Icon::Pencil };
+        icon.paint(bar.painter(), icon_rect, t.accent);
+
+        let (mut save, mut discard) = (false, false);
+        let save_label = save_with_hint();
+        bar.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if creating {
+                let mut button = Button::primary(words::CREATE).compact().enabled(report.ok());
+                if let Some(summary) = &summary {
+                    button = button.disabled_because(summary);
+                }
+                if button.show(ui).clicked() {
+                    save = true;
+                }
+                let mut run = self.screens.job_editor.run_after;
+                if widgets::checkbox(ui, &mut run, words::RUN_AFTER, None, true)
+                    .on_hover_text(words::RUN_AFTER_TIP)
+                    .clicked()
+                {
+                    self.screens.job_editor.run_after = run;
+                }
+            } else {
+                let mut button = Button::primary(&save_label).compact().enabled(report.ok());
+                if let Some(summary) = &summary {
+                    button = button.disabled_because(summary);
+                }
+                if button.show(ui).clicked() {
+                    save = true;
+                }
+                if Button::ghost(words::DISCARD).compact().show(ui).clicked() {
+                    discard = true;
+                }
+            }
+
+            // What is left of the bar says what changed, in one line.
+            let width = (ui.available_width() - space::M).max(0.0);
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.set_max_width(width);
+                let (lead, strong, rest) = if creating {
+                    match &summary {
+                        Some(summary) => (words::NEW_NEEDS.to_string(), "", summary.clone()),
+                        None => (words::NEW_READY.to_string(), "", String::new()),
+                    }
+                } else {
+                    let whats: Vec<&str> = changes.iter().map(|c| c.what).collect();
+                    let mut sections: Vec<usize> = changes.iter().map(|c| c.section).collect();
+                    sections.dedup();
+                    match sections.as_slice() {
+                        [one] => (
+                            words::unsaved_in(changes.len()),
+                            SECTIONS[*one],
+                            format!(": {}.", whats.join(", ")),
+                        ),
+                        many => (
+                            words::unsaved_across(changes.len(), many.len()),
+                            "",
+                            format!("{}.", whats.join(", ")),
+                        ),
+                    }
+                };
+                let lead_g = widgets::galley(ui, &lead, Type::Body, t.text_primary);
+                let strong_g = widgets::galley(ui, strong, Type::BodyStrong, t.text_primary);
+                let rest_w = (width - lead_g.size().x - strong_g.size().x).max(0.0);
+                let said = format!("{lead}{strong}{rest}");
+                if rest_w < 24.0 {
+                    // Too narrow for the detail: the count alone.
+                    widgets::elided(ui, &said, Type::Body, t.text_primary, width, false);
+                } else {
+                    widgets::text(ui, lead, Type::Body, t.text_primary);
+                    if !strong.is_empty() {
+                        widgets::text(ui, strong, Type::BodyStrong, t.text_primary);
+                    }
+                    if !rest.is_empty() {
+                        widgets::elided(ui, &rest, Type::Body, t.text_primary, rest_w, false);
+                    }
+                }
+            });
+        });
+
+        if save {
+            self.save_open_job();
+        }
+        if discard {
+            self.discard_open_job();
+        }
     }
 
     // -- tab 1: folders -----------------------------------------------------
 
     fn job_tab_sources(&mut self, ui: &mut Ui, report: &validation::Report) {
         let t = theme::tokens(ui.ctx());
+        self.job_presets(ui);
         let Some(draft) = &mut self.screens.job_editor.draft else {
             return;
         };
@@ -407,12 +1091,105 @@ impl App {
             }
         }
 
-        widgets::form_group(ui, copy::job::SOURCES_TITLE, Some(copy::job::SOURCES_HINT));
-        self.source_table(ui, report);
+        // A vault or keys job has nothing to pick, so the folder list is
+        // replaced by a description of what it *will* contain. An empty
+        // picker with a "choose a folder" empty state would read as a job
+        // that is not finished.
+        let prepared =
+            self.screens.job_editor.draft.as_ref().is_some_and(|d| d.content.is_prepared());
+        if prepared {
+            self.job_contents(ui);
+        } else {
+            widgets::form_group(ui, copy::job::SOURCES_TITLE, Some(copy::job::SOURCES_HINT));
+            self.source_table(ui, report);
+        }
 
         if new_project {
             self.open_modal(Modal::NewProject(modals::NewProjectState::default()));
         }
+    }
+
+    /// The presets inside Folders, for a job that has not been created: the
+    /// old wizard's templates, less the one that became a kind of its own.
+    fn job_presets(&mut self, ui: &mut Ui) {
+        const PRESETS: [(Template, &str); 4] = [
+            (Template::Blank, words::PRESET_OWN),
+            (Template::Documents, words::PRESET_DOCUMENTS),
+            (Template::Home, words::PRESET_HOME),
+            (Template::Vault, words::PRESET_VAULT),
+        ];
+        let state = &self.screens.job_editor;
+        let Some(current) = state.template.filter(|_| state.creating) else {
+            return;
+        };
+        let Some(mut index) = PRESETS.iter().position(|(template, _)| *template == current) else {
+            return;
+        };
+        let t = theme::tokens(ui.ctx());
+        widgets::text(ui, words::START_FROM, Type::H3, t.text_primary);
+        ui.add_space(space::S);
+        let before = index;
+        // A combo in a narrow window; one row where there is room.
+        let labels: Vec<&str> = PRESETS.iter().map(|(_, label)| *label).collect();
+        if ui.available_width() >= 660.0 {
+            widgets::segmented(ui, &mut index, &labels);
+        } else {
+            let options: Vec<String> = labels.iter().map(|label| label.to_string()).collect();
+            widgets::combo(ui, "job-preset", &mut index, &options, 320.0, true);
+        }
+        ui.add_space(space::S);
+        widgets::paragraph_at(ui, PRESETS[index].0.detail(), Type::Small, t.text_muted, 560.0);
+        ui.add_space(space::XL);
+        if index == before {
+            return;
+        }
+        let template = PRESETS[index].0;
+        let state = &mut self.screens.job_editor;
+        let Some(draft) = &mut state.draft else {
+            return;
+        };
+        // A name the user typed is theirs; one a preset proposed follows the
+        // preset.
+        let proposed = state.original.as_ref().map(|o| o.name.clone()).unwrap_or_default();
+        let typed = (draft.name != proposed).then(|| draft.name.clone());
+        new_job::apply_template(draft, template, &self.data);
+        if template == Template::Blank {
+            draft.schedule = new_job::blank_job().schedule;
+        }
+        state.patterns_text = draft.exclusions.patterns.join("\n");
+        state.template = Some(template);
+        state.original = Some(draft.clone());
+        if let Some(name) = typed {
+            draft.name = name;
+        }
+    }
+
+    /// What a vault or keys job will contain, in place of the folder list.
+    ///
+    /// It names the files, says they are encrypted before they leave, and says
+    /// the one condition that can make the job fail — a locked vault, or no
+    /// keys ticked. Saying so here costs a paragraph; finding out from a
+    /// failed scheduled run costs a night.
+    fn job_contents(&mut self, ui: &mut Ui) {
+        let t = theme::tokens(ui.ctx());
+        let Some(content) = self.screens.job_editor.draft.as_ref().map(|d| d.content) else {
+            return;
+        };
+        widgets::form_group(ui, copy::protected::CONTENTS_TITLE, None);
+        let (what, also) = match content {
+            JobContent::Vault => (copy::protected::VAULT_WHAT, Some(copy::protected::VAULT_ALSO)),
+            JobContent::Keys => (copy::protected::KEYS_WHAT, None),
+            JobContent::Files => ("", None),
+        };
+        widgets::paragraph_at(ui, what, Type::Small, t.text_secondary, 640.0);
+        if let Some(also) = also {
+            ui.add_space(space::M);
+            widgets::paragraph_at(ui, also, Type::Small, t.text_secondary, 640.0);
+        }
+        ui.add_space(space::L);
+        widgets::paragraph_at(ui, copy::protected::NO_FOLDERS, Type::Small, t.text_muted, 640.0);
+        ui.add_space(space::XL);
+        widgets::banner(ui, widgets::BannerKind::Info, copy::protected::NEEDS_UNLOCK, None, |_| {});
     }
 
     fn source_table(&mut self, ui: &mut Ui, report: &validation::Report) {
@@ -615,10 +1392,6 @@ impl App {
     fn job_tab_destinations(&mut self, ui: &mut Ui, report: &validation::Report) {
         let t = theme::tokens(ui.ctx());
         let now = Utc::now();
-        widgets::text(ui, copy::job::DEST_TITLE, Type::H3, t.text_primary);
-        ui.add_space(space::XS);
-        widgets::paragraph_at(ui, copy::job::DEST_LEAD, Type::Small, t.text_secondary, 560.0);
-        ui.add_space(space::XL);
 
         if self.data.destinations.is_empty() {
             let (add, _) =
@@ -865,21 +1638,24 @@ impl App {
             return;
         };
 
-        let options: [(&str, Option<&str>); 6] = [
-            (copy::job::SCHEDULE_MANUAL, Some(copy::job::SCHEDULE_MANUAL_BODY)),
-            (copy::job::SCHEDULE_INTERVAL, None),
-            (copy::job::SCHEDULE_DAILY, None),
-            (copy::job::SCHEDULE_WEEKLY, None),
-            (copy::job::SCHEDULE_CRON, None),
-            (copy::job::SCHEDULE_ONCHANGE, Some(copy::job::SCHEDULE_ONCHANGE_BODY)),
+        // In the order they are drawn; the number is the schedule's index.
+        // Work hours was the wizard's, and is a cron expression underneath.
+        let options: [(usize, &str, Option<&str>); 7] = [
+            (0, copy::job::SCHEDULE_MANUAL, Some(copy::job::SCHEDULE_MANUAL_BODY)),
+            (1, copy::job::SCHEDULE_INTERVAL, None),
+            (WORK_HOURS, copy::job::SCHEDULE_WORKHOURS, Some(words::WORK_HOURS_CRON_NOTE)),
+            (2, copy::job::SCHEDULE_DAILY, None),
+            (3, copy::job::SCHEDULE_WEEKLY, None),
+            (4, copy::job::SCHEDULE_CRON, None),
+            (5, copy::job::SCHEDULE_ONCHANGE, Some(copy::job::SCHEDULE_ONCHANGE_BODY)),
         ];
         let current = schedule_index(&draft.schedule);
 
-        for (index, (label, helper)) in options.iter().enumerate() {
-            if widgets::radio(ui, current == index, label, *helper, true).clicked() {
+        for (index, label, helper) in options {
+            if widgets::radio(ui, current == index, label, helper, true).clicked() {
                 draft.schedule = default_schedule(index, &draft.schedule);
             }
-            if current == index {
+            if current == index && index != WORK_HOURS {
                 ui.horizontal(|ui| {
                     ui.add_space(28.0);
                     ui.vertical(|ui| {
@@ -958,78 +1734,6 @@ impl App {
             capabilities.battery_detection,
         );
 
-        ui.add_space(space::XL);
-        let mut timeout_on = draft.timeout_minutes.is_some();
-        if widgets::checkbox(ui, &mut timeout_on, copy::job::TIMEOUT, None, true).clicked() {
-            draft.timeout_minutes = if timeout_on { Some(120) } else { None };
-        }
-        if let Some(minutes) = &mut draft.timeout_minutes {
-            ui.horizontal(|ui| {
-                ui.add_space(24.0);
-                widgets::number(
-                    ui,
-                    minutes,
-                    1..=1440,
-                    copy::job::TIMEOUT_UNIT,
-                    true,
-                    copy::job::TIMEOUT,
-                );
-            });
-        }
-        ui.add_space(space::S);
-        widgets::paragraph_at(ui, copy::job::TIMEOUT_BODY, Type::Small, t.text_muted, 560.0);
-
-        // Coming back for what a run could not read. On the schedule tab
-        // because that is what it changes: when this job next runs.
-        ui.add_space(space::XL);
-        widgets::form_group(ui, copy::job::RETRY_GROUP, None);
-        if let Some(draft) = &mut self.screens.job_editor.draft {
-            let mut on = draft.retry.enabled;
-            if widgets::toggle(ui, &mut on, copy::job::RETRY_ON, Some(copy::job::RETRY_BODY), true)
-                .clicked()
-            {
-                draft.retry.enabled = on;
-            }
-            if draft.retry.enabled {
-                ui.add_space(space::M);
-                ui.horizontal(|ui| {
-                    ui.add_space(24.0);
-                    widgets::text(ui, copy::job::RETRY_EVERY, Type::Body, t.text_secondary);
-                    ui.add_space(space::M);
-                    widgets::number(
-                        ui,
-                        &mut draft.retry.after_minutes,
-                        1..=1440,
-                        copy::job::RETRY_EVERY_UNIT,
-                        true,
-                        copy::job::RETRY_EVERY,
-                    );
-                });
-                ui.add_space(space::M);
-                ui.horizontal(|ui| {
-                    ui.add_space(24.0);
-                    widgets::text(ui, copy::job::RETRY_ATTEMPTS, Type::Body, t.text_secondary);
-                    ui.add_space(space::M);
-                    widgets::number(
-                        ui,
-                        &mut draft.retry.max_attempts,
-                        0..=100,
-                        copy::job::RETRY_ATTEMPTS_UNIT,
-                        true,
-                        copy::job::RETRY_ATTEMPTS,
-                    );
-                });
-                ui.add_space(space::S);
-                widgets::paragraph_at(
-                    ui,
-                    copy::job::RETRY_ATTEMPTS_BODY,
-                    Type::Small,
-                    t.text_muted,
-                    560.0,
-                );
-            }
-        }
-
         if cron_help {
             self.open_modal(Modal::CronHelp);
         }
@@ -1039,11 +1743,6 @@ impl App {
 
     fn job_tab_exclusions(&mut self, ui: &mut Ui, report: &validation::Report) {
         let t = theme::tokens(ui.ctx());
-        widgets::text(ui, copy::job::EXCL_TITLE, Type::H3, t.text_primary);
-        ui.add_space(space::XS);
-        widgets::paragraph_at(ui, copy::job::EXCL_LEAD, Type::Small, t.text_secondary, 560.0);
-        ui.add_space(space::XL);
-
         let mut apply_defaults = false;
         let mut clear_all = false;
         ui.horizontal(|ui| {
@@ -1286,63 +1985,13 @@ impl App {
             });
     }
 
-    // -- tab 5: advanced ----------------------------------------------------
+    // -- section 5: retention ------------------------------------------------
 
-    fn job_tab_advanced(&mut self, ui: &mut Ui, report: &validation::Report) {
+    fn job_tab_retention(&mut self, ui: &mut Ui, report: &validation::Report) {
         let t = theme::tokens(ui.ctx());
-        let global = self.data.settings.bandwidth.clone();
-        let mut delete = false;
-
         let Some(draft) = &mut self.screens.job_editor.draft else {
             return;
         };
-
-        widgets::text(ui, copy::job::BANDWIDTH_TITLE, Type::H3, t.text_primary);
-        ui.add_space(space::M);
-        let overriding = draft.bandwidth.is_some();
-        if widgets::radio(ui, !overriding, copy::job::BANDWIDTH_GLOBAL, None, true).clicked() {
-            draft.bandwidth = None;
-        }
-        if widgets::radio(ui, overriding, copy::job::BANDWIDTH_CUSTOM, None, true).clicked() {
-            draft.bandwidth = Some(global.clone());
-        }
-        if let Some(bandwidth) = &mut draft.bandwidth {
-            ui.horizontal(|ui| {
-                ui.add_space(28.0);
-                ui.vertical(|ui| {
-                    // The same control Settings uses. This screen kept its own
-                    // plain number box when the slider was added, so a limit
-                    // set here was still typed rather than dragged.
-                    widgets::bandwidth_control(
-                        ui,
-                        "job-bw-up",
-                        copy::job::BANDWIDTH_UPLOAD,
-                        &mut bandwidth.upload_kbps,
-                    );
-                    ui.add_space(space::L);
-                    widgets::bandwidth_control(
-                        ui,
-                        "job-bw-down",
-                        copy::job::BANDWIDTH_DOWNLOAD,
-                        &mut bandwidth.download_kbps,
-                    );
-                });
-            });
-        }
-        ui.add_space(space::M);
-        widgets::text(
-            ui,
-            copy::job_bandwidth_current_global(
-                &format::kbps(global.upload_kbps),
-                &format::kbps(global.download_kbps),
-            ),
-            Type::Small,
-            t.text_muted,
-        );
-        ui.add_space(space::XS);
-        widgets::paragraph_at(ui, copy::job::BANDWIDTH_NO_WINDOW, Type::Small, t.text_muted, 560.0);
-
-        widgets::form_group(ui, copy::job::RETENTION_TITLE, None);
         let per_destination = draft.retention.is_none();
         if widgets::radio(ui, per_destination, copy::job::RETENTION_PER_DEST, None, true).clicked()
         {
@@ -1386,6 +2035,132 @@ impl App {
                 });
             });
         }
+    }
+
+    // -- section 6: retry, and what else decides how a run goes ---------------
+
+    fn job_tab_retry(&mut self, ui: &mut Ui) {
+        let t = theme::tokens(ui.ctx());
+        let global = self.data.settings.bandwidth.clone();
+
+        // Coming back for what a run could not read.
+        widgets::text(ui, copy::job::RETRY_GROUP, Type::H3, t.text_primary);
+        ui.add_space(space::M);
+        if let Some(draft) = &mut self.screens.job_editor.draft {
+            let mut on = draft.retry.enabled;
+            if widgets::toggle(ui, &mut on, copy::job::RETRY_ON, Some(copy::job::RETRY_BODY), true)
+                .clicked()
+            {
+                draft.retry.enabled = on;
+            }
+            if draft.retry.enabled {
+                ui.add_space(space::M);
+                ui.horizontal(|ui| {
+                    ui.add_space(24.0);
+                    widgets::text(ui, copy::job::RETRY_EVERY, Type::Body, t.text_secondary);
+                    ui.add_space(space::M);
+                    widgets::number(
+                        ui,
+                        &mut draft.retry.after_minutes,
+                        1..=1440,
+                        copy::job::RETRY_EVERY_UNIT,
+                        true,
+                        copy::job::RETRY_EVERY,
+                    );
+                });
+                ui.add_space(space::M);
+                ui.horizontal(|ui| {
+                    ui.add_space(24.0);
+                    widgets::text(ui, copy::job::RETRY_ATTEMPTS, Type::Body, t.text_secondary);
+                    ui.add_space(space::M);
+                    widgets::number(
+                        ui,
+                        &mut draft.retry.max_attempts,
+                        0..=100,
+                        copy::job::RETRY_ATTEMPTS_UNIT,
+                        true,
+                        copy::job::RETRY_ATTEMPTS,
+                    );
+                });
+                ui.add_space(space::S);
+                widgets::paragraph_at(
+                    ui,
+                    copy::job::RETRY_ATTEMPTS_BODY,
+                    Type::Small,
+                    t.text_muted,
+                    560.0,
+                );
+            }
+        }
+
+        let Some(draft) = &mut self.screens.job_editor.draft else {
+            return;
+        };
+
+        widgets::form_group(ui, words::TIMEOUT_GROUP, None);
+        let mut timeout_on = draft.timeout_minutes.is_some();
+        if widgets::checkbox(ui, &mut timeout_on, copy::job::TIMEOUT, None, true).clicked() {
+            draft.timeout_minutes = if timeout_on { Some(120) } else { None };
+        }
+        if let Some(minutes) = &mut draft.timeout_minutes {
+            ui.horizontal(|ui| {
+                ui.add_space(24.0);
+                widgets::number(
+                    ui,
+                    minutes,
+                    1..=1440,
+                    copy::job::TIMEOUT_UNIT,
+                    true,
+                    copy::job::TIMEOUT,
+                );
+            });
+        }
+        ui.add_space(space::S);
+        widgets::paragraph_at(ui, copy::job::TIMEOUT_BODY, Type::Small, t.text_muted, 560.0);
+
+        widgets::form_group(ui, copy::job::BANDWIDTH_TITLE, None);
+        let overriding = draft.bandwidth.is_some();
+        if widgets::radio(ui, !overriding, copy::job::BANDWIDTH_GLOBAL, None, true).clicked() {
+            draft.bandwidth = None;
+        }
+        if widgets::radio(ui, overriding, copy::job::BANDWIDTH_CUSTOM, None, true).clicked() {
+            draft.bandwidth = Some(global.clone());
+        }
+        if let Some(bandwidth) = &mut draft.bandwidth {
+            ui.horizontal(|ui| {
+                ui.add_space(28.0);
+                ui.vertical(|ui| {
+                    // The same control Settings uses. This screen kept its own
+                    // plain number box when the slider was added, so a limit
+                    // set here was still typed rather than dragged.
+                    widgets::bandwidth_control(
+                        ui,
+                        "job-bw-up",
+                        copy::job::BANDWIDTH_UPLOAD,
+                        &mut bandwidth.upload_kbps,
+                    );
+                    ui.add_space(space::L);
+                    widgets::bandwidth_control(
+                        ui,
+                        "job-bw-down",
+                        copy::job::BANDWIDTH_DOWNLOAD,
+                        &mut bandwidth.download_kbps,
+                    );
+                });
+            });
+        }
+        ui.add_space(space::M);
+        widgets::text(
+            ui,
+            copy::job_bandwidth_current_global(
+                &format::kbps(global.upload_kbps),
+                &format::kbps(global.download_kbps),
+            ),
+            Type::Small,
+            t.text_muted,
+        );
+        ui.add_space(space::XS);
+        widgets::paragraph_at(ui, copy::job::BANDWIDTH_NO_WINDOW, Type::Small, t.text_muted, 560.0);
 
         widgets::form_group(ui, copy::job::HOOKS_TITLE, None);
         widgets::banner(ui, widgets::BannerKind::Warning, copy::job::HOOKS_WARNING, None, |_| {});
@@ -1408,24 +2183,40 @@ impl App {
         draft.hooks.after_failure = (!failure.trim().is_empty()).then_some(failure);
         ui.add_space(space::L);
         widgets::paragraph_at(ui, copy::job::HOOKS_ENV, Type::Small, t.text_muted, 560.0);
-
-        ui.add_space(space::H2);
-        widgets::card_tinted(ui, None, Some(theme::alpha(t.danger.mark, 0.4)), |ui| {
-            ui.set_width(ui.available_width());
-            widgets::text(ui, copy::job::DANGER_TITLE, Type::H3, t.text_primary);
-            ui.add_space(space::M);
-            widgets::paragraph_at(ui, copy::job::DANGER_BODY, Type::Small, t.text_secondary, 560.0);
-            ui.add_space(space::L);
-            if Button::danger(copy::job::DANGER_DELETE).icon(Icon::Trash).show(ui).clicked() {
-                delete = true;
-            }
-        });
-
-        if delete {
-            let job = self.screens.job_editor.draft.clone();
-            self.open_modal(Modal::Confirm(modals::delete_job_confirm(job.as_ref())));
-        }
     }
+}
+
+/// A row of the sub-navigation that destroys something: the icon and the
+/// label in the danger colour.
+fn danger_row(ui: &mut Ui, icon: Icon, label: &str) -> egui::Response {
+    let t = theme::tokens(ui.ctx());
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), size::RAIL_ITEM_H), Sense::click());
+    if ui.is_rect_visible(rect) {
+        if response.hovered() {
+            ui.painter().rect_filled(rect, radius::CONTROL, t.bg_surface_hover);
+        }
+        if response.has_focus() {
+            widgets::focus_ring(ui, rect, radius::CONTROL);
+        }
+        icon.paint(
+            ui.painter(),
+            Rect::from_min_size(
+                Pos2::new(rect.left() + 10.0, rect.center().y - 8.0),
+                Vec2::splat(16.0),
+            ),
+            t.danger.mark,
+        );
+        let galley = widgets::galley(ui, label, Type::Body, t.danger.tint_text);
+        let height = galley.size().y;
+        ui.painter().galley(
+            Pos2::new(rect.left() + 10.0 + 16.0 + 10.0, rect.center().y - height / 2.0),
+            galley,
+            t.danger.tint_text,
+        );
+    }
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    response
 }
 
 pub fn retention_grid(ui: &mut Ui, policy: &mut RetentionPolicy) {
@@ -1468,12 +2259,18 @@ pub fn retention_grid(ui: &mut Ui, policy: &mut RetentionPolicy) {
     });
 }
 
+/// The index of "work hours" among the schedules: after the six the model
+/// has, because it is one of them — cron — with a particular expression.
+const WORK_HOURS: usize = 6;
+
 fn schedule_index(schedule: &Schedule) -> usize {
     match schedule {
         Schedule::Manual => 0,
         Schedule::Interval { .. } => 1,
         Schedule::Daily { .. } => 2,
         Schedule::Weekly { .. } => 3,
+        // Recognised by its shape, or selecting it would not stick.
+        Schedule::Cron { expression } if expression == WORK_HOURS_CRON => WORK_HOURS,
         Schedule::Cron { .. } => 4,
         Schedule::OnChange { .. } => 5,
     }
@@ -1490,7 +2287,8 @@ fn default_schedule(index: usize, current: &Schedule) -> Schedule {
         2 => Schedule::Daily { times },
         3 => Schedule::Weekly { weekdays: vec![0], times },
         4 => Schedule::Cron { expression: "0 2 * * *".into() },
-        _ => Schedule::OnChange { debounce_seconds: 120, min_interval_minutes: 30 },
+        5 => Schedule::OnChange { debounce_seconds: 120, min_interval_minutes: 30 },
+        _ => Schedule::Cron { expression: WORK_HOURS_CRON.into() },
     }
 }
 

@@ -525,16 +525,6 @@ pub const KIND_CHOICES: [(&str, &str); 5] = [
     (crate::gui::copy_gdrive::KIND_PILL, crate::gui::copy_gdrive::KIND_TRADE_OFF),
 ];
 
-pub fn kind_icon(index: usize) -> Icon {
-    match index {
-        0 => Icon::HardDrive,
-        1 => Icon::Cloud,
-        2 => Icon::Database,
-        3 => Icon::FolderSync,
-        _ => Icon::Cloud,
-    }
-}
-
 pub fn kind_for_index(
     index: usize,
     path: std::path::PathBuf,

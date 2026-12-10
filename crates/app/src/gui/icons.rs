@@ -269,6 +269,14 @@ lucide! {
     ServerCog => "server-cog",
     Plug => "plug",
     Unplug => "unplug",
+    // The choosers and the job editor's sub-navigation (the same document,
+    // §14.2 and §14.3).
+    FolderCode => "folder-code",
+    ScanSearch => "scan-search",
+    CalendarClock => "calendar-clock",
+    RotateCw => "rotate-cw",
+    CopyCheck => "copy-check",
+    Lightbulb => "lightbulb",
 }
 
 /// Other names for the same icons.

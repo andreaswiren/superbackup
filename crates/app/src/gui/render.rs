@@ -199,10 +199,8 @@ pub fn gallery() -> Vec<Shot> {
             name: "12-encryption-panel",
             size: [1100.0, 720.0],
             dark: true,
-            setup: |app| app.go(Route::NewDestination),
-            // `load` clears `encryption_open` on the editor's first frame, so
-            // setting it before that frame set it on a draft that was then
-            // thrown away — this shot has been of a *closed* panel.
+            setup: |app| new_destination(app, 0),
+            // After the first frame, as for an editor that loads on it.
             refine: Some(|app| app.screens.destination_editor.encryption_open = true),
         },
         Shot {
@@ -399,17 +397,6 @@ pub fn gallery() -> Vec<Shot> {
                 app.open_modal(
                     super::modals::Modal::Unlock(super::modals::UnlockState::blocking()),
                 );
-            },
-        },
-        Shot {
-            name: "25-wizard-template",
-            size: [1100.0, 720.0],
-            dark: true,
-            refine: None,
-            setup: |app| {
-                app.go(Route::Jobs);
-                let wizard = super::screens::wizard::WizardState::new(&app.data);
-                app.open_modal(super::modals::Modal::Wizard(Box::new(wizard)));
             },
         },
         Shot {
@@ -786,8 +773,7 @@ pub fn gallery() -> Vec<Shot> {
             name: "60-gdrive-chooser",
             size: [1100.0, 1150.0],
             dark: true,
-            setup: |app| app.go(Route::NewDestination),
-            // After the editor has made its draft, or the load resets it.
+            setup: |app| new_destination(app, 4),
             refine: Some(|app| google_kind(app, None)),
         },
         Shot {
@@ -796,7 +782,7 @@ pub fn gallery() -> Vec<Shot> {
             dark: false,
             setup: |app| {
                 fixtures::add_google(&mut app.data, false);
-                app.go(Route::NewDestination);
+                new_destination(app, 4);
             },
             refine: Some(|app| google_kind(app, None)),
         },
@@ -1085,10 +1071,211 @@ pub fn gallery() -> Vec<Shot> {
                 app.go(Route::Containers(super::nav::ContainersPage::Containers));
             },
         },
+        // -- 80–89: the choosers and the job editor with its sections
+        //    (`SECTIONS_SPEC.md` §11 and §12, mockups S15–S17) -------------
+        Shot {
+            name: "80-new-job",
+            size: [1280.0, 800.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                app.found = fixtures::found();
+                new_job_machine(app);
+                app.begin_new_job();
+            },
+        },
+        Shot {
+            name: "80b-new-job-engine-off",
+            size: [1280.0, 800.0],
+            dark: false,
+            refine: None,
+            setup: |app| {
+                app.found = fixtures::found_engine_off();
+                new_job_machine(app);
+                app.begin_new_job();
+                app.screens.new_job.selected = super::screens::new_job::Kind::DevWorkspace;
+            },
+        },
+        Shot {
+            name: "81-new-job-nothing-found",
+            size: [1100.0, 720.0],
+            dark: true,
+            refine: None,
+            setup: |app| app.begin_new_job(),
+        },
+        Shot {
+            name: "82-new-job-900",
+            size: [900.0, 600.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                app.found = fixtures::found();
+                new_job_machine(app);
+                app.begin_new_job();
+            },
+        },
+        Shot {
+            name: "83-job-editor-sources",
+            size: [1280.0, 800.0],
+            dark: true,
+            refine: None,
+            setup: |app| app.go(Route::JobEditor(fixtures::JOB_DEV)),
+        },
+        Shot {
+            name: "84-job-editor-unsaved",
+            size: [1280.0, 800.0],
+            dark: true,
+            setup: |app| {
+                app.screens.job_editor.open_tab(4);
+                app.go(Route::JobEditor(fixtures::JOB_DEV));
+            },
+            // After the editor has loaded the job: two sections changed.
+            refine: Some(|app| {
+                if let Some(draft) = &mut app.screens.job_editor.draft {
+                    draft.retention = Some(superbackup_core::model::RetentionPolicy {
+                        keep_daily: 30,
+                        ..Default::default()
+                    });
+                    draft.schedule = superbackup_core::model::Schedule::Daily {
+                        times: vec![superbackup_core::model::TimeOfDay { hour: 3, minute: 30 }],
+                    };
+                }
+            }),
+        },
+        Shot {
+            name: "85-job-editor-retry-light",
+            size: [1100.0, 900.0],
+            dark: false,
+            refine: None,
+            setup: |app| {
+                app.screens.job_editor.open_tab(5);
+                app.go(Route::JobEditor(fixtures::JOB_DEV));
+            },
+        },
+        Shot {
+            name: "86-job-draft",
+            size: [1280.0, 800.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                new_job_machine(app);
+                app.begin_new_job();
+                app.screens.new_job.selected = super::screens::new_job::Kind::DevWorkspace;
+                app.new_job_continue();
+            },
+        },
+        Shot {
+            name: "86b-job-editor-900",
+            size: [900.0, 600.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                app.screens.job_editor.open_tab(2);
+                app.go(Route::JobEditor(fixtures::JOB_DEV));
+            },
+        },
+        Shot {
+            name: "87-new-destination",
+            size: [1280.0, 1000.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                new_destination_machine(app);
+                app.go(Route::NewDestination);
+            },
+        },
+        Shot {
+            name: "87b-new-destination-light",
+            size: [1280.0, 1000.0],
+            dark: false,
+            refine: None,
+            setup: |app| {
+                new_destination_machine(app);
+                app.screens.new_destination.selected = super::screens::new_destination::Kind::S3;
+                app.go(Route::NewDestination);
+            },
+        },
+        Shot {
+            name: "88-new-destination-first",
+            size: [1100.0, 1000.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                app.data.destinations.clear();
+                app.data.providers.clear();
+                app.go(Route::NewDestination);
+            },
+        },
+        Shot {
+            name: "88b-new-destination-copy",
+            size: [1280.0, 1000.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                new_destination_machine(app);
+                app.screens.new_destination.copy_of = Some(fixtures::DEST_LOCAL);
+                app.go(Route::NewDestination);
+            },
+        },
+        Shot {
+            name: "89-new-destination-900",
+            size: [900.0, 600.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                new_destination_machine(app);
+                app.go(Route::NewDestination);
+            },
+        },
+        Shot {
+            name: "89b-destination-draft-google",
+            size: [1100.0, 720.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                fixtures::add_google(&mut app.data, false);
+                app.data.destinations.retain(|d| d.id != fixtures::DEST_GOOGLE);
+                new_destination(app, 4);
+                google_kind(app, Some(fixtures::PROVIDER_GOOGLE));
+            },
+        },
     ]
 }
 
 const SAMPLE_CLIENT_ID: &str = "482913057746-k3f0q9d2m7v1x8b5.apps.googleusercontent.com";
+
+/// Start a destination of one kind (an index into `KIND_CHOICES`), as
+/// `Continue` on the New-destination page does.
+fn new_destination(app: &mut App, kind: usize) {
+    let slug = app.data.machine_slug().to_string();
+    let provider = app.data.providers.iter().find(|p| p.s3().is_some()).map(|p| p.id);
+    app.screens.destination_editor.begin(kind, Default::default(), provider, None, &slug);
+    app.go(Route::DestinationDraft);
+}
+
+/// What the New-job page found on the PC of the mockup.
+fn new_job_machine(app: &mut App) {
+    app.screens.new_job.machine = Some(super::screens::new_job::Machine {
+        workspace: Some(std::path::PathBuf::from(if cfg!(windows) {
+            r"C:\Users\andreas\workspace"
+        } else {
+            "/home/andreas/workspace"
+        })),
+    });
+}
+
+/// What the New-destination page found on the PC of the mockup.
+fn new_destination_machine(app: &mut App) {
+    use super::screens::new_destination::{Drive, Machine};
+    const GB: u64 = 1024 * 1024 * 1024;
+    app.screens.new_destination.with_machine(Machine {
+        drives: vec![
+            Drive { label: "C:".into(), free: Some(48 * GB) },
+            Drive { label: "D:".into(), free: Some(412 * GB) },
+        ],
+        onedrive: Some((std::path::PathBuf::from(r"C:\Users\andreas\OneDrive"), Some(612 * GB))),
+    });
+}
 
 /// Turn the destination being created into a Google Drive one: with no
 /// account, which is the route chooser, or with one already chosen.

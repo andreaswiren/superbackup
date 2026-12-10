@@ -20,7 +20,6 @@ use super::daemon::Intent;
 use super::data::Data;
 use super::format;
 use super::icons::Icon;
-pub use super::screens::wizard::WizardState;
 use super::theme::{self, space, Type};
 use super::validation;
 use super::widgets::{self, Button, ModalSize};
@@ -453,7 +452,6 @@ pub enum Modal {
     Confirm(Confirm),
     WriteDown(WriteDownState),
     Connect(ConnectState),
-    Wizard(Box<WizardState>),
     Rotate(RotateState),
     RestoreOptions(Box<RestoreOptionsState>),
     ChangePassphrase(ChangePassphraseState),
@@ -694,7 +692,6 @@ impl Modal {
                 busy: false,
                 error: None,
             }),
-            Modal::Wizard(Box::new(WizardState::new(data))),
             Modal::Rotate(RotateState::new(provider)),
             Modal::RestoreOptions(Box::new(RestoreOptionsState::new(
                 destination,
@@ -705,7 +702,7 @@ impl Modal {
             Modal::ChangePassphrase(ChangePassphraseState::default()),
             Modal::Unsaved(UnsavedState {
                 what: job.map(|j| j.name.clone()).unwrap_or_else(|| "this job".into()),
-                tabs: copy::job::TAB_SOURCES.to_string(),
+                tabs: crate::gui::copy_choosers::job::SOURCES.to_string(),
                 then: Box::new(super::nav::Route::Jobs),
             }),
             Modal::NewProject(NewProjectState::default()),
@@ -854,9 +851,6 @@ pub fn show(app: &mut App, ctx: &egui::Context, modal: Modal) -> Option<Modal> {
         Modal::Confirm(state) => show_confirm(app, ctx, state),
         Modal::WriteDown(state) => show_write_down(app, ctx, state),
         Modal::Connect(state) => show_connect(app, ctx, state),
-        Modal::Wizard(state) => {
-            super::screens::wizard::show(app, ctx, *state).map(Box::new).map(Modal::Wizard)
-        }
         Modal::Rotate(state) => show_rotate(app, ctx, state),
         Modal::RestoreOptions(state) => super::screens::restore::show_options(app, ctx, *state)
             .map(Box::new)
@@ -1168,6 +1162,9 @@ fn perform(app: &mut App, confirm: &Confirm) {
         ConfirmAction::DeleteJob(id) => {
             let name = app.data.job_name(id);
             app.ask(Intent::DeleteJob(name), Request::JobDelete { job: id.to_string() });
+            // The editor lets go of it first, or leaving would ask whether to
+            // save changes to a job that is being deleted.
+            app.screens.job_editor.forget(*id);
             app.go(super::nav::Route::Jobs);
         }
         ConfirmAction::DisableAllJobs => {
@@ -1801,8 +1798,11 @@ fn show_unsaved(app: &mut App, ctx: &egui::Context, state: UnsavedState) -> Opti
     );
     match outcome {
         Some(true) => {
-            app.save_open_job();
-            app.go((*state.then).clone());
+            // A job that is not valid is not saved, and the window stays on
+            // it: the reason is in a toast and on the fields.
+            if app.save_open_job() {
+                app.go((*state.then).clone());
+            }
             None
         }
         Some(false) => {

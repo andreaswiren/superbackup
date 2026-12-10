@@ -1,4 +1,4 @@
-//! Form validation, the wizard's step gating, and the passphrase meter.
+//! Form validation, the setup flow's step gating, and the passphrase meter.
 //!
 //! `UX_SPEC.md` §17 is the source of every rule here. Validation is inline, on
 //! blur, and never blocks typing; a form with problems disables its Save button
@@ -819,100 +819,8 @@ pub fn repository_passphrase(passphrase: &str, confirm: &str) -> Report {
 }
 
 // ---------------------------------------------------------------------------
-// Wizard gating (UX_SPEC §7)
+// Onboarding gating
 // ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum WizardStep {
-    Template,
-    Sources,
-    Destinations,
-    Schedule,
-    Exclusions,
-    Review,
-}
-
-impl WizardStep {
-    pub const ALL: [WizardStep; 6] = [
-        WizardStep::Template,
-        WizardStep::Sources,
-        WizardStep::Destinations,
-        WizardStep::Schedule,
-        WizardStep::Exclusions,
-        WizardStep::Review,
-    ];
-    pub fn index(self) -> usize {
-        WizardStep::ALL.iter().position(|s| *s == self).unwrap_or(0)
-    }
-    pub fn title(self) -> &'static str {
-        match self {
-            WizardStep::Template => "Template",
-            WizardStep::Sources => copy::job::TAB_SOURCES,
-            WizardStep::Destinations => copy::job::TAB_DESTINATIONS,
-            WizardStep::Schedule => copy::job::TAB_SCHEDULE,
-            WizardStep::Exclusions => copy::job::TAB_EXCLUSIONS,
-            WizardStep::Review => "Review",
-        }
-    }
-    pub fn next(self) -> Option<WizardStep> {
-        WizardStep::ALL.get(self.index() + 1).copied()
-    }
-    pub fn previous(self) -> Option<WizardStep> {
-        if self.index() == 0 {
-            None
-        } else {
-            WizardStep::ALL.get(self.index() - 1).copied()
-        }
-    }
-}
-
-/// Why `Continue` is disabled on this step, or `None` when it is not.
-pub fn wizard_blocked(
-    step: WizardStep,
-    draft: &Job,
-    destinations: &[Destination],
-) -> Option<String> {
-    match step {
-        WizardStep::Template => None,
-        WizardStep::Sources => {
-            if draft.content.is_prepared() {
-                // Nothing to pick; only the name can be wrong here.
-                if draft.name.trim().is_empty() {
-                    Some(copy::valid::JOB_NAME_EMPTY.to_string())
-                } else {
-                    None
-                }
-            } else if draft.sources.is_empty() {
-                Some(copy::valid::SOURCE_NONE.to_string())
-            } else if draft.name.trim().is_empty() {
-                Some(copy::valid::JOB_NAME_EMPTY.to_string())
-            } else {
-                None
-            }
-        }
-        WizardStep::Destinations => {
-            let usable =
-                destinations.iter().any(|d| draft.destination_ids.contains(&d.id) && d.enabled);
-            if usable {
-                None
-            } else {
-                Some(copy::job::ERR_NO_DESTINATIONS.to_string())
-            }
-        }
-        WizardStep::Schedule => {
-            let mut report = Report::default();
-            validate_schedule(&draft.schedule, &mut report);
-            report.problems.first().map(|p| p.message.clone())
-        }
-        WizardStep::Exclusions => {
-            validate_patterns(&draft.exclusions.patterns).first().map(|p| p.message.clone())
-        }
-        WizardStep::Review => {
-            let report = validate_job(draft, &[], destinations);
-            report.summary()
-        }
-    }
-}
 
 /// The onboarding flow's own gating. Steps 1–3 are mandatory; the rest are
 /// skippable, and the vault is created when O-3 is confirmed, not before.
@@ -1315,45 +1223,6 @@ mod tests {
         assert!(master_passphrase("a-long-enough-one", "a-long-enough-one").ok());
         // A weak but long passphrase passes: friction lives on O-3, not here.
         assert!(master_passphrase("aaaaaaaaaaaaaa", "aaaaaaaaaaaaaa").ok());
-    }
-
-    #[test]
-    fn the_wizard_refuses_to_advance_past_an_empty_step() {
-        let d = destination(
-            "Local",
-            DestinationKind::LocalRepository { path: PathBuf::from("/backups/repo") },
-        );
-        let mut draft = job("Dev code", vec![]);
-        draft.sources.clear();
-
-        assert!(wizard_blocked(WizardStep::Template, &draft, &[]).is_none());
-        assert!(wizard_blocked(WizardStep::Sources, &draft, &[]).is_some());
-
-        draft.sources.push(Source::new(if cfg!(windows) { r"C:\dev" } else { "/dev" }));
-        assert!(wizard_blocked(WizardStep::Sources, &draft, &[]).is_none());
-        assert!(
-            wizard_blocked(WizardStep::Destinations, &draft, std::slice::from_ref(&d)).is_some()
-        );
-
-        draft.destination_ids.push(d.id);
-        assert!(
-            wizard_blocked(WizardStep::Destinations, &draft, std::slice::from_ref(&d)).is_none()
-        );
-        assert!(wizard_blocked(WizardStep::Schedule, &draft, std::slice::from_ref(&d)).is_none());
-        assert!(wizard_blocked(WizardStep::Exclusions, &draft, std::slice::from_ref(&d)).is_none());
-    }
-
-    #[test]
-    fn a_disabled_destination_does_not_satisfy_the_wizard() {
-        let mut d = destination(
-            "Off",
-            DestinationKind::LocalRepository { path: PathBuf::from("/backups/repo") },
-        );
-        d.enabled = false;
-        let draft = job("Dev code", vec![d.id]);
-        assert!(
-            wizard_blocked(WizardStep::Destinations, &draft, std::slice::from_ref(&d)).is_some()
-        );
     }
 
     #[test]

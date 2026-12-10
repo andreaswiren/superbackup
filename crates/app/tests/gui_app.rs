@@ -1710,16 +1710,17 @@ fn the_google_drive_pages_fit_the_window_with_and_without_a_saved_account() {
             if saved {
                 fixtures::add_google(&mut app.data, true);
             }
-            app.go(gui::nav::Route::NewDestination);
-            frame(&mut app, &ctx, size);
+            // A Google Drive destination with no account chosen: the editor
+            // shows the two routes.
             app.screens.destination_editor.gdrive = Some(Vec::new());
-            if let Some(draft) = &mut app.screens.destination_editor.draft {
-                draft.kind = superbackup_core::model::DestinationKind::GoogleDrive {
-                    provider_id: uuid::Uuid::nil(),
-                    folder_id: String::new(),
-                    folder_path: String::new(),
-                };
-            }
+            app.screens.destination_editor.begin(4, Default::default(), None, None, "pc");
+            app.go(gui::nav::Route::DestinationDraft);
+            frame(&mut app, &ctx, size);
+            let draft = app.screens.destination_editor.draft.as_ref().expect("a draft");
+            assert!(matches!(
+                draft.kind,
+                superbackup_core::model::DestinationKind::GoogleDrive { .. }
+            ));
             let widest = widest_x(&mut app, &ctx, size);
             assert!(widest <= size.x + 1.0, "chooser (saved: {saved}) at {size:?}: x={widest:.0}");
             if saved {
@@ -2562,5 +2563,1113 @@ mod shared_components {
         ctx.memory_mut(|m| m.request_focus(components::tab_id("chooser", 0)));
         run(Vec::new());
         assert_eq!(run(vec![press(Key::Enter)]), None);
+    }
+}
+
+/// The two choosers and the job editor with its sections
+/// (`design/redesign/sections/SECTIONS_SPEC.md` §11, §12 and §15.4).
+mod choosers_and_the_job_editor {
+    use super::*;
+    use egui::{Event, Key, Modifiers};
+    use gui::copy;
+    use gui::copy_choosers::{job as job_words, new_destination as dest_words, new_job as words};
+    use gui::nav::{ContainersPage, Route, SettingsSection, WslPage};
+    use gui::screens::job_editor;
+    use gui::screens::new_destination::{self, Kind as DestKind};
+    use gui::screens::new_job::{self, Continues, Kind, Offer, Template};
+    use superbackup_core::model::{DestinationKind, S3Flavour, Schedule};
+
+    const WIDE: egui::Vec2 = egui::vec2(1280.0, 800.0);
+    /// Tall enough that no section of the editor has anything scrolled away.
+    const TALL: egui::Vec2 = egui::vec2(1280.0, 4200.0);
+
+    fn press(key: Key, modifiers: Modifiers) -> Event {
+        Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    fn frame_with(
+        app: &mut App,
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        modifiers: Modifiers,
+        events: Vec<Event>,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            modifiers,
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| app.frame(ctx))
+    }
+
+    /// One key with its modifiers, then a frame for what it did to be drawn.
+    fn key(app: &mut App, ctx: &egui::Context, key: Key, modifiers: Modifiers) {
+        frame_with(app, ctx, WIDE, modifiers, vec![press(key, modifiers)]);
+        frame(app, ctx, WIDE);
+    }
+
+    fn collect(shape: &egui::Shape, into: &mut Vec<(String, egui::Rect)>) {
+        match shape {
+            egui::Shape::Text(text) => {
+                into.push((text.galley.text().to_string(), text.visual_bounding_rect()))
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, into)),
+            _ => {}
+        }
+    }
+
+    /// Every piece of text the window painted, and where.
+    fn placed(app: &mut App, ctx: &egui::Context, size: egui::Vec2) -> Vec<(String, egui::Rect)> {
+        frame(app, ctx, size);
+        frame(app, ctx, size);
+        let output = frame_with(app, ctx, size, Modifiers::NONE, Vec::new());
+        let mut text = Vec::new();
+        for clipped in &output.shapes {
+            collect(&clipped.shape, &mut text);
+        }
+        text
+    }
+
+    fn painted(app: &mut App, ctx: &egui::Context, size: egui::Vec2) -> Vec<String> {
+        placed(app, ctx, size).into_iter().map(|(text, _)| text).collect()
+    }
+
+    fn says(text: &[String], needle: &str) -> bool {
+        text.iter().any(|t| t.contains(needle))
+    }
+
+    /// Click the first thing on screen whose text is exactly `label`, as a
+    /// mouse would: move, press, release, each in its own frame.
+    fn click(app: &mut App, ctx: &egui::Context, size: egui::Vec2, label: &str) {
+        let at = placed(app, ctx, size)
+            .into_iter()
+            .find(|(text, _)| text == label)
+            .unwrap_or_else(|| panic!("nothing on screen says {label:?}"))
+            .1
+            .center();
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame_with(app, ctx, size, Modifiers::NONE, vec![Event::PointerMoved(at)]);
+        frame_with(app, ctx, size, Modifiers::NONE, vec![button(true)]);
+        frame_with(app, ctx, size, Modifiers::NONE, vec![button(false)]);
+        frame(app, ctx, size);
+    }
+
+    fn open_job(app: &mut App, ctx: &egui::Context) {
+        app.go(Route::JobEditor(fixtures::JOB_DEV));
+        frame(app, ctx, WIDE);
+        frame(app, ctx, WIDE);
+        assert!(app.screens.job_editor.draft.is_some(), "the editor loaded the job");
+        assert!(!app.screens.job_editor.dirty(), "and a job just opened has no changes");
+    }
+
+    fn rename(app: &mut App, name: &str) {
+        app.screens.job_editor.draft.as_mut().expect("a job is open").name = name.to_string();
+    }
+
+    // -- S15: every way in ------------------------------------------------------
+
+    #[test]
+    fn ctrl_n_opens_the_chooser_from_anywhere() {
+        for from in [Route::Dashboard, Route::Activity, Route::Settings(SettingsSection::General)] {
+            let (mut app, ctx, _handler) = seeded_app();
+            app.go(from.clone());
+            frame(&mut app, &ctx, WIDE);
+            key(&mut app, &ctx, Key::N, Modifiers::COMMAND);
+            assert_eq!(*app.nav.current(), Route::NewJob, "Ctrl+N from {from:?}");
+            assert!(app.modal.is_none(), "it is a page, not a dialog");
+        }
+    }
+
+    #[test]
+    fn every_new_job_control_opens_the_chooser() {
+        // The Jobs list: its header button.
+        let (mut app, ctx, _handler) = seeded_app();
+        app.go(Route::Jobs);
+        click(&mut app, &ctx, WIDE, copy::jobs::NEW);
+        assert_eq!(*app.nav.current(), Route::NewJob, "Jobs › New job");
+
+        // The dashboard: the button over its list of jobs.
+        let (mut app, ctx, _handler) = seeded_app();
+        if let Some(s) = &mut app.data.snapshot {
+            s.active_runs.clear();
+        }
+        app.go(Route::Dashboard);
+        click(&mut app, &ctx, TALL, copy::dash::JOBS_NEW);
+        assert_eq!(*app.nav.current(), Route::NewJob, "Dashboard › New job…");
+
+        // With no jobs at all, both screens offer the first one.
+        for from in [Route::Jobs, Route::Dashboard] {
+            let (mut app, ctx, _handler) = seeded_app();
+            app.data.jobs.clear();
+            app.go(from.clone());
+            click(&mut app, &ctx, WIDE, copy::empty::JOBS.primary.expect("an action"));
+            assert_eq!(*app.nav.current(), Route::NewJob, "the empty {from:?}");
+        }
+    }
+
+    /// The controls a click cannot reach in a test — the dashboard's menu —
+    /// and anything added later: nothing in the interface may start a job any
+    /// other way, and the dialog that used to do it is gone.
+    #[test]
+    fn nothing_starts_a_job_except_through_the_chooser() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("gui");
+        let mut openers = 0;
+        visit(&root, &mut |path, source| {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            assert!(
+                !source.contains("Modal::Wizard") && !source.contains("WizardState"),
+                "{name} still knows the job wizard"
+            );
+            if name != "new_job.rs" {
+                assert!(
+                    !source.contains("self.begin_job_draft("),
+                    "{name} opens the editor on a new job without the chooser"
+                );
+                openers += source.matches("self.begin_new_job()").count();
+            }
+        });
+        // Ctrl+N, three on the dashboard, two on Jobs.
+        assert!(openers >= 6, "only {openers} controls open the chooser");
+    }
+
+    // -- S15: what is offered, and where each kind leads -------------------------
+
+    #[test]
+    fn the_container_and_wsl_kinds_are_offered_only_when_something_was_found() {
+        let (mut app, ctx, _handler) = seeded_app();
+        app.begin_new_job();
+        let text = painted(&mut app, &ctx, TALL);
+        assert_eq!(app.new_job_choices(), vec![Kind::Folders, Kind::DevWorkspace]);
+        assert!(says(&text, words::HEADING));
+        assert!(says(&text, Kind::Folders.title()) && says(&text, Kind::DevWorkspace.title()));
+        assert!(!says(&text, Kind::DockerContainers.title()), "no engine, no Docker cards");
+        assert!(!says(&text, Kind::WslDistribution.title()), "no WSL, no WSL card");
+        // The last tile says why, and where to change it.
+        assert!(says(&text, words::NOT_LISTED));
+
+        app.found = fixtures::found();
+        let text = painted(&mut app, &ctx, TALL);
+        for kind in [Kind::DockerContainers, Kind::DockerVolumes] {
+            assert!(says(&text, kind.title()), "{kind:?} is drawn");
+            assert!(app.new_job_offer(kind).ready());
+        }
+        assert!(says(&text, &words::containers_found(6, 5)));
+        assert!(says(&text, &words::volumes_found(10)));
+        assert_eq!(
+            app.new_job_offer(Kind::WslDistribution).ready(),
+            gui::sections::WSL_PLATFORM,
+            "WSL is a Windows thing"
+        );
+        assert!(says(&text, words::NOT_LISTED), "and the tile is still last");
+    }
+
+    #[test]
+    fn an_engine_that_is_off_keeps_its_cards_and_says_why_they_cannot_be_chosen() {
+        let (mut app, ctx, _handler) = seeded_app();
+        app.found = fixtures::found_engine_off();
+        app.begin_new_job();
+        let text = painted(&mut app, &ctx, TALL);
+        assert!(says(&text, Kind::DockerContainers.title()));
+        let offer = app.new_job_offer(Kind::DockerContainers);
+        let Offer::Off(why) = &offer else { panic!("an engine that is off: {offer:?}") };
+        assert!(says(&text, why), "the card says {why:?}");
+        assert!(!app.new_job_choices().contains(&Kind::DockerContainers));
+
+        // Chosen by some other road, it is not kept and does not continue.
+        app.screens.new_job.selected = Kind::DockerContainers;
+        app.new_job_continue();
+        assert_eq!(*app.nav.current(), Route::NewJob);
+        frame(&mut app, &ctx, WIDE);
+        assert_eq!(app.screens.new_job.selected, Kind::Folders);
+    }
+
+    #[test]
+    fn each_kind_continues_to_the_right_place() {
+        // Folders: the editor, on a job with nothing in it but a schedule.
+        let (mut app, ctx, _handler) = seeded_app();
+        app.begin_new_job();
+        frame(&mut app, &ctx, WIDE);
+        app.new_job_continue();
+        assert_eq!(*app.nav.current(), Route::JobDraft);
+        let state = &app.screens.job_editor;
+        let draft = state.draft.as_ref().expect("a draft");
+        assert!(state.creating && state.template == Some(Template::Blank));
+        assert!(draft.sources.is_empty() && draft.destination_ids.is_empty());
+        assert_eq!(draft.schedule, Schedule::default(), "a job made here runs on its own");
+        assert_eq!(state.tab, job_editor::SOURCES);
+
+        // Dev workspace: the folder that was found, and the developer presets.
+        let (mut app, ctx, _handler) = seeded_app();
+        let workspace = std::env::temp_dir().join("sb-test-workspace-that-is-not-read");
+        app.screens.new_job.machine = Some(new_job::Machine { workspace: Some(workspace.clone()) });
+        app.begin_new_job();
+        frame(&mut app, &ctx, WIDE);
+        app.screens.new_job.selected = Kind::DevWorkspace;
+        app.new_job_continue();
+        assert_eq!(*app.nav.current(), Route::JobDraft);
+        let draft = app.screens.job_editor.draft.as_ref().expect("a draft");
+        assert_eq!(app.screens.job_editor.template, Some(Template::Development));
+        assert_eq!(draft.sources.len(), 1);
+        assert_eq!(draft.sources[0].path, workspace);
+        assert!(!draft.exclusions.presets.is_empty(), "what can be rebuilt is left out");
+
+        // Containers, volumes and WSL: their own section, never the editor.
+        let leads = [
+            (Kind::DockerContainers, Route::Containers(ContainersPage::Containers)),
+            (Kind::DockerVolumes, Route::Containers(ContainersPage::Volumes)),
+            (Kind::WslDistribution, Route::Wsl(WslPage::Distributions)),
+        ];
+        for (kind, route) in leads {
+            assert_eq!(new_job::continues_to(kind), Continues::Section(route.clone()));
+            let (mut app, ctx, _handler) = seeded_app();
+            app.found = fixtures::found();
+            app.begin_new_job();
+            frame(&mut app, &ctx, WIDE);
+            if !app.new_job_offer(kind).ready() {
+                continue; // WSL off Windows.
+            }
+            app.screens.new_job.selected = kind;
+            app.new_job_continue();
+            assert_eq!(*app.nav.current(), route, "{kind:?}");
+            assert!(app.screens.job_editor.draft.is_none(), "{kind:?} made no job");
+            frame(&mut app, &ctx, WIDE);
+        }
+    }
+
+    #[test]
+    fn the_chooser_answers_to_the_keyboard() {
+        let (mut app, ctx, _handler) = seeded_app();
+        app.found = fixtures::found();
+        app.begin_new_job();
+        frame(&mut app, &ctx, WIDE);
+        assert_eq!(app.screens.new_job.selected, Kind::Folders);
+
+        // Alt+1…n pick a card, in the order they are drawn.
+        key(&mut app, &ctx, Key::Num2, Modifiers::ALT);
+        assert_eq!(app.screens.new_job.selected, Kind::DevWorkspace);
+        key(&mut app, &ctx, Key::Num3, Modifiers::ALT);
+        assert_eq!(app.screens.new_job.selected, Kind::DockerContainers);
+        key(&mut app, &ctx, Key::Num1, Modifiers::ALT);
+        assert_eq!(app.screens.new_job.selected, Kind::Folders);
+        assert_eq!(*app.nav.current(), Route::NewJob, "picking is not continuing");
+
+        // Esc cancels.
+        key(&mut app, &ctx, Key::Escape, Modifiers::NONE);
+        assert_eq!(*app.nav.current(), Route::Jobs);
+
+        // Enter is the primary button…
+        app.begin_new_job();
+        frame(&mut app, &ctx, WIDE);
+        key(&mut app, &ctx, Key::Enter, Modifiers::NONE);
+        assert_eq!(*app.nav.current(), Route::JobDraft);
+        // …and Esc there does not throw the new job away unasked.
+        app.new_job_cancel();
+        frame(&mut app, &ctx, WIDE);
+
+        // Ctrl+Enter continues from anywhere on the page.
+        let (mut app, ctx, _handler) = seeded_app();
+        app.begin_new_job();
+        frame(&mut app, &ctx, WIDE);
+        key(&mut app, &ctx, Key::Num2, Modifiers::ALT);
+        key(&mut app, &ctx, Key::Enter, Modifiers::COMMAND);
+        assert_eq!(*app.nav.current(), Route::JobDraft);
+        assert_eq!(app.screens.job_editor.template, Some(Template::Development));
+    }
+
+    #[test]
+    fn nothing_on_the_choosers_apologises_for_being_unfinished() {
+        let (mut app, ctx, _handler) = seeded_app();
+        app.found = fixtures::found();
+        for route in [Route::NewJob, Route::NewDestination] {
+            app.go(route.clone());
+            for kind in Kind::ALL {
+                app.screens.new_job.selected = kind;
+                let text = painted(&mut app, &ctx, TALL).join("\n").to_lowercase();
+                for phrase in ["not wired", "coming soon", "not implemented", "todo", "placeholder"]
+                {
+                    assert!(!text.contains(phrase), "{route:?} with {kind:?} says {phrase:?}");
+                }
+            }
+        }
+    }
+
+    // -- S16: the sections, their value lines and their marks ---------------------
+
+    #[test]
+    fn the_editor_lists_six_sections_each_with_what_it_holds() {
+        let (mut app, ctx, _handler) = seeded_app();
+        open_job(&mut app, &ctx);
+        let text = painted(&mut app, &ctx, WIDE);
+        let values = app.screens.job_editor.values(&app.data);
+        for (name, value) in job_editor::SECTIONS.iter().zip(&values) {
+            assert!(says(&text, name), "the section {name}");
+            assert!(!value.is_empty() && says(&text, value), "{name} says {value:?}");
+        }
+        assert_eq!(values[job_editor::SOURCES], job_words::folders(2));
+        assert_eq!(values[job_editor::SCHEDULE], "Daily at 02:00");
+        assert!(says(&text, job_words::DELETE), "deleting is under the sections");
+        assert!(says(&text, job_words::CHIP_FOLDERS), "and the header says what the job is of");
+
+        // The line follows the draft, before anything is saved.
+        app.screens.job_editor.draft.as_mut().expect("open").sources.pop();
+        let text = painted(&mut app, &ctx, WIDE);
+        assert!(says(&text, &job_words::folders(1)));
+    }
+
+    #[test]
+    fn clicking_a_section_shows_it_and_ctrl_arrows_walk_them() {
+        let (mut app, ctx, _handler) = seeded_app();
+        open_job(&mut app, &ctx);
+        assert_eq!(app.screens.job_editor.tab, job_editor::SOURCES);
+        click(&mut app, &ctx, WIDE, job_words::RETENTION);
+        assert_eq!(app.screens.job_editor.tab, job_editor::RETENTION);
+        let text = painted(&mut app, &ctx, WIDE);
+        assert!(says(&text, job_words::RETENTION_LEAD));
+
+        key(&mut app, &ctx, Key::ArrowDown, Modifiers::COMMAND);
+        assert_eq!(app.screens.job_editor.tab, job_editor::RETRY);
+        key(&mut app, &ctx, Key::ArrowDown, Modifiers::COMMAND);
+        assert_eq!(app.screens.job_editor.tab, job_editor::RETRY, "the last one is the last");
+        for expected in [job_editor::RETENTION, job_editor::EXCLUSIONS, job_editor::SCHEDULE] {
+            key(&mut app, &ctx, Key::ArrowUp, Modifiers::COMMAND);
+            assert_eq!(app.screens.job_editor.tab, expected);
+        }
+        assert_eq!(*app.nav.current(), Route::JobEditor(fixtures::JOB_DEV));
+    }
+
+    #[test]
+    fn a_change_marks_its_section_and_the_bar_counts_it() {
+        let (mut app, ctx, _handler) = seeded_app();
+        open_job(&mut app, &ctx);
+        let text = painted(&mut app, &ctx, WIDE);
+        assert!(!says(&text, job_words::SAVE), "nothing to save, no bar and no button");
+
+        rename(&mut app, "Dev code, renamed");
+        assert_eq!(app.screens.job_editor.dirty_sections(), vec![job_editor::SOURCES]);
+        let text = painted(&mut app, &ctx, WIDE);
+        assert!(says(&text, &job_words::unsaved_in(1)));
+        assert!(says(&text, job_words::changed::NAME));
+        assert!(says(&text, job_words::SAVE) && says(&text, job_words::DISCARD));
+        assert!(says(&text, job_words::SAVE_HINT), "the bar names the key");
+
+        // A second section; the count is of changes, and both are named.
+        let draft = app.screens.job_editor.draft.as_mut().expect("open");
+        draft.schedule = Schedule::Manual;
+        draft.retry.enabled = !draft.retry.enabled;
+        assert_eq!(
+            app.screens.job_editor.dirty_sections(),
+            vec![job_editor::SOURCES, job_editor::SCHEDULE, job_editor::RETRY]
+        );
+        let text = painted(&mut app, &ctx, WIDE);
+        assert!(says(&text, &job_words::unsaved_across(3, 3)));
+
+        // Every field has a section to be marked in.
+        let changes = app.screens.job_editor.changes();
+        assert_eq!(changes.len(), 3);
+        assert!(changes.iter().all(|c| c.section < job_editor::SECTIONS.len()));
+    }
+
+    /// A retention policy or a bandwidth limit of the job's own was not
+    /// compared, so changing only that left nothing to save.
+    #[test]
+    fn a_change_to_retention_alone_is_a_change() {
+        let (mut app, ctx, _handler) = seeded_app();
+        open_job(&mut app, &ctx);
+        let draft = app.screens.job_editor.draft.as_mut().expect("open");
+        draft.retention =
+            Some(superbackup_core::model::RetentionPolicy { keep_daily: 31, ..Default::default() });
+        assert!(app.screens.job_editor.dirty());
+        assert_eq!(app.screens.job_editor.dirty_sections(), vec![job_editor::RETENTION]);
+        let values = app.screens.job_editor.values(&app.data);
+        assert!(values[job_editor::RETENTION].contains("31 daily"), "{values:?}");
+    }
+
+    // -- S16: save, discard and leaving -------------------------------------------
+
+    #[test]
+    fn save_sends_the_job_and_discard_puts_it_back() {
+        let (mut app, ctx, handler) = seeded_app();
+        open_job(&mut app, &ctx);
+        rename(&mut app, "Renamed");
+        app.screens.job_editor.patterns_text.push_str("\n*.tmp");
+        app.discard_open_job();
+        let state = &app.screens.job_editor;
+        assert_eq!(state.draft.as_ref().expect("open").name, "Dev code");
+        assert!(!state.dirty());
+        assert!(!state.patterns_text.contains("*.tmp"), "the text box went back too");
+        assert_eq!(handler.calls("job.update"), 0);
+
+        rename(&mut app, "Renamed");
+        // Ctrl+S, with the focus anywhere.
+        key(&mut app, &ctx, Key::S, Modifiers::COMMAND);
+        assert!(!app.screens.job_editor.dirty(), "saved is not dirty");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline && handler.calls("job.update") == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            frame(&mut app, &ctx, WIDE);
+        }
+        assert_eq!(handler.calls("job.update"), 1);
+        assert_eq!(*app.nav.current(), Route::JobEditor(fixtures::JOB_DEV), "and stays put");
+
+        // With nothing changed the key does nothing at all.
+        key(&mut app, &ctx, Key::S, Modifiers::COMMAND);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        frame(&mut app, &ctx, WIDE);
+        assert_eq!(handler.calls("job.update"), 1);
+    }
+
+    #[test]
+    fn a_job_that_is_not_valid_is_not_saved() {
+        let (mut app, ctx, handler) = seeded_app();
+        open_job(&mut app, &ctx);
+        rename(&mut app, "");
+        assert!(!app.save_open_job());
+        assert!(app.screens.job_editor.dirty(), "the changes are still there");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        frame(&mut app, &ctx, WIDE);
+        assert_eq!(handler.calls("job.update"), 0);
+    }
+
+    #[test]
+    fn leaving_a_job_with_unsaved_changes_asks_once_and_can_be_cancelled() {
+        let (mut app, ctx, _handler) = seeded_app();
+        open_job(&mut app, &ctx);
+        // Clean, there is nothing to ask.
+        app.go(Route::Jobs);
+        frame(&mut app, &ctx, WIDE);
+        assert_eq!(*app.nav.current(), Route::Jobs);
+        assert!(app.modal.is_none());
+
+        open_job(&mut app, &ctx);
+        rename(&mut app, "Renamed");
+        app.go(Route::Activity);
+        frame(&mut app, &ctx, WIDE);
+        assert_eq!(*app.nav.current(), Route::JobEditor(fixtures::JOB_DEV), "brought back");
+        let Some(gui::modals::Modal::Unsaved(asked)) = &app.modal else {
+            panic!("leaving with changes asks");
+        };
+        assert_eq!(*asked.then, Route::Activity);
+        assert_eq!(asked.tabs, job_words::SOURCES);
+        let text = painted(&mut app, &ctx, WIDE);
+        assert!(says(&text, &copy::job_unsaved_body(job_words::SOURCES)));
+
+        // Cancelled, the changes are where they were and nothing asks again
+        // until the next attempt to leave.
+        app.modal = None;
+        frame(&mut app, &ctx, WIDE);
+        assert!(app.modal.is_none());
+        assert_eq!(app.screens.job_editor.draft.as_ref().expect("open").name, "Renamed");
+
+        // Discarding lets go and goes where it was going.
+        app.go(Route::Activity);
+        frame(&mut app, &ctx, WIDE);
+        assert!(matches!(app.modal, Some(gui::modals::Modal::Unsaved(_))));
+        app.modal = None;
+        app.discard_open_job();
+        app.go(Route::Activity);
+        frame(&mut app, &ctx, WIDE);
+        assert_eq!(*app.nav.current(), Route::Activity);
+        assert!(app.modal.is_none());
+    }
+
+    #[test]
+    fn making_a_destination_is_an_errand_and_the_job_waits_for_it() {
+        let (mut app, ctx, _handler) = seeded_app();
+        open_job(&mut app, &ctx);
+        rename(&mut app, "Renamed");
+        app.go(Route::NewDestination);
+        frame(&mut app, &ctx, WIDE);
+        assert_eq!(*app.nav.current(), Route::NewDestination, "not brought back");
+        assert!(app.modal.is_none(), "and not asked");
+        app.new_destination_continue();
+        frame(&mut app, &ctx, WIDE);
+        assert_eq!(*app.nav.current(), Route::DestinationDraft);
+        // Giving the errand up ends at the job, changes intact.
+        app.go(Route::NewDestination);
+        frame(&mut app, &ctx, WIDE);
+        app.new_destination_cancel();
+        frame(&mut app, &ctx, WIDE);
+        assert_eq!(*app.nav.current(), Route::JobEditor(fixtures::JOB_DEV));
+        assert!(app.modal.is_none());
+        assert_eq!(app.screens.job_editor.draft.as_ref().expect("open").name, "Renamed");
+    }
+
+    #[test]
+    fn a_deleted_job_is_not_asked_about() {
+        let (mut app, ctx, _handler) = seeded_app();
+        open_job(&mut app, &ctx);
+        rename(&mut app, "Renamed");
+        app.data.jobs.retain(|job| job.id != fixtures::JOB_DEV);
+        app.go(Route::Jobs);
+        frame(&mut app, &ctx, WIDE);
+        assert_eq!(*app.nav.current(), Route::Jobs);
+        assert!(app.modal.is_none());
+        assert!(app.screens.job_editor.draft.is_none());
+    }
+
+    // -- S16 over a job that does not exist yet -----------------------------------
+
+    #[test]
+    fn a_new_job_is_created_from_the_editor_and_not_before() {
+        let (mut app, ctx, handler) = seeded_app();
+        app.begin_new_job();
+        frame(&mut app, &ctx, WIDE);
+        app.new_job_continue();
+        let text = painted(&mut app, &ctx, WIDE);
+        assert!(says(&text, job_words::NEW_NEEDS), "it says what is missing");
+        assert!(says(&text, job_words::CREATE) && says(&text, job_words::RUN_AFTER));
+        assert!(!says(&text, job_words::DELETE), "there is nothing to delete yet");
+        assert!(says(&text, job_words::START_FROM), "the old templates are a choice in Sources");
+        assert!(!app.save_open_job(), "an empty job is not created");
+        assert_eq!(handler.calls("job.create"), 0);
+
+        // Filled in, Ctrl+S creates it and the list is where it shows up.
+        let folder = std::env::temp_dir();
+        let draft = app.screens.job_editor.draft.as_mut().expect("a draft");
+        draft.name = "Pictures".into();
+        draft.sources.push(superbackup_core::model::Source::new(folder));
+        draft.destination_ids.push(fixtures::DEST_LOCAL);
+        app.screens.job_editor.run_after = false;
+        let text = painted(&mut app, &ctx, WIDE);
+        assert!(says(&text, job_words::NEW_READY));
+        key(&mut app, &ctx, Key::S, Modifiers::COMMAND);
+        assert_eq!(*app.nav.current(), Route::Jobs);
+        assert!(app.screens.job_editor.draft.is_none());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline && handler.calls("job.create") == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            frame(&mut app, &ctx, WIDE);
+        }
+        assert_eq!(handler.calls("job.create"), 1);
+        assert_eq!(handler.calls("job.run"), 0, "it was not asked to run");
+
+        // Going back finds no half-made job to make a second time.
+        app.go(Route::JobDraft);
+        let text = painted(&mut app, &ctx, WIDE);
+        assert!(says(&text, job_words::NOTHING_OPEN));
+    }
+
+    #[test]
+    fn an_untouched_new_job_is_let_go_and_a_touched_one_is_asked_about() {
+        let (mut app, ctx, _handler) = seeded_app();
+        app.begin_new_job();
+        frame(&mut app, &ctx, WIDE);
+        app.new_job_continue();
+        frame(&mut app, &ctx, WIDE);
+        app.go(Route::Jobs);
+        frame(&mut app, &ctx, WIDE);
+        assert_eq!(*app.nav.current(), Route::Jobs);
+        assert!(app.modal.is_none() && app.screens.job_editor.draft.is_none());
+
+        app.begin_new_job();
+        frame(&mut app, &ctx, WIDE);
+        app.new_job_continue();
+        frame(&mut app, &ctx, WIDE);
+        rename(&mut app, "Half made");
+        app.go(Route::Jobs);
+        frame(&mut app, &ctx, WIDE);
+        assert_eq!(*app.nav.current(), Route::JobDraft);
+        assert!(matches!(app.modal, Some(gui::modals::Modal::Unsaved(_))));
+    }
+
+    // -- S16: nothing the old editor had is gone ----------------------------------
+
+    #[test]
+    fn every_field_of_the_old_editor_is_in_a_section() {
+        use copy::job as old;
+        let homes: [(usize, Vec<&str>); 6] = [
+            (
+                job_editor::SOURCES,
+                vec![
+                    old::NAME,
+                    old::DESCRIPTION,
+                    old::PROJECT,
+                    old::TAGS,
+                    old::TAGS_PLACEHOLDER,
+                    old::SOURCES_TITLE,
+                    old::SOURCES_HINT,
+                    old::SOURCES_ADD,
+                ],
+            ),
+            (
+                job_editor::DESTINATIONS,
+                vec![
+                    old::DEST_NEW,
+                    old::DEST_CONTINUE_ON_ERROR,
+                    old::DEST_CONTINUE_BODY,
+                    "Local repo",
+                    "OneDrive",
+                    "StorJ offsite",
+                    "Desktop mirror",
+                ],
+            ),
+            (
+                job_editor::SCHEDULE,
+                vec![
+                    old::SCHEDULE_MANUAL,
+                    old::SCHEDULE_INTERVAL,
+                    old::SCHEDULE_WORKHOURS,
+                    old::SCHEDULE_DAILY,
+                    old::SCHEDULE_WEEKLY,
+                    old::SCHEDULE_CRON,
+                    old::SCHEDULE_ONCHANGE,
+                    old::CONDITIONS_TITLE,
+                    old::CONDITIONS_METERED,
+                    old::CONDITIONS_BATTERY,
+                ],
+            ),
+            (
+                job_editor::EXCLUSIONS,
+                vec![
+                    old::EXCL_LEAD,
+                    old::EXCL_SELECT_DEFAULTS,
+                    old::EXCL_CLEAR_ALL,
+                    old::EXCL_GITIGNORE,
+                    old::EXCL_UNREADABLE,
+                    old::EXCL_CACHEDIR,
+                    old::EXCL_MAX_SIZE,
+                    old::EXCL_CUSTOM,
+                ],
+            ),
+            (
+                job_editor::RETENTION,
+                vec![old::RETENTION_PER_DEST, old::RETENTION_CUSTOM, old::RETENTION_MIRROR_NOTE],
+            ),
+            (
+                job_editor::RETRY,
+                vec![
+                    old::RETRY_GROUP,
+                    old::RETRY_ON,
+                    old::RETRY_EVERY,
+                    old::RETRY_ATTEMPTS,
+                    old::TIMEOUT,
+                    old::BANDWIDTH_TITLE,
+                    old::BANDWIDTH_GLOBAL,
+                    old::BANDWIDTH_CUSTOM,
+                    old::HOOKS_TITLE,
+                    old::HOOKS_BEFORE,
+                    old::HOOKS_AFTER_SUCCESS,
+                    old::HOOKS_AFTER_FAILURE,
+                ],
+            ),
+        ];
+        let (mut app, ctx, _handler) = seeded_app();
+        open_job(&mut app, &ctx);
+        // The parts that only show for a choice that is made: make them.
+        let draft = app.screens.job_editor.draft.as_mut().expect("open");
+        draft.retry.enabled = true;
+        draft.retention = Some(Default::default());
+        for (section, labels) in &homes {
+            app.screens.job_editor.open_tab(*section);
+            let text = painted(&mut app, &ctx, TALL);
+            for label in labels {
+                assert!(says(&text, label), "{} lost {label:?}", job_editor::SECTIONS[*section]);
+            }
+        }
+        // And the validation is the one it always was.
+        let draft = app.screens.job_editor.draft.clone().expect("open");
+        let others: Vec<_> =
+            app.data.jobs.iter().filter(|job| job.id != draft.id).cloned().collect();
+        let check = |job| gui::validation::validate_job(job, &others, &app.data.destinations);
+        assert!(check(&draft).ok(), "the fixture job is valid: {:?}", check(&draft).summary());
+        let mut empty = draft.clone();
+        empty.destination_ids.clear();
+        assert!(!check(&empty).ok());
+    }
+
+    #[test]
+    fn the_schedule_the_wizard_offered_is_still_offered() {
+        let (mut app, ctx, _handler) = seeded_app();
+        open_job(&mut app, &ctx);
+        app.screens.job_editor.open_tab(job_editor::SCHEDULE);
+        click(&mut app, &ctx, TALL, copy::job::SCHEDULE_WORKHOURS);
+        let draft = app.screens.job_editor.draft.as_ref().expect("open");
+        assert_eq!(
+            draft.schedule,
+            Schedule::Cron { expression: job_editor::WORK_HOURS_CRON.to_string() }
+        );
+        assert_eq!(app.screens.job_editor.dirty_sections(), vec![job_editor::SCHEDULE]);
+    }
+
+    // -- S17: the destination chooser -----------------------------------------------
+
+    fn destination_of(app: &mut App, ctx: &egui::Context, kind: DestKind) {
+        app.go(Route::NewDestination);
+        frame(app, ctx, WIDE);
+        app.screens.new_destination.selected = kind;
+        app.new_destination_continue();
+        frame(app, ctx, WIDE);
+    }
+
+    #[test]
+    fn every_new_destination_control_opens_the_chooser() {
+        let (mut app, ctx, _handler) = seeded_app();
+        app.go(Route::Destinations);
+        click(&mut app, &ctx, WIDE, copy::dest::NEW);
+        assert_eq!(*app.nav.current(), Route::NewDestination);
+        let text = painted(&mut app, &ctx, TALL);
+        assert!(says(&text, dest_words::HEADING));
+        for title in [
+            dest_words::LOCAL,
+            dest_words::ONEDRIVE,
+            dest_words::GOOGLE,
+            dest_words::S3,
+            dest_words::COPY,
+            dest_words::MIRROR,
+        ] {
+            assert!(says(&text, title), "the row {title:?}");
+        }
+        assert!(says(&text, dest_words::HAVE), "and what there already is");
+        assert!(app.screens.destination_editor.draft.is_none(), "choosing makes nothing");
+
+        let (mut app, ctx, _handler) = seeded_app();
+        app.data.destinations.clear();
+        app.go(Route::Destinations);
+        click(&mut app, &ctx, WIDE, copy::empty::DESTINATIONS.primary.expect("an action"));
+        assert_eq!(*app.nav.current(), Route::NewDestination);
+        let text = painted(&mut app, &ctx, TALL);
+        assert!(says(&text, dest_words::HAVE_NONE));
+        assert!(!app.new_destination_offered(DestKind::Copy), "nothing to copy yet");
+
+        // From a job: the same page.
+        let (mut app, ctx, _handler) = seeded_app();
+        open_job(&mut app, &ctx);
+        app.screens.job_editor.open_tab(job_editor::DESTINATIONS);
+        click(&mut app, &ctx, TALL, copy::job::DEST_NEW);
+        assert_eq!(*app.nav.current(), Route::NewDestination);
+    }
+
+    #[test]
+    fn each_kind_of_destination_opens_its_own_editor() {
+        // A folder.
+        let (mut app, ctx, _handler) = seeded_app();
+        destination_of(&mut app, &ctx, DestKind::Local);
+        assert_eq!(*app.nav.current(), Route::DestinationDraft);
+        let draft = app.screens.destination_editor.draft.clone().expect("a draft");
+        assert!(matches!(draft.kind, DestinationKind::LocalRepository { .. }));
+        assert!(draft.encryption.is_some() && draft.replicate_from.is_none());
+        assert!(app.screens.destination_editor.creating());
+
+        // OneDrive.
+        let (mut app, ctx, _handler) = seeded_app();
+        destination_of(&mut app, &ctx, DestKind::OneDrive);
+        let draft = app.screens.destination_editor.draft.clone().expect("a draft");
+        assert!(matches!(draft.kind, DestinationKind::OneDrive { .. }));
+
+        // A plain copy: the one kind that is not encrypted.
+        let (mut app, ctx, _handler) = seeded_app();
+        destination_of(&mut app, &ctx, DestKind::Mirror);
+        let draft = app.screens.destination_editor.draft.clone().expect("a draft");
+        assert!(matches!(draft.kind, DestinationKind::LocalMirror { .. }));
+        assert!(draft.encryption.is_none());
+
+        // S3 with a provider already saved: that provider, chosen.
+        let (mut app, ctx, _handler) = seeded_app();
+        destination_of(&mut app, &ctx, DestKind::S3);
+        assert_eq!(*app.nav.current(), Route::DestinationDraft);
+        let draft = app.screens.destination_editor.draft.clone().expect("a draft");
+        let DestinationKind::S3 { provider_id, .. } = draft.kind else {
+            panic!("an S3 destination: {:?}", draft.kind)
+        };
+        assert_eq!(provider_id, fixtures::PROVIDER_STORJ);
+
+        // S3 with a preset nobody has a key for: the provider first, already
+        // of that flavour, and the destination waits for it.
+        let (mut app, ctx, _handler) = seeded_app();
+        let wasabi = new_destination::S3_PRESETS
+            .iter()
+            .position(|(flavour, _)| *flavour == S3Flavour::Wasabi)
+            .expect("a preset");
+        app.screens.new_destination.s3_preset = Some(wasabi);
+        destination_of(&mut app, &ctx, DestKind::S3);
+        assert_eq!(*app.nav.current(), Route::NewProvider);
+        assert!(app.screens.destination_editor.awaiting_new_provider);
+        let provider = app.screens.provider_editor.draft.clone().expect("a provider draft");
+        assert_eq!(provider.s3().expect("an S3 provider").flavour, S3Flavour::Wasabi);
+        assert!(app.screens.destination_editor.creating(), "the destination is still open");
+    }
+
+    #[test]
+    fn google_drive_goes_by_the_way_that_was_chosen() {
+        // No account saved: signing in is the next thing.
+        let (mut app, ctx, _handler) = seeded_app();
+        destination_of(&mut app, &ctx, DestKind::Google);
+        assert_eq!(*app.nav.current(), Route::GoogleSetup);
+        assert!(app.screens.google_setup.opened.is_empty(), "and no browser yet");
+        let draft = app.screens.destination_editor.draft.clone().expect("a draft");
+        assert!(matches!(draft.kind, DestinationKind::GoogleDrive { .. }));
+
+        // An account saved: the editor, which offers it.
+        let (mut app, ctx, _handler) = seeded_app();
+        fixtures::add_google(&mut app.data, false);
+        destination_of(&mut app, &ctx, DestKind::Google);
+        assert_eq!(*app.nav.current(), Route::DestinationDraft);
+        let text = painted(&mut app, &ctx, TALL);
+        assert!(says(&text, dest_words::NAME_GOOGLE), "the name suggested fits the kind");
+
+        // The Drive app's folder: an ordinary repository inside it.
+        let (mut app, ctx, _handler) = seeded_app();
+        let root = std::env::temp_dir().join("sb-test-drive-that-is-not-read").join("My Drive");
+        let mount = superbackup_core::platform::gdrive::GoogleDriveAccount {
+            path: root.clone(),
+            display_name: "Google Drive".into(),
+            email: None,
+            available_bytes: 0,
+            total_bytes: 0,
+            mode: superbackup_core::platform::gdrive::DriveMode::Mirrored,
+            warnings: Vec::new(),
+        };
+        let expected = mount.suggested_repository_root();
+        app.screens.destination_editor.gdrive = Some(vec![mount]);
+        app.screens.new_destination.google_app_folder = true;
+        destination_of(&mut app, &ctx, DestKind::Google);
+        assert_eq!(*app.nav.current(), Route::DestinationDraft);
+        let draft = app.screens.destination_editor.draft.clone().expect("a draft");
+        let DestinationKind::LocalRepository { path } = draft.kind else {
+            panic!("a local repository: {:?}", draft.kind)
+        };
+        assert_eq!(path, expected);
+    }
+
+    #[test]
+    fn a_copy_of_another_destination_is_chosen_in_two_steps() {
+        let (mut app, ctx, _handler) = seeded_app();
+        app.go(Route::NewDestination);
+        frame(&mut app, &ctx, WIDE);
+        app.screens.new_destination.selected = DestKind::Copy;
+        app.screens.new_destination.copy_source = Some(fixtures::DEST_ONEDRIVE);
+        app.new_destination_continue();
+        assert_eq!(*app.nav.current(), Route::NewDestination, "the same page, for where it goes");
+        assert_eq!(app.screens.new_destination.copy_of, Some(fixtures::DEST_ONEDRIVE));
+        let text = painted(&mut app, &ctx, TALL);
+        assert!(says(&text, &dest_words::copy_banner("OneDrive")));
+        assert!(!app.new_destination_offered(DestKind::Mirror), "a mirror holds no repository");
+        assert!(!app.new_destination_offered(DestKind::Copy));
+
+        app.screens.new_destination.selected = DestKind::Local;
+        app.new_destination_continue();
+        assert_eq!(*app.nav.current(), Route::DestinationDraft);
+        let draft = app.screens.destination_editor.draft.clone().expect("a draft");
+        assert_eq!(draft.replicate_from, Some(fixtures::DEST_ONEDRIVE));
+        assert_eq!(app.screens.new_destination.copy_of, None, "and only that one");
+    }
+
+    #[test]
+    fn the_name_suggested_fits_the_kind() {
+        use gui::screens::destination_editor::name_placeholder;
+        let (app, _ctx, _handler) = seeded_app();
+        let mut seen = std::collections::BTreeSet::new();
+        for index in 0..gui::screens::destinations::KIND_CHOICES.len() {
+            let kind = gui::screens::destinations::kind_for_index(
+                index,
+                Default::default(),
+                Some(fixtures::PROVIDER_STORJ),
+            );
+            seen.insert(name_placeholder(&kind));
+        }
+        assert_eq!(seen.len(), 5, "one suggestion per kind: {seen:?}");
+        let google = DestinationKind::GoogleDrive {
+            provider_id: uuid::Uuid::nil(),
+            folder_id: String::new(),
+            folder_path: String::new(),
+        };
+        assert_eq!(name_placeholder(&google), dest_words::NAME_GOOGLE);
+        assert_ne!(name_placeholder(&google), dest_words::NAME_LOCAL);
+        drop(app);
+    }
+
+    /// The editor used to keep the first unsaved destination of a session and
+    /// open every later "New destination" on it.
+    #[test]
+    fn a_second_new_destination_starts_empty() {
+        let (mut app, ctx, _handler) = seeded_app();
+        destination_of(&mut app, &ctx, DestKind::Local);
+        let first = app.screens.destination_editor.draft.as_mut().expect("a draft");
+        first.name = "Left over".into();
+        let first_id = first.id;
+        app.screens.destination_editor.path_input = "somewhere".into();
+        destination_of(&mut app, &ctx, DestKind::OneDrive);
+        let second = app.screens.destination_editor.draft.clone().expect("a draft");
+        assert!(second.name.is_empty() && second.id != first_id);
+        assert!(app.screens.destination_editor.path_input.is_empty());
+
+        // And the kind is changed on the page it was chosen on.
+        let text = painted(&mut app, &ctx, TALL);
+        assert!(says(&text, dest_words::CHANGE_KIND));
+        click(&mut app, &ctx, TALL, dest_words::CHANGE_KIND);
+        assert_eq!(*app.nav.current(), Route::NewDestination);
+    }
+
+    #[test]
+    fn the_destination_chooser_answers_to_the_keyboard() {
+        let (mut app, ctx, _handler) = seeded_app();
+        app.go(Route::NewDestination);
+        frame(&mut app, &ctx, WIDE);
+        assert_eq!(app.screens.new_destination.selected, DestKind::Local);
+        key(&mut app, &ctx, Key::Num4, Modifiers::ALT);
+        assert_eq!(app.screens.new_destination.selected, DestKind::S3);
+        key(&mut app, &ctx, Key::Num2, Modifiers::ALT);
+        assert_eq!(app.screens.new_destination.selected, DestKind::OneDrive);
+        key(&mut app, &ctx, Key::Enter, Modifiers::NONE);
+        assert_eq!(*app.nav.current(), Route::DestinationDraft);
+        let draft = app.screens.destination_editor.draft.clone().expect("a draft");
+        assert!(matches!(draft.kind, DestinationKind::OneDrive { .. }));
+
+        app.go(Route::NewDestination);
+        frame(&mut app, &ctx, WIDE);
+        key(&mut app, &ctx, Key::Escape, Modifiers::NONE);
+        assert_eq!(*app.nav.current(), Route::Destinations);
+
+        app.go(Route::NewDestination);
+        frame(&mut app, &ctx, WIDE);
+        key(&mut app, &ctx, Key::Num1, Modifiers::ALT);
+        key(&mut app, &ctx, Key::Enter, Modifiers::COMMAND);
+        assert_eq!(*app.nav.current(), Route::DestinationDraft);
+    }
+
+    // -- and all of it fits, in every theme, and comes to rest ----------------------
+
+    /// One page of this module: its name, and how to get to it.
+    type Page = (&'static str, Box<dyn Fn(&mut App)>);
+
+    fn pages(app: &mut App) -> Vec<Page> {
+        app.found = fixtures::found();
+        vec![
+            ("new job", Box::new(|app: &mut App| app.begin_new_job())),
+            ("job", Box::new(|app: &mut App| app.go(Route::JobEditor(fixtures::JOB_DEV)))),
+            (
+                "job draft",
+                Box::new(|app: &mut App| {
+                    app.begin_new_job();
+                    app.new_job_continue();
+                }),
+            ),
+            ("new destination", Box::new(|app: &mut App| app.go(Route::NewDestination))),
+            (
+                "destination draft",
+                Box::new(|app: &mut App| {
+                    app.go(Route::NewDestination);
+                    app.screens.new_destination.selected = DestKind::S3;
+                    app.new_destination_continue();
+                }),
+            ),
+        ]
+    }
+
+    #[test]
+    fn the_choosers_and_the_editor_fit_every_supported_width() {
+        for size in [egui::vec2(900.0, 600.0), egui::vec2(1100.0, 720.0), egui::vec2(1600.0, 900.0)]
+        {
+            let (mut app, ctx, _handler) = seeded_app();
+            for (name, open) in pages(&mut app) {
+                open(&mut app);
+                for section in 0..job_editor::SECTIONS.len() {
+                    app.screens.job_editor.open_tab(section);
+                    frame(&mut app, &ctx, size);
+                    let widest = widest_x(&mut app, &ctx, size);
+                    assert!(
+                        widest <= size.x + 0.5,
+                        "{name} (section {section}) at {}px draws out to {widest}",
+                        size.x
+                    );
+                    if !name.starts_with("job") {
+                        break;
+                    }
+                }
+                // Leave nothing half made for the next page to be asked about.
+                app.screens.job_editor.close();
+                app.modal = None;
+            }
+        }
+    }
+
+    #[test]
+    fn the_choosers_and_the_editor_render_in_every_built_in_theme() {
+        let scratch =
+            std::env::temp_dir().join(format!("sb-gui-choosers-{}", uuid::Uuid::new_v4().simple()));
+        let (mut app, ctx, _handler) = seeded_app();
+        app.look = gui::appearance::Look::open_at(scratch.clone());
+        let built_in = gui::themes::built_in();
+        assert_eq!(built_in.themes.len(), 10);
+        for theme in &built_in.themes {
+            let mode = if theme.dark {
+                superbackup_core::model::Theme::Dark
+            } else {
+                superbackup_core::model::Theme::Light
+            };
+            app.look.set_mode(mode).expect("a mode can be chosen");
+            app.look.set_theme(&theme.id).expect("a built-in theme can be chosen");
+            for (_, open) in pages(&mut app) {
+                open(&mut app);
+                frame(&mut app, &ctx, WIDE);
+                frame(&mut app, &ctx, egui::vec2(900.0, 600.0));
+                app.screens.job_editor.close();
+                app.modal = None;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn the_choosers_and_the_editor_come_to_rest() {
+        let (mut app, ctx, _handler) = seeded_app();
+        if let Some(s) = &mut app.data.snapshot {
+            s.active_runs.clear();
+        }
+        app.toasts.clear();
+        for (name, open) in pages(&mut app) {
+            open(&mut app);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut quiet = 0;
+            while quiet < 5 && std::time::Instant::now() < deadline {
+                let output = frame_with(&mut app, &ctx, WIDE, Modifiers::NONE, Vec::new());
+                let idle = output
+                    .viewport_output
+                    .values()
+                    .all(|v| v.repaint_delay >= std::time::Duration::from_secs(1));
+                if idle {
+                    quiet += 1;
+                } else {
+                    quiet = 0;
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+            assert!(quiet >= 5, "{name} keeps asking for repaints");
+            app.screens.job_editor.close();
+            app.modal = None;
+        }
+    }
+
+    /// The found lines come from looking at the PC: its folders, its disks,
+    /// the OneDrive and Google Drive apps. Only the window that talks to a
+    /// real daemon does that. One built any other way — every test here, the
+    /// gallery — is told what there is, and where nobody told it, it has
+    /// found nothing rather than gone and looked.
+    #[test]
+    fn a_window_without_a_real_daemon_looks_at_nothing_on_this_pc() {
+        let (mut app, ctx, _) = seeded_app();
+        // As if nobody had told it anything, which is what a window built
+        // without `preview_mode` would be.
+        app.screens.new_job.machine = None;
+        app.screens.new_destination = Default::default();
+        app.screens.destination_editor.gdrive = None;
+
+        app.go(Route::NewJob);
+        frame(&mut app, &ctx, WIDE);
+        assert_eq!(app.screens.new_job.machine, Some(new_job::Machine::default()));
+
+        app.go(Route::NewDestination);
+        frame(&mut app, &ctx, WIDE);
+        assert_eq!(app.screens.new_destination.machine, Some(new_destination::Machine::default()));
+        assert!(
+            app.screens.destination_editor.gdrive.is_none(),
+            "the chooser looked for the Google Drive app"
+        );
     }
 }

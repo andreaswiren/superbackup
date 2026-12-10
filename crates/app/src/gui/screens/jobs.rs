@@ -100,8 +100,7 @@ impl App {
             .show(ui, &mut self.screens.jobs.search);
 
         if new_job {
-            let wizard = crate::gui::screens::wizard::WizardState::new(&self.data);
-            self.open_modal(Modal::Wizard(Box::new(wizard)));
+            self.begin_new_job();
         }
     }
 
@@ -113,8 +112,7 @@ impl App {
             let (primary, secondary) =
                 widgets::empty_state(ui, Icon::Repeat, &copy::empty::JOBS, None);
             if primary {
-                let wizard = crate::gui::screens::wizard::WizardState::new(&self.data);
-                self.open_modal(Modal::Wizard(Box::new(wizard)));
+                self.begin_new_job();
             }
             if secondary {
                 // The secondary result used to be discarded, so "Import from

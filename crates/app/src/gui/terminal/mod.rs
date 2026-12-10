@@ -203,17 +203,6 @@ enum Shells {
     Real,
 }
 
-/// What a tool button shows.
-#[derive(Clone, Copy)]
-enum Glyph {
-    Icon(Icon),
-    Text(&'static str),
-    Columns,
-    Rows,
-    Maximise,
-    Restore,
-}
-
 pub struct Panel {
     prefs: Prefs,
     saved: Prefs,
@@ -1049,11 +1038,10 @@ impl Panel {
                 Pos2::new(rect.left() + 8.0 + 7.0, rect.center().y),
                 Vec2::splat(14.0),
             );
-            // TODO(icons): SquareTerminal, ShieldAlert
             if elevated && !open {
-                Icon::Shield.paint(ui.painter(), icon_rect, t.danger.mark);
+                Icon::ShieldAlert.paint(ui.painter(), icon_rect, t.danger.mark);
             } else {
-                Icon::Terminal.paint(
+                Icon::SquareTerminal.paint(
                     ui.painter(),
                     icon_rect,
                     if open { t.accent } else { t.text_muted },
@@ -1259,8 +1247,7 @@ impl Panel {
 
     fn empty_state(&mut self, ui: &mut Ui, t: &Tokens, body: Rect) {
         let centre = body.center();
-        // TODO(icons): SquareTerminal
-        Icon::Terminal.paint(
+        Icon::SquareTerminal.paint(
             ui.painter(),
             Rect::from_center_size(Pos2::new(centre.x, centre.y - 58.0), Vec2::splat(32.0)),
             t.text_muted,
@@ -1370,33 +1357,20 @@ impl Panel {
             );
         }
 
-        if tool(
-            ui,
-            t,
-            collapse,
-            "collapse",
-            Glyph::Icon(Icon::ChevronDown),
-            true,
-            false,
-            copy::HIDE,
-        )
-        .clicked()
-        {
+        if tool(ui, t, collapse, "collapse", Icon::ChevronDown, true, false, copy::HIDE).clicked() {
             actions.push(Action::TogglePanel);
         }
-        // TODO(icons): Maximize2, Minimize2
         let (glyph, tip) = if self.maximised {
-            (Glyph::Restore, copy::RESTORE)
+            (Icon::Minimize2, copy::RESTORE)
         } else {
-            (Glyph::Maximise, copy::MAXIMISE)
+            (Icon::Maximize2, copy::MAXIMISE)
         };
         if tool(ui, t, maximise, "maximise", glyph, true, false, tip).clicked() {
             actions.push(Action::ToggleMaximise);
         }
 
-        // TODO(icons): ALargeSmall
         let font_response =
-            tool(ui, t, font, "font", Glyph::Text("Aa"), has_pane, false, copy::FONT_SIZE);
+            tool(ui, t, font, "font", Icon::ALargeSmall, has_pane, false, copy::FONT_SIZE);
         let popup = Id::new("sb-terminal-font");
         if font_response.clicked() {
             ui.memory_mut(|memory| memory.toggle_popup(popup));
@@ -1437,23 +1411,20 @@ impl Panel {
             },
         );
 
-        if tool(ui, t, search, "search", Glyph::Icon(Icon::Search), has_pane, false, copy::SEARCH)
-            .clicked()
-        {
+        if tool(ui, t, search, "search", Icon::Search, has_pane, false, copy::SEARCH).clicked() {
             actions.push(Action::Search);
         }
 
-        // TODO(icons): Columns2, Rows2
         for (rect, salt, glyph, axis, tip, action) in [
             (
                 columns,
                 "columns",
-                Glyph::Columns,
+                Icon::Columns2,
                 Axis::SideBySide,
                 copy::SPLIT_RIGHT,
                 Action::SplitSideBySide,
             ),
-            (rows, "rows", Glyph::Rows, Axis::Stacked, copy::SPLIT_DOWN, Action::SplitStacked),
+            (rows, "rows", Icon::Rows2, Axis::Stacked, copy::SPLIT_DOWN, Action::SplitStacked),
         ] {
             let verdict = match self.tabs.get(self.active) {
                 Some(tab) => tab.layout.can_split(tab.focused, axis, self.area),
@@ -1485,8 +1456,7 @@ impl Panel {
                     t.text_muted,
                 );
                 strip_right -= 6.0 + 14.0;
-                // TODO(icons): ShieldAlert
-                Icon::Shield.paint(
+                Icon::ShieldAlert.paint(
                     ui.painter(),
                     Rect::from_center_size(Pos2::new(strip_right + 7.0, mid), Vec2::splat(14.0)),
                     t.danger.mark,
@@ -1545,9 +1515,9 @@ impl Panel {
             };
             let icon_rect =
                 Rect::from_center_size(Pos2::new(rect.left() + 10.0 + 7.0, mid), Vec2::splat(14.0));
-            // TODO(icons): ShieldAlert, SquareChevronRight, Server
+            // TODO(icons): SquareChevronRight for cmd, once it is vendored.
             if elevated {
-                Icon::Shield.paint(ui.painter(), icon_rect, t.danger.mark);
+                Icon::ShieldAlert.paint(ui.painter(), icon_rect, t.danger.mark);
             } else {
                 Icon::Terminal.paint(
                     ui.painter(),
@@ -1632,14 +1602,7 @@ impl Panel {
                     }
                 }
             });
-            paint_tool(
-                ui,
-                t,
-                menu.response.rect,
-                Glyph::Icon(Icon::ChevronDown),
-                true,
-                menu.response.hovered(),
-            );
+            paint_tool(ui, t, menu.response.rect, Icon::ChevronDown, true, menu.response.hovered());
             menu.response.on_hover_text(copy::MORE_TABS);
         }
 
@@ -1652,14 +1615,7 @@ impl Panel {
         let menu = egui::menu::menu_custom_button(&mut child, blank_button(), |ui| {
             self.profile_menu(ui, t);
         });
-        paint_tool(
-            ui,
-            t,
-            menu.response.rect,
-            Glyph::Icon(Icon::Plus),
-            true,
-            menu.response.hovered(),
-        );
+        paint_tool(ui, t, menu.response.rect, Icon::Plus, true, menu.response.hovered());
         menu.response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, true, copy::NEW_TERMINAL)
         });
@@ -1713,8 +1669,12 @@ impl Panel {
                 };
                 let hint = (default.as_deref() == Some(profile.id.as_str()))
                     .then_some(copy::DEFAULT_SHORTCUT);
-                // TODO(icons): SquareChevronRight for cmd, Server for WSL
-                if menu_row(ui, t, Icon::Terminal, t.text_secondary, &label, hint) {
+                // TODO(icons): SquareChevronRight for cmd, once it is vendored.
+                let icon = match profile.kind {
+                    ProfileKind::Wsl { .. } => Icon::Server,
+                    _ => Icon::Terminal,
+                };
+                if menu_row(ui, t, icon, t.text_secondary, &label, hint) {
                     chosen = Some((profile.clone(), false));
                 }
             }
@@ -1729,8 +1689,7 @@ impl Panel {
             // WSL has no administrator variant: `sudo` is inside it.
             for profile in &self.elevatable.clone() {
                 let label = format!("{}{}", profile.name, copy::ELEVATED_SUFFIX);
-                // TODO(icons): ShieldAlert
-                if menu_row(ui, t, Icon::Shield, t.danger.mark, &label, None) {
+                if menu_row(ui, t, Icon::ShieldAlert, t.danger.mark, &label, None) {
                     chosen = Some((profile.clone(), true));
                 }
             }
@@ -1843,7 +1802,7 @@ fn tool(
     t: &Tokens,
     rect: Rect,
     salt: &str,
-    glyph: Glyph,
+    glyph: Icon,
     enabled: bool,
     on: bool,
     label: &str,
@@ -1858,7 +1817,7 @@ fn tool(
     response.on_hover_text(label)
 }
 
-fn paint_tool(ui: &Ui, t: &Tokens, rect: Rect, glyph: Glyph, enabled: bool, hovered: bool) {
+fn paint_tool(ui: &Ui, t: &Tokens, rect: Rect, glyph: Icon, enabled: bool, hovered: bool) {
     if hovered {
         ui.painter().rect_filled(rect, radius::BADGE, t.bg_surface_hover);
     }
@@ -1869,39 +1828,6 @@ fn paint_tool(ui: &Ui, t: &Tokens, rect: Rect, glyph: Glyph, enabled: bool, hove
     } else {
         t.text_secondary
     };
-    let painter = ui.painter();
     let centre = rect.center();
-    let stroke = Stroke::new(1.5_f32, colour);
-    let frame = Rect::from_center_size(centre, Vec2::new(14.0, 12.0));
-    match glyph {
-        Glyph::Icon(icon) => {
-            icon.paint(painter, Rect::from_center_size(centre, Vec2::splat(16.0)), colour)
-        }
-        Glyph::Text(text) => {
-            painter.text(centre, Align2::CENTER_CENTER, text, Type::SmallStrong.font(), colour);
-        }
-        // Drawn here because the icon set has no pictures for these yet.
-        Glyph::Columns => {
-            painter.rect_stroke(frame, 2, stroke, egui::StrokeKind::Middle);
-            painter.line_segment([frame.center_top(), frame.center_bottom()], stroke);
-        }
-        Glyph::Rows => {
-            painter.rect_stroke(frame, 2, stroke, egui::StrokeKind::Middle);
-            painter.line_segment([frame.left_center(), frame.right_center()], stroke);
-        }
-        Glyph::Maximise | Glyph::Restore => {
-            // Two arrows on a diagonal: pointing out to grow, in to shrink.
-            let reach = 5.5;
-            let head = 4.0;
-            for sign in [-1.0_f32, 1.0] {
-                let tip = centre + Vec2::new(sign * reach, -sign * reach);
-                let tail = centre + Vec2::new(sign * 1.5, -sign * 1.5);
-                painter.line_segment([tail, tip], stroke);
-                let corner = if matches!(glyph, Glyph::Maximise) { tip } else { tail };
-                let inward = if matches!(glyph, Glyph::Maximise) { -sign } else { sign };
-                painter.line_segment([corner, corner + Vec2::new(inward * head, 0.0)], stroke);
-                painter.line_segment([corner, corner + Vec2::new(0.0, -inward * head)], stroke);
-            }
-        }
-    }
+    glyph.paint(ui.painter(), Rect::from_center_size(centre, Vec2::splat(16.0)), colour);
 }

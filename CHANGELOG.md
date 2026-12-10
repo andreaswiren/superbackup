@@ -155,7 +155,45 @@ Nothing yet.
   Docker contexts or WSL distributions from there, instead of reporting that
   there are none.
 
+- **Starting a job begins with one question.** `New job`, `Ctrl+N` and every
+  other way of starting one open a page that asks what you want to back up:
+  folders, or a dev workspace with what can be rebuilt already left out —
+  and, when a Docker engine or WSL is found on the PC, containers, volumes
+  and distributions, each card saying what was found. Those three cannot be
+  made into a job yet: `Continue` on one opens the section that lists what is
+  there, and the page says so beforehand. `Alt+1`…`Alt+5` pick a card, `Enter`
+  continues, `Esc` cancels.
+
+- **Adding a destination begins with one question too.** "Where should
+  backups go?" lists the kinds in rows — a folder or drive, OneDrive, Google
+  Drive by either route, S3-compatible storage with a preset per provider, a
+  second copy of a destination you have, a plain copy of the files — each
+  with what you need in hand before you start and what was found on this PC:
+  free space, the OneDrive folder, the Drive app, the saved providers. Beside
+  them is what you already have, and one line of advice about where your
+  copies are. A provider preset you have no key for yet takes you to the
+  provider form with its endpoint filled in, and back.
+
 ### Changed
+
+- **The job editor has six sections instead of five tabs.** Sources,
+  Destinations, Schedule, Exclusions, Retention and Retry are a list at the
+  left, each with a line saying what it holds — "3 folders", "Daily at
+  02:00" — and a dot when it has changes that are not saved. A bar under the
+  page counts the changes and names them, with Discard and Save beside it;
+  `Ctrl+S` saves from anywhere and `Ctrl+Up`/`Ctrl+Down` move between
+  sections. Every field is where it was or one click from it: Advanced became
+  Retention and Retry, and deleting the job is under the list.
+
+- **The new-job wizard is gone.** A new job is made in the same editor as an
+  existing one, and exists only once `Create job` is pressed. The wizard's
+  templates are still there — Development is the Dev workspace card, and
+  Documents, the whole user folder and superbackup's own vault are a "Start
+  from" choice in Sources — and so is its "During work hours" schedule, which
+  the editor did not have.
+
+- **A destination's kind is chosen before its form, not inside it.** The
+  form says which kind it is and links back to the page that chooses.
 
 - **The window is redrawn.** One dark shell with the content as a panel
   floating in it, in place of the blue-accented layout, and the same on the
@@ -174,6 +212,23 @@ Nothing yet.
   status.
 
 ### Fixed
+
+- **A new Google Drive destination suggested the name "Local repo".** The
+  empty Name field now suggests something that fits the kind.
+
+- **The second "New destination" of a session opened on the first one's
+  leftovers** — its name, its folder — and so did one opened after the first
+  was saved. Each starts empty now.
+
+- **Changing only the numbers of a job's own retention policy or bandwidth
+  limit left nothing to save.** The editor noticed whether a job had one, not
+  what was in it, so Save stayed off unless something else changed as well.
+
+- **Discard left the exclusion patterns you had typed in the box**, though
+  the job itself went back.
+
+- **Leaving a job with unsaved changes did not ask.** The question existed
+  and was never put: it is now, once, whichever way you leave.
 
 - **The Linux packages.** 0.11.1 was published without its `.deb` and
   `.rpm`: the package description pointed at the desktop file and icons by

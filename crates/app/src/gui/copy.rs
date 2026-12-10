@@ -243,7 +243,6 @@ pub mod onboarding {
     pub const JOB_NO_FOLDERS: &str = "None of the folders this template looks for exist on this computer, so no job will be created. You can make one in a few clicks once setup has finished.";
     pub const JOB_DERIVED: &str = "The repository encryption key is worked out from your master passphrase, so there is only one secret to keep safe.";
     pub const JOB_DERIVED_CHANGE: &str = "Change…";
-    pub const JOB_NAME: &str = "Job name";
     pub const JOB_REVIEW: &str = "Ready to create";
     pub const JOB_ESTIMATE_NONE: &str = "Size could not be estimated. The job will still work.";
 
@@ -373,7 +372,6 @@ pub mod template {
     pub const DEV_BODY: &str = "Your code, without the parts that rebuild themselves.";
     pub const DEV_DETAIL: &str =
         "Skips node_modules, build output, caches and virtualenvs. Applies 10 exclusion presets.";
-    pub const DEV_EYEBROW: &str = "Recommended for developers";
     pub const DOCS_TITLE: &str = "Documents and desktop";
     pub const DOCS_BODY: &str = "The folders most people lose first.";
     pub const DOCS_DETAIL: &str = "Skips operating-system junk files and temporary files.";
@@ -402,9 +400,6 @@ pub mod protected {
     pub const NO_FOLDERS: &str =
         "This job has no folders to choose. It builds what it backs up each time it runs, \
          so that what leaves this machine is always encrypted.";
-    pub const NO_EXCLUSIONS: &str =
-        "Exclusions do not apply here: the payload is a handful of small files that are all \
-         needed, and skipping one would produce a backup missing the thing it exists for.";
     pub const VAULT_WHAT: &str =
         "config.sbvault, exactly as it sits on disk. It is already encrypted under your master \
          passphrase, so it is safe in a bucket or in OneDrive, and useless to anyone without \
@@ -862,11 +857,6 @@ pub mod col {
 }
 
 pub mod job {
-    pub const TAB_SOURCES: &str = "Folders";
-    pub const TAB_DESTINATIONS: &str = "Destinations";
-    pub const TAB_SCHEDULE: &str = "Schedule";
-    pub const TAB_EXCLUSIONS: &str = "Exclusions";
-    pub const TAB_ADVANCED: &str = "Advanced";
 
     pub const NAME: &str = "Name";
     pub const NAME_PLACEHOLDER: &str = "Dev code";
@@ -889,7 +879,6 @@ pub mod job {
         "This folder is not there at the moment. The job will skip it and record a warning.";
     pub const SOURCES_DUP: &str = "That folder is already in this job.";
 
-    pub const DEST_TITLE: &str = "Send this backup to";
     pub const DEST_LEAD: &str =
         "Every destination you tick receives a complete copy. A failure at one does not stop the others.";
     pub const DEST_NEW: &str = "New destination…";
@@ -908,21 +897,6 @@ pub mod job {
     /// "Every so often" said nothing about how often, which is the only thing
     /// the option is choosing. The interval field beside it supplies the number.
     pub const SCHEDULE_INTERVAL: &str = "Every hour";
-    /// Shown on hover, so the summary line can stay short.
-    pub const SCHEDULE_MANUAL_TIP: &str =
-        "Nothing runs on its own. Use \"Back up now\", or `superbackup run <job>`.";
-    pub const SCHEDULE_INTERVAL_TIP: &str =
-        "Repeats on a fixed clock from when superbackup started, regardless of the time of day. Set the interval beside it — hourly is the default.";
-    pub const SCHEDULE_DAILY_TIP: &str =
-        "Runs at the times you list, every day, in this machine's local time. Handles daylight saving in both directions.";
-    pub const SCHEDULE_WEEKLY_TIP: &str =
-        "Runs at the times you list, but only on the weekdays you tick.";
-    pub const SCHEDULE_WORKHOURS_TIP: &str =
-        "Hourly between 08:00 and 17:00, Monday to Friday. Nothing runs overnight or at the weekend, so a large job cannot tie up the machine while you are away.";
-    pub const SCHEDULE_CRON_TIP: &str =
-        "A five-field cron expression, evaluated in local time. Use this when the other options cannot express what you need.";
-    pub const SCHEDULE_ONCHANGE_TIP: &str =
-        "Watches the folders and runs once they have been quiet for the waiting period. Files matched by your exclusions never wake it.";
     pub const SCHEDULE_WORKHOURS: &str = "During work hours";
     pub const SCHEDULE_INTERVAL_UNIT: &str = "minutes";
     pub const SCHEDULE_INTERVAL_WARN: &str =
@@ -959,24 +933,10 @@ pub mod job {
     pub const TIMEOUT_UNIT: &str = "minutes";
     pub const TIMEOUT_BODY: &str = "A run stopped by its timeout is recorded as failed, because something took longer than it should have.";
 
-    pub const EXCL_TITLE: &str = "Exclusions";
     pub const EXCL_LEAD: &str = "Leaving out files you can rebuild is what keeps a developer backup small enough to finish every night.";
     pub const EXCL_SELECT_DEFAULTS: &str = "Select developer defaults";
     pub const EXCL_CLEAR_ALL: &str = "Clear all";
     pub const EXCL_RISKY: &str = "Excluding this can lose work that exists nowhere else.";
-    pub const EXCL_TOTAL_TITLE: &str = "Everything this job will skip";
-    pub const EXCL_TOTAL_BODY: &str =
-        "The complete list, from the presets above plus any patterns you added. Anything not matched here is backed up.";
-    pub const EXCL_TOTAL_EMPTY: &str =
-        "Nothing is excluded. Every file under your chosen folders will be backed up.";
-    /// Shown under the total, so the count is not mistaken for a file count.
-    pub fn excl_total_count(patterns: usize) -> String {
-        if patterns == 1 {
-            "1 pattern".to_string()
-        } else {
-            format!("{patterns} patterns")
-        }
-    }
     pub const EXCL_GITIGNORE: &str = "Use .gitignore files found in the folders";
     pub const EXCL_GITIGNORE_BODY: &str = "Honours each repository's own ignore rules. Slower on very large trees, because every directory is checked.";
     pub const EXCL_UNREADABLE: &str = "Leave out files that cannot be read";
@@ -1027,7 +987,6 @@ pub mod job {
         "Hooks run as you, with your permissions. superbackup does not restrict what they can do.";
     pub const HOOKS_ENV: &str = "Available to the command: SUPERBACKUP_JOB_NAME, SUPERBACKUP_RUN_ID, SUPERBACKUP_STATUS, SUPERBACKUP_DESTINATIONS. Each command is stopped after 120 seconds, and its output is kept with the run.";
 
-    pub const DANGER_TITLE: &str = "Danger zone";
     pub const DANGER_DELETE: &str = "Delete this job";
     pub const DANGER_BODY: &str = "Deleting removes the job definition from this machine. Snapshots already written to any destination are left exactly as they are.";
     pub const UNSAVED_DISCARD: &str = "Discard";
@@ -1082,7 +1041,7 @@ pub fn job_unsaved_title(job: &str) -> String {
     format!("Save your changes to {job}?")
 }
 pub fn job_unsaved_body(tabs: &str) -> String {
-    format!("You have unsaved changes on the {tabs} tab.")
+    format!("You have unsaved changes in {tabs}.")
 }
 
 // ---------------------------------------------------------------------------
@@ -1138,7 +1097,6 @@ pub mod dest {
     pub const USED_BY_NONE: &str = "Not used yet";
 
     pub const NAME: &str = "Name";
-    pub const NAME_PLACEHOLDER: &str = "Local repo";
     pub const KIND: &str = "Kind";
     pub const KIND_LOCKED: &str = "The kind is fixed once a destination exists. Create a new destination to use a different one.";
     pub const ENABLED: &str = "Enabled";
@@ -2347,14 +2305,9 @@ pub mod settings {
     pub const SAVED: &str = "Saved";
 
     pub const SECTION_GENERAL: &str = "General";
-    pub const SECTION_SCHEDULING: &str = "Scheduling";
     pub const SECTION_BANDWIDTH: &str = "Bandwidth";
     pub const SECTION_NOTIFICATIONS: &str = "Notifications";
-    pub const SECTION_SECURITY: &str = "Security";
-    pub const SECTION_KOPIA: &str = "Kopia binary";
-    pub const SECTION_REMOTE: &str = "Remote configuration";
     pub const SECTION_ADVANCED: &str = "Advanced";
-    pub const SECTION_RESET: &str = "Reset";
 }
 
 pub mod set {
@@ -2368,10 +2321,6 @@ pub mod set {
     pub const ARCH: &str = "Architecture";
     pub const USER: &str = "User";
     pub const FIRST_SETUP: &str = "First set up";
-    pub const THEME: &str = "Theme";
-    pub const THEME_SYSTEM: &str = "System";
-    pub const THEME_LIGHT: &str = "Light";
-    pub const THEME_DARK: &str = "Dark";
     pub const AUTOSTART: &str = "Start superbackup when I sign in";
     pub const AUTOSTART_BODY: &str = "How superbackup normally runs. It sits in the tray as you, so it can read everything you can — your profile, your OneDrive, your mapped drives — and keeps to your schedules while you are signed in.";
     pub const SERVICE_GROUP: &str = "Backing up the machine itself";
@@ -2503,30 +2452,16 @@ pub mod set {
     pub const NOTIF_BLOCKED: &str = "Your system is not showing notifications from superbackup.";
     pub const NOTIF_BLOCKED_ACTION: &str = "Open system settings";
 
-    pub const SEC_VAULT: &str = "Vault";
-    pub const SEC_AUTOLOCK: &str = "Lock automatically after";
     pub const SEC_AUTOLOCK_UNIT: &str = "minutes";
-    pub const SEC_AUTOLOCK_BODY: &str = "Set to 0 to lock as soon as the window is closed. Auto-lock never happens while a backup is running.";
     pub const SEC_AUTOLOCK_CONFLICT: &str = "With auto-lock set to 0 and the credential store switched off, no scheduled backup will ever run without you typing the passphrase first.";
-    pub const SEC_KEYCHAIN_CONFIRM: &str = "Enter your master passphrase to confirm";
     pub const SEC_CHANGE: &str = "Change master passphrase…";
     pub const SEC_CHANGE_CURRENT: &str = "Current passphrase";
     pub const SEC_CHANGE_NEW: &str = "New passphrase";
     pub const SEC_CHANGE_CONFIRM: &str = "Confirm new passphrase";
     pub const SEC_CHANGE_DONE_TITLE: &str = "Master passphrase changed";
     pub const SEC_CHANGE_DONE_BODY: &str = "The vault has been re-encrypted and a backup of the old one saved. Repository encryption keys worked out from the master passphrase have been recalculated, so no repository needs creating again.";
-    pub const SEC_EXPORT: &str = "Export repository encryption keys…";
-    pub const SEC_EXPORT_TITLE: &str = "Export repository encryption keys";
-    pub const SEC_EXPORT_BODY: &str = "This writes every repository encryption key to a plain text file you choose. The file is not encrypted. Treat it exactly as you would treat the passphrases.";
-    pub const SEC_EXPORT_CONFIRM: &str = "Enter your master passphrase to continue";
-    pub const SEC_EXPORT_BUTTON: &str = "Choose a file and export";
-    pub const SEC_BACKUPS: &str = "Vault backups";
-    pub const SEC_BACKUPS_BODY: &str = "A copy is written here before every change to the vault.";
-    pub const SEC_BACKUPS_RESTORE: &str = "Restore a backup…";
-    pub const SEC_RESET: &str = "Reset the vault and start over";
     pub const SEC_RESET_TITLE: &str = "Reset the vault?";
     pub const SEC_RESET_BODY: &str = "Every stored secret is destroyed: repository encryption keys, storage keys and tokens. Repositories whose passphrase was generated or worked out from your master passphrase cannot be opened again unless you have exported the passphrase.";
-    pub const SEC_RESET_CONFIRM: &str = "Type superbackup to confirm";
     pub const SEC_RESET_BUTTON: &str = "Reset the vault";
 
     pub const KOPIA_AUTO: &str = "Find it automatically";
@@ -2536,36 +2471,8 @@ pub mod set {
     pub const KOPIA_FOLDERS: &str = "superbackup keeps its own kopia configuration and cache, separate from any kopia you run yourself, so the two never fight over repository.config.";
 
     pub const REMOTE_LEAD: &str = "Several machines can share one configuration through a Git repository. The file kept in the repository is the sealed vault; the plain config.json is never pushed, and the vault is only opened in memory after you supply your master passphrase.";
-    pub const REMOTE_ENABLED: &str = "Sync configuration from a Git repository";
-    pub const REMOTE_URL: &str = "Repository URL";
-    pub const REMOTE_BRANCH: &str = "Branch";
-    pub const REMOTE_PATH: &str = "File path in the repository";
-    pub const REMOTE_AUTH: &str = "Authentication";
-    pub const REMOTE_AUTH_NONE: &str =
-        "None — public repository, or credentials your system git already has";
-    pub const REMOTE_AUTH_TOKEN: &str = "Personal access token";
-    pub const REMOTE_AUTH_TOKEN_SCOPE: &str =
-        "Read access to the repository is enough, unless you also publish from this machine.";
-    pub const REMOTE_AUTH_SSH: &str = "SSH key";
-    pub const REMOTE_AUTH_SSH_BODY: &str =
-        "The key is read from where it is. It is not copied into the vault.";
-    pub const REMOTE_AUTO_PULL: &str = "Check for changes automatically";
-    pub const REMOTE_INTERVAL: &str = "every";
-    pub const REMOTE_INTERVAL_UNIT: &str = "minutes";
-    pub const REMOTE_ALLOW_PUSH: &str = "Allow publishing from this machine";
-    pub const REMOTE_ALLOW_PUSH_BODY: &str =
-        "Nothing is ever pushed automatically. Publishing is always something you do on purpose.";
-    pub const REMOTE_SIGNERS: &str = "Trusted signers";
-    pub const REMOTE_SIGNERS_ADD: &str = "Add fingerprint…";
-    pub const REMOTE_SIGNERS_BODY: &str =
-        "When this list is not empty, a pulled vault whose signature does not match one of these is rejected.";
-    pub const REMOTE_SIGNERS_EMPTY: &str =
-        "With no fingerprints listed, any vault found at that address will be accepted.";
-    pub const REMOTE_UP_TO_DATE: &str = "Up to date";
-    pub const REMOTE_NEVER: &str = "Never pulled";
     pub const REMOTE_PULL: &str = "Pull now";
     pub const REMOTE_PUBLISH: &str = "Publish…";
-    pub const REMOTE_OPEN: &str = "Open the repository";
     pub const REMOTE_PULL_KEEPS_LOCAL: &str =
         "Your run history and job state stay on this machine. Only configuration is replaced.";
 
@@ -2607,21 +2514,8 @@ pub fn set_bw_summary(
 ) -> String {
     format!("Between {start} and {end} on {days}, uploads are limited to {window_up}. Outside that window, uploads are limited to {base_up}.")
 }
-pub fn set_sec_keychain(keychain_name: &str) -> String {
-    format!("Store the vault key in {keychain_name}")
-}
-pub fn set_sec_keychain_on_title(keychain_name: &str) -> String {
-    format!("Store the vault key in {keychain_name}?")
-}
-pub const SEC_KEYCHAIN_ON_BODY: &str = "Unattended backups stop needing a person to type the passphrase. In exchange, anything that can run programs as you can ask the credential store for the key.";
 pub fn set_sec_keychain_off(keychain_name: &str) -> String {
     format!("The stored key has been removed from {keychain_name}.")
-}
-pub fn set_sec_backups_restore_title(file: &str) -> String {
-    format!("Restore {file}?")
-}
-pub fn set_sec_backups_restore_body(date: &str) -> String {
-    format!("The current vault will be replaced by this backup. Any credential added since {date} will be gone.")
 }
 pub fn set_sec_reset_affected(names: &str) -> String {
     format!("These repositories would become unreadable: {names}")
@@ -2631,15 +2525,6 @@ pub fn set_kopia_found(version: &str) -> String {
 }
 pub fn set_kopia_untested(found: &str, tested: &str) -> String {
     format!("This is Kopia {found}. superbackup is tested with {tested}. It will still try.")
-}
-pub fn set_remote_last_pull(relative: &str) -> String {
-    format!("Last pulled {relative}")
-}
-pub fn set_remote_commit(short: &str) -> String {
-    format!("Commit {short}")
-}
-pub fn set_remote_changes(count: usize) -> String {
-    format!("{count} changes available")
 }
 pub fn set_adv_cache_size(size: u64) -> String {
     format!("Currently {}.", format::bytes(size))
@@ -3349,7 +3234,6 @@ pub fn toast_provider_unreachable(name: &str, detail: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-
     /// No user-facing string may contain a run of spaces mid-sentence.
     ///
     /// A multi-line literal continued with a trailing `\` has its newline and
