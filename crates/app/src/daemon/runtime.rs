@@ -54,6 +54,13 @@ use super::Surface;
 /// call into a kilobyte-scale message.
 pub const RECENT_EVENTS: usize = 50;
 
+/// How many ended runs [`Runtime::claim_finish`] remembers.
+///
+/// A duplicate ending can only be a run that was still in the engine's channel
+/// when the pump lagged, so this needs to cover the runs that can finish within
+/// one channel's worth of events — a handful. Sixty-four is that with room.
+const FINISHED_REMEMBERED: usize = 64;
+
 /// Capacity of the IPC broadcast. Sized like the engine's own channel: a
 /// subscriber that stalls for seconds catches up, one that stalls for longer
 /// lags on purpose.
@@ -141,6 +148,11 @@ pub struct Runtime {
     scheduler: RwLock<Option<SchedulerHandle>>,
     /// Runs that have started and not yet finished, keyed by run id.
     active: Mutex<BTreeMap<Uuid, JobRun>>,
+    /// Runs whose end has already been announced, newest last.
+    ///
+    /// See [`Runtime::claim_finish`]. Bounded, because it only has to outlive
+    /// the window in which the same ending can be reported twice.
+    finished: Mutex<VecDeque<Uuid>>,
     recent: Mutex<VecDeque<Event>>,
     auto_lock_at: Mutex<Option<DateTime<Utc>>>,
     /// Until when a person is taken to be present.
@@ -238,6 +250,7 @@ impl Runtime {
             kopia: RwLock::new(None),
             scheduler: RwLock::new(None),
             active: Mutex::new(BTreeMap::new()),
+            finished: Mutex::new(VecDeque::new()),
             recent: Mutex::new(VecDeque::new()),
             auto_lock_at: Mutex::new(None),
             confirmed_until: Mutex::new(None),
@@ -401,6 +414,32 @@ impl Runtime {
 
     pub fn active_runs(&self) -> Vec<JobRun> {
         recover(&self.active).values().cloned().collect()
+    }
+
+    /// Take the right to announce that a run has ended. True exactly once per
+    /// run.
+    ///
+    /// A run's ending normally reaches the daemon one way, as the engine's
+    /// `RunFinished`. After the event pump has lagged there are two: the pump
+    /// also retires any run the history already holds, because the event that
+    /// would have done it may be among those that were dropped — and it may
+    /// equally be sitting a few places further down the channel, about to
+    /// arrive. Whichever gets here first writes the activity line and raises
+    /// the notification; the other finds this false and says nothing, so a
+    /// backup is never reported as failing twice.
+    ///
+    /// On the `Runtime` rather than inside one pump because a rehearsal has a
+    /// pump of its own over the same live-run map.
+    pub fn claim_finish(&self, run_id: &Uuid) -> bool {
+        let mut finished = recover(&self.finished);
+        if finished.contains(run_id) {
+            return false;
+        }
+        finished.push_back(*run_id);
+        while finished.len() > FINISHED_REMEMBERED {
+            finished.pop_front();
+        }
+        true
     }
 
     /// Which job a run belongs to. `job.stop` takes a run id but the engine

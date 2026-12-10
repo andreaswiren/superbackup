@@ -20,6 +20,21 @@
 //! full status snapshot, because the correct reaction to "you missed some
 //! progress" is to redraw from the truth, not to try to recover the lost
 //! frames.
+//!
+//! The truth has to be put right first, though. The live-run map is built from
+//! these same events, so a dropped `RunFinished` leaves its run in the map for
+//! good, and a snapshot of that map is the mistake repeated rather than
+//! corrected. [`resynchronise`] checks the map against what the engine has
+//! actually recorded before anything is published.
+//!
+//! ## `job.finished` is the last thing said about a run
+//!
+//! A client that is told a run has finished goes and asks: the window refetches
+//! the history and the destinations, a script calls `status`. So the line is
+//! published only once everything it implies is already true — the run is out
+//! of the live map, the history is on disk, the destinations it wrote to are
+//! marked verified — and it is published once. See [`finish`], and the `Log`
+//! arm of [`handle`] for the second copy that used to arrive early.
 
 use std::sync::Arc;
 
@@ -37,6 +52,9 @@ use super::runtime::Runtime;
 /// toasts before the window has even drawn. Specified in `UX_SPEC.md` §15.3.
 const NOTIFICATION_GRACE_SECONDS: u64 = 30;
 
+/// The activity line that says a run is over, and the signal clients act on.
+const JOB_FINISHED: &str = "job.finished";
+
 /// Subscribe to an engine event channel and fan it out. Returns the task
 /// handle so the daemon can wait for it during shutdown.
 pub fn pump_engine_events(
@@ -52,6 +70,9 @@ pub fn pump_engine_events(
                     runtime.publish(StreamItem::Lagged { missed });
                     // Resynchronise rather than pretend: a client that missed
                     // a RunFinished would otherwise show a run as live for ever.
+                    // So would this daemon, which is why its own picture is
+                    // corrected before it is sent to anybody.
+                    resynchronise(&runtime).await;
                     runtime.publish_status().await;
                 }
                 // The engine has gone; so should we.
@@ -59,6 +80,97 @@ pub fn pump_engine_events(
             }
         }
     })
+}
+
+/// Put the live-run map right after events were dropped.
+///
+/// The map is maintained from the engine's events and from nothing else:
+/// `RunQueued` and `RunStarted` put a run in, `RunFinished` and `RunSkipped`
+/// take it out. The channel that carries them is lossy on purpose, so any of
+/// those can be among the events a lagging pump never sees — and the ones that
+/// take a run out are the ones that matter. A run left in the map is not a
+/// cosmetic problem. It is a card under "Running now" that never goes away,
+/// and it is everything else that asks this map whether a backup is in flight:
+/// the vault no longer auto-locks, the integrity check no longer runs, a
+/// rehearsal of that job is refused as already running, and shutdown waits out
+/// its whole grace period for a run that ended hours ago.
+///
+/// The lag arm used to answer this by publishing a status snapshot, with a
+/// comment saying that a client must not be left showing a finished run as
+/// live. The snapshot was built from this map. It resynchronised every client
+/// to the daemon's mistake.
+///
+/// So the map is checked against what is actually known, which is two things:
+///
+/// * **The history.** The runner records a run before it announces it, so a
+///   live entry whose run is already in the history has finished, whatever
+///   became of the event. It is retired exactly as `RunFinished` would have
+///   retired it — activity line, notification and all — because the run that
+///   went unannounced may well be the one that failed.
+/// * **The scheduler.** A queued run is in no history. If the scheduler has it
+///   neither running nor waiting, it was skipped and the skip was lost, and
+///   nothing will ever start or finish it.
+///
+/// A run that is still executing is in neither place and is left alone.
+///
+/// The ending retired here may also still be on its way: lag drops the oldest
+/// events, not the newest. [`Runtime::claim_finish`] is what stops it being
+/// announced a second time when it arrives.
+async fn resynchronise(runtime: &Arc<Runtime>) {
+    let live = runtime.active_runs();
+    if live.is_empty() {
+        return;
+    }
+
+    let recorded: Vec<JobRun> = {
+        let persisted = runtime.persisted.lock().await;
+        live.iter()
+            .filter_map(|l| persisted.history.iter().find(|r| r.run_id == l.run_id).cloned())
+            .collect()
+    };
+    for run in &recorded {
+        tracing::warn!(
+            job = %run.job_name,
+            run = %run.run_id,
+            "retiring a run whose ending was missed"
+        );
+        retire(runtime, run).await;
+    }
+
+    let queued: Vec<JobRun> =
+        runtime.active_runs().into_iter().filter(|r| r.status == RunStatus::Queued).collect();
+    if queued.is_empty() {
+        return;
+    }
+    // Without the scheduler's word for it nothing is removed: a card that
+    // lingers is a smaller lie than a backup that vanishes from the screen
+    // while it is still waiting for its turn.
+    let Some(scheduler) = runtime.scheduler() else { return };
+    let Ok(status) = scheduler.status().await else { return };
+    for run in queued {
+        let known = status.running.get(&run.job_id) == Some(&run.run_id)
+            || status.queued.contains(&run.job_id);
+        if !known {
+            tracing::warn!(
+                job = %run.job_name,
+                run = %run.run_id,
+                "retiring a queued run the scheduler no longer has"
+            );
+            runtime.clear_active(&run.run_id);
+        }
+    }
+}
+
+/// Take a finished run out of the live map and say that it finished — once.
+///
+/// Out of the map first. Everything [`finish`] does takes time, some of it on a
+/// disk, and a `status` call that lands in the middle must already be told the
+/// truth.
+async fn retire(runtime: &Arc<Runtime>, run: &JobRun) {
+    runtime.clear_active(&run.run_id);
+    if runtime.claim_finish(&run.run_id) {
+        finish(runtime, run).await;
+    }
 }
 
 /// Refresh this machine's record at a destination, off the pump's thread.
@@ -208,8 +320,7 @@ async fn handle(runtime: &Arc<Runtime>, event: EngineEvent) {
         }
 
         EngineEvent::RunFinished { run } => {
-            runtime.clear_active(&run.run_id);
-            finish(runtime, &run).await;
+            retire(runtime, &run).await;
             runtime.publish_status().await;
         }
 
@@ -280,12 +391,39 @@ async fn handle(runtime: &Arc<Runtime>, event: EngineEvent) {
         }
 
         EngineEvent::Log(event) => {
+            // The engine's own "finished" line stops here.
+            //
+            // The runner logs `job.finished` and *then* sends `RunFinished`,
+            // and this pump used to pass the first straight to every client
+            // before it had so much as looked at the second. For that moment —
+            // two adjacent sends apart, which is nothing at all until the
+            // thread doing the sending is descheduled between them — the
+            // daemon had announced that a run was over while its own `status`
+            // still listed it under `active_runs`. A client that reacted to
+            // the announcement by asking was told the backup was still
+            // running. The end-to-end test does exactly that, and it is the
+            // assertion 0.11.1's release run failed on: hold the two sends
+            // 50 ms apart and it fails every time, the same way.
+            //
+            // It was also the same fact twice: every run put two
+            // `job.finished` lines in the activity log, this terse one and the
+            // fuller one `finish` writes, and the window refetched its history
+            // for each.
+            //
+            // Nothing is lost by dropping it. `finish` says everything it said
+            // and more, and says it when it has become true.
+            if event.kind == JOB_FINISHED {
+                return;
+            }
             runtime.record_event(*event);
         }
     }
 }
 
 /// The activity line and the notification a finished run deserves.
+///
+/// Called through [`retire`], never directly: a run's ending can reach the
+/// daemon twice after a lag, and it is announced once.
 async fn finish(runtime: &Arc<Runtime>, run: &JobRun) {
     let failed: Vec<&superbackup_core::state::DestinationRun> =
         run.destinations.iter().filter(|d| d.status == RunStatus::Failed).collect();
@@ -317,11 +455,33 @@ async fn finish(runtime: &Arc<Runtime>, run: &JobRun) {
         },
         _ => format!("\"{}\" ended as {}.", run.job_name, run.status.title()),
     };
+
+    // Settled first, announced second.
+    //
+    // The run itself is already in `PersistedState` — the engine records it as
+    // it finishes (`engine::runner`), against the same shared state this
+    // daemon holds. What was missing is getting it to disk: `save_state` ran
+    // only at shutdown, so a crash, a power cut or a kill lost every run since
+    // the daemon started, and `state.json` sat with an empty history while the
+    // daemon had a full one in memory.
+    //
+    // Both of these used to come *after* the line below was published, and the
+    // window answers that line by refetching its destinations. Its request and
+    // this function's disk write then raced — one round trip against a file
+    // being written — and a request that won was answered with a destination
+    // that had just taken a backup and did not yet say so: no
+    // `last_verified_at`, and so still "has not been verified" on screen until
+    // something else refetched it. The line now means what a reader takes it
+    // to mean.
+    super::save_state(runtime).await;
+    mark_destinations_verified(runtime, run).await;
+
     runtime.record_event(
-        Event::new(severity, "job.finished", message)
+        Event::new(severity, JOB_FINISHED, message)
             .with_job(run.job_id)
             .with_run(run.run_id)
-            .with_field("status", run.status.title()),
+            .with_field("status", run.status.title())
+            .with_field("seconds", run.duration_seconds().unwrap_or_default()),
     );
 
     // Recovery is news even when success notifications are off, so the dedupe
@@ -379,16 +539,6 @@ async fn finish(runtime: &Arc<Runtime>, run: &JobRun) {
     if let Some(notification) = notification {
         notify(runtime, notification).await;
     }
-
-    // The run itself is already in `PersistedState` — the engine records it as
-    // it finishes (`engine::runner`), against the same shared state this
-    // daemon holds. What was missing is getting it to disk: `save_state` ran
-    // only at shutdown, so a crash, a power cut or a kill lost every run since
-    // the daemon started, and `state.json` sat with an empty history while the
-    // daemon had a full one in memory.
-    super::save_state(runtime).await;
-
-    mark_destinations_verified(runtime, run).await;
 }
 
 /// A destination that a backup just wrote to is reachable, and saying so is the
