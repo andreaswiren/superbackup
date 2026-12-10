@@ -170,6 +170,20 @@ pub enum Command {
     #[command(subcommand)]
     Cred(CredCommand),
 
+    // -- Containers and WSL -------------------------------------------------
+    /// Docker containers on this machine: what is there, and starting or
+    /// stopping one.
+    ///
+    /// Everything here but `start`, `stop` and `restart` only reads. Nothing
+    /// here removes anything, and there is no way to name more than one
+    /// container at a time.
+    #[command(subcommand, visible_alias = "container")]
+    Containers(ContainersCommand),
+
+    /// WSL distributions on this machine. Read-only.
+    #[command(subcommand)]
+    Wsl(WslCommand),
+
     // -- Data -------------------------------------------------------------
     /// List snapshots taken by a job.
     Snapshots(SnapshotsArgs),
@@ -1152,6 +1166,180 @@ pub struct GuiArgs {
     /// Show this job, with `--screen activity` or `--screen jobs`.
     #[arg(long, value_name = "ID")]
     pub job: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Containers and WSL
+// ---------------------------------------------------------------------------
+
+/// Which engine a `containers` command talks to.
+#[derive(Debug, Args, Clone, Default)]
+pub struct EngineArg {
+    /// The Docker engine to ask, by context name or address, as `containers
+    /// engines` lists them. Default: the one the `docker` command would use.
+    #[arg(long, value_name = "ENGINE")]
+    pub engine: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ContainersCommand {
+    /// List the Docker engines found on this machine and whether each
+    /// answers.
+    Engines,
+
+    /// List containers, running or not.
+    #[command(visible_alias = "ls")]
+    List(ContainersListArgs),
+
+    /// List Compose projects, worked out from the containers' labels.
+    Projects(EngineArg),
+
+    /// Show one container.
+    ///
+    /// Environment variables are shown by name and labels by key. Their
+    /// values are never read out of the engine.
+    Inspect(ContainerIdArgs),
+
+    /// List volumes.
+    Volumes(EngineArg),
+
+    /// List images.
+    Images(EngineArg),
+
+    /// List networks.
+    Networks(EngineArg),
+
+    /// Show how much disk volumes and images use.
+    ///
+    /// Measuring walks every volume and can take a while on a large engine,
+    /// so it runs in the background: the first call starts it and says so.
+    Sizes(ContainersSizesArgs),
+
+    /// Start one container.
+    Start(ContainerIdArgs),
+
+    /// Stop one container.
+    ///
+    /// The container is asked to stop and given time to: as long as
+    /// `--grace` says, else as long as the container itself asks for, else
+    /// ten seconds. After that the engine kills it.
+    Stop(ContainerStopArgs),
+
+    /// Restart one container.
+    Restart(ContainerStopArgs),
+
+    /// Print the end of one container's log.
+    ///
+    /// A bounded tail, not a live view: there is no `--follow`. Anything in
+    /// it that looks like a credential is masked before it is printed.
+    Logs(ContainerLogsArgs),
+
+    /// Print the command that opens a shell inside one running container.
+    ///
+    /// Prints it; does not run it. One argument per line, to be run as it
+    /// stands with no shell in between; `--json` gives the same list as
+    /// `argv`.
+    Terminal(ContainerIdArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ContainersListArgs {
+    #[command(flatten)]
+    pub engine: EngineArg,
+
+    /// Only containers that are running.
+    #[arg(long)]
+    pub running: bool,
+
+    /// Only containers of this Compose project.
+    #[arg(long, value_name = "NAME")]
+    pub project: Option<String>,
+}
+
+/// One container, by id.
+#[derive(Debug, Args)]
+pub struct ContainerIdArgs {
+    /// The container's id, as `containers list` prints it: 12 to 64 hex
+    /// digits. Not a name, and never more than one.
+    #[arg(value_name = "ID")]
+    pub id: String,
+
+    #[command(flatten)]
+    pub engine: EngineArg,
+}
+
+#[derive(Debug, Args)]
+pub struct ContainerStopArgs {
+    /// The container's id, as `containers list` prints it: 12 to 64 hex
+    /// digits. Not a name, and never more than one.
+    #[arg(value_name = "ID")]
+    pub id: String,
+
+    #[command(flatten)]
+    pub engine: EngineArg,
+
+    /// Seconds to give it to stop before the engine kills it. At most 60.
+    #[arg(long, value_name = "SECONDS")]
+    pub grace: Option<u32>,
+}
+
+#[derive(Debug, Args)]
+pub struct ContainerLogsArgs {
+    /// The container's id, as `containers list` prints it: 12 to 64 hex
+    /// digits. Not a name, and never more than one.
+    #[arg(value_name = "ID")]
+    pub id: String,
+
+    #[command(flatten)]
+    pub engine: EngineArg,
+
+    /// How many lines from the end. At most 2000.
+    #[arg(long, short = 'n', value_name = "LINES", default_value_t = 200)]
+    pub tail: u32,
+
+    /// Prefix each line with the time the engine recorded for it.
+    #[arg(long, short = 't')]
+    pub timestamps: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ContainersSizesArgs {
+    #[command(flatten)]
+    pub engine: EngineArg,
+
+    /// Measure again instead of showing the last measurement.
+    #[arg(long)]
+    pub refresh: bool,
+
+    /// Wait for the measurement to finish instead of returning at once.
+    #[arg(long)]
+    pub wait: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WslCommand {
+    /// List the WSL distributions this account can see.
+    ///
+    /// Runs `wsl --list --verbose` and `wsl --version`, and nothing else.
+    #[command(visible_alias = "ls")]
+    List,
+
+    /// Print the command that opens a shell in one distribution.
+    ///
+    /// Prints it; does not run it. One argument per line; `--json` gives the
+    /// same list as `argv`.
+    Terminal(WslTerminalArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct WslTerminalArgs {
+    /// The distribution's name, as `wsl list` prints it.
+    #[arg(value_name = "NAME")]
+    pub name: String,
+
+    /// Open the shell as this user instead of the distribution's default.
+    #[arg(long, value_name = "USER")]
+    pub user: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]

@@ -637,12 +637,16 @@ impl Containers {
                 EngineStatus::Ok => {
                     let mut c = check(&id, &title, CheckStatus::Pass);
                     c.detail = Some(format!(
-                        "{} {}, API {}, at {}{}.",
+                        "{} {}, API {}, at {}{}.{}",
                         engine.product_label,
                         engine.version.as_deref().unwrap_or("of an unknown version"),
                         engine.api_version.as_deref().unwrap_or("?"),
                         engine.endpoint,
-                        if engine.current { " (the one `docker` uses)" } else { "" }
+                        if engine.current { " (the one `docker` uses)" } else { "" },
+                        match &engine.same_as {
+                            Some(other) => format!(" The same engine as the one at {other}."),
+                            None => String::new(),
+                        }
                     ));
                     c
                 }
@@ -855,13 +859,18 @@ async fn within<T>(
     }
 }
 
-async fn probe(
-    endpoint: Endpoint,
-) -> std::result::Result<(EngineVersion, ApiVersion), EngineError> {
+/// What an engine said about itself: its version, the API version it is
+/// spoken to in, and its own identifier — empty when it gave none.
+type Probed = (EngineVersion, ApiVersion, String);
+
+async fn probe(endpoint: Endpoint) -> std::result::Result<Probed, EngineError> {
     within(PROBE_TIMEOUT, async {
         let client = Client::connect(endpoint).await?;
         let version = client.version().await?;
-        Ok((version, client.api_version()))
+        // Only to recognise one engine at two addresses. An engine that will
+        // not say is simply never recognised as another.
+        let id = client.info().await.map(|info| info.id).unwrap_or_default();
+        Ok((version, client.api_version(), id))
     })
     .await
 }
@@ -881,15 +890,32 @@ async fn probe_all(discovery: &Discovery) -> Vec<EngineSummary> {
             probes.spawn(async move { (index, probe(endpoint).await) });
         }
     }
+    let mut ids: Vec<String> = vec![String::new(); summaries.len()];
     while let Some(joined) = probes.join_next().await {
         let Ok((index, result)) = joined else {
             continue;
         };
         if let Some(summary) = summaries.get_mut(index).and_then(Option::take) {
             summaries[index] = Some(match result {
-                Ok((version, api)) => summary.answered(&version, api),
+                Ok((version, api, id)) => {
+                    ids[index] = id;
+                    summary.answered(&version, api)
+                }
                 Err(e) => summary.failed(&e),
             });
+        }
+    }
+    // One engine, found at two addresses: the later entry points at the
+    // earlier, which is the one with the better name.
+    for index in 1..summaries.len() {
+        if ids[index].is_empty() {
+            continue;
+        }
+        let first = (0..index).find(|earlier| ids[*earlier] == ids[index]);
+        let same_as =
+            first.and_then(|earlier| summaries[earlier].as_ref()).map(|s| s.endpoint.clone());
+        if let Some(summary) = summaries[index].as_mut() {
+            summary.same_as = same_as;
         }
     }
     summaries.into_iter().flatten().collect()
@@ -1216,13 +1242,15 @@ impl DaemonHandler {
         let reply = self.runtime.containers.act(engine, id, verb, timeout_secs).await?;
         if reply.changed {
             let short = &reply.id[..reply.id.len().min(12)];
+            // A name is whatever the engine says it is, and this line is
+            // kept: it goes in as text of a sane length and nothing else.
+            let name: String = reply.name.chars().filter(|c| !c.is_control()).take(80).collect();
             let what = match reply.state.as_str() {
                 "removed" => format!(
-                    "Container {} ({short}) was stopped, and its engine removed it, as it was \
-                     created to be.",
-                    reply.name
+                    "Container {name} ({short}) was stopped, and its engine removed it, as it \
+                     was created to be."
                 ),
-                _ => format!("Container {} ({short}) was {}.", reply.name, verb_past(verb)),
+                _ => format!("Container {name} ({short}) was {}.", verb_past(verb)),
             };
             self.runtime.record_event(Event::info(
                 match verb {

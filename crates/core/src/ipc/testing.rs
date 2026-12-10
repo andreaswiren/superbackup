@@ -1469,6 +1469,7 @@ impl Handler for MockHandler {
                     api_version: Some("1.47".into()),
                     os: Some("linux".into()),
                     arch: Some("amd64".into()),
+                    same_as: None,
                 },
                 EngineSummary {
                     endpoint: "unix:///run/user/1000/podman/podman.sock".into(),
@@ -1485,6 +1486,7 @@ impl Handler for MockHandler {
                     api_version: None,
                     os: None,
                     arch: None,
+                    same_as: None,
                 },
             ],
             notes: Vec::new(),

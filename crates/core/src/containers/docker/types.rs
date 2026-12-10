@@ -536,6 +536,12 @@ pub struct EnginePlatform {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct EngineInfo {
+    /// The engine's own identifier for itself. The same at every address
+    /// one engine listens on, which is what it is read for: Docker Desktop,
+    /// Rancher Desktop and Kiri all answer on a pipe of their own *and* on
+    /// the one called `docker_engine`.
+    #[serde(rename = "ID", deserialize_with = "nullable")]
+    pub id: String,
     /// `none` on a rootless engine without a cgroup to freeze.
     #[serde(rename = "CgroupDriver", deserialize_with = "nullable")]
     pub cgroup_driver: String,

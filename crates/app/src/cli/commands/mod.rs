@@ -1,5 +1,6 @@
 //! One module per group of commands, and the dispatcher that reaches them.
 
+pub mod containers;
 pub mod credentials;
 pub mod data;
 pub mod doctor;
@@ -42,6 +43,8 @@ pub fn dispatch(ctx: &mut Ctx, command: Command) -> CliResult<Outcome> {
         Command::Project(sub) => objects::project(ctx, sub),
         Command::Git(sub) => objects::git(ctx, sub),
         Command::Cred(sub) => credentials::cred(ctx, sub),
+        Command::Containers(sub) => containers::containers(ctx, sub),
+        Command::Wsl(sub) => containers::wsl(ctx, sub),
 
         Command::Snapshots(args) => data::snapshots(ctx, args),
         Command::Restore(args) => data::restore(ctx, args),

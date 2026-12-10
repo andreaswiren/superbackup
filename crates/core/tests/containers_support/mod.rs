@@ -183,6 +183,8 @@ pub struct State {
     pub no_events: bool,
     /// The API version announced by `/_ping`.
     pub api_version: String,
+    /// What `/info` gives as the engine's own identifier.
+    pub engine_id: String,
 }
 
 struct Shared {
@@ -282,6 +284,8 @@ impl FakeDocker {
                 df_delay: Duration::ZERO,
                 no_events: false,
                 api_version: "1.47".into(),
+                // Its own, so that two fake engines are two engines.
+                engine_id: format!("FAKE:{port}"),
             }),
             events,
         });
@@ -570,6 +574,10 @@ fn answer(shared: &Arc<Shared>, method: &str, path: &str, query: &str) -> Answer
                 "Arch": "amd64",
                 "Platform": {"Name": "Fake Engine"}
             }),
+        ),
+        ("GET", ["info"]) => Answer::json(
+            200,
+            &json!({"ID": state.engine_id, "CgroupDriver": "cgroupfs", "OSType": "linux"}),
         ),
         ("GET", ["containers", "json"]) => {
             let all = query_value(query, "all").is_some_and(|v| v == "1" || v == "true");

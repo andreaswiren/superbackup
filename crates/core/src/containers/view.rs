@@ -127,6 +127,15 @@ pub struct EngineSummary {
     pub os: Option<String>,
     #[serde(default)]
     pub arch: Option<String>,
+    /// The `endpoint` of an earlier entry in the same list that is this
+    /// same engine, reached at another address — when the engine itself says
+    /// so, by answering with the same identifier at both.
+    ///
+    /// An engine that serves both its own pipe and the well-known one is
+    /// found twice. Both entries are true and both work; a list for people
+    /// should show the one without this set.
+    #[serde(default)]
+    pub same_as: Option<String>,
 }
 
 impl EngineSummary {
@@ -157,6 +166,7 @@ impl EngineSummary {
             api_version: None,
             os: None,
             arch: None,
+            same_as: None,
         }
     }
 
@@ -536,10 +546,47 @@ fn command_line(raw: &Value) -> String {
 /// second half fall off the end.
 fn display_command(command: &str) -> String {
     let one_line: String = command.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-    let scrubbed = crate::redact::scrub(one_line.trim());
+    let masked = mask_flag_values(one_line.trim());
+    let scrubbed = crate::redact::scrub(&masked);
     let mut out: String = scrubbed.chars().take(COMMAND_DISPLAY_CHARS).collect();
     if scrubbed.chars().count() > COMMAND_DISPLAY_CHARS {
         out.push('…');
+    }
+    out
+}
+
+/// Mask the word after a flag whose name says it takes a secret.
+///
+/// The redaction pass knows `--password=hunter2`, `PASSWORD=hunter2` and the
+/// shapes of tokens. It does not know `redis-server --requirepass hunter2`,
+/// where the secret is a word of its own — and that is how the two commonest
+/// database images are given theirs. A flag is a word beginning with `-`;
+/// its name is judged the way a variable's is, by [`name_looks_secret`],
+/// plus `pass` for `--requirepass` and its relations. A word that is itself
+/// a flag is not a value, so `--no-auth --port 80` is left alone.
+///
+/// Generous on purpose: `--key-file /run/keys/tls` loses its path, which
+/// costs a reader nothing they needed.
+fn mask_flag_values(command: &str) -> String {
+    let mut out = String::with_capacity(command.len());
+    let mut secret_follows = false;
+    for word in command.split(' ') {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        // Runs of spaces are kept as they were.
+        if word.is_empty() {
+            continue;
+        }
+        let is_flag = word.starts_with('-');
+        if secret_follows && !is_flag {
+            out.push_str("[redacted]");
+        } else {
+            out.push_str(word);
+        }
+        secret_follows = is_flag
+            && !word.contains('=')
+            && (name_looks_secret(word) || word.to_ascii_lowercase().contains("pass"));
     }
     out
 }
@@ -1262,6 +1309,30 @@ mod tests {
         assert!(shown.ends_with('…'));
         // A newline in a command would otherwise be a second line in a table.
         assert_eq!(display_command("sh -c\n'echo hi'"), "sh -c 'echo hi'");
+    }
+
+    #[test]
+    fn a_secret_given_as_the_word_after_a_flag_is_masked_too() {
+        for (command, secret) in [
+            ("redis-server --requirepass hunter2-is-here --appendonly yes", "hunter2-is-here"),
+            ("mysqld --password hunter2-is-here", "hunter2-is-here"),
+            ("serve --api-token   abcdef123456 --port 80", "abcdef123456"),
+            ("serve --auth-secret=abcdef123456", "abcdef123456"),
+            ("minio server --secret-key abcdef123456 /data", "abcdef123456"),
+        ] {
+            let shown = display_command(command);
+            assert!(!shown.contains(secret), "{command:?} was shown as {shown:?}");
+        }
+        // What is not a secret is left to be read.
+        let shown = display_command("redis-server --requirepass hunter2 --appendonly yes");
+        assert!(shown.starts_with("redis-server --requirepass "), "{shown}");
+        assert!(shown.ends_with("--appendonly yes"), "{shown}");
+        assert_eq!(display_command("nginx -g 'daemon off;'"), "nginx -g 'daemon off;'");
+        assert_eq!(display_command("postgres -p 5433"), "postgres -p 5433");
+        // A flag that is the last word has nothing after it to mask, and one
+        // followed by another flag was given no value.
+        assert_eq!(display_command("serve --password"), "serve --password");
+        assert_eq!(display_command("serve --no-auth --port 80"), "serve --no-auth --port 80");
     }
 
     fn summary(json: serde_json::Value) -> ContainerSummary {

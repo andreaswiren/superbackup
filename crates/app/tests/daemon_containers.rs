@@ -1058,3 +1058,568 @@ async fn distributions_are_listed_by_reading_and_only_by_reading() {
     assert_eq!(wsl.availability, WslAvailability::NotWindows);
     assert!(wsl.distros.is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_engine_found_at_two_addresses_is_said_to_be_one() {
+    // Docker Desktop, Rancher Desktop and Kiri each answer on a pipe of their
+    // own and on the well-known one. Two listeners that give the same
+    // identifier are, as far as anybody outside can tell, that.
+    let by_context = FakeDocker::start().await;
+    let well_known = FakeDocker::start().await;
+    let another = FakeDocker::start().await;
+    by_context.state(|s| s.engine_id = "ABCD:1234".into());
+    well_known.state(|s| s.engine_id = "ABCD:1234".into());
+    let host = FakeHost::empty();
+    host.set(|m| {
+        m.candidates = vec![
+            candidate("mine", Source::CurrentContext, Some("mine"), &by_context.endpoint),
+            candidate("Docker", Source::WellKnown, None, &well_known.endpoint),
+            candidate("Other", Source::WellKnown, None, &another.endpoint),
+        ];
+    });
+    let (harness, client) = harness_on("ct-same", &host).await;
+
+    let engines = expect!(
+        Reply::ContainerEngines,
+        harness.call(&client, Request::ContainersEngines {}).await
+    );
+    let same: Vec<Option<&str>> = engines.engines.iter().map(|e| e.same_as.as_deref()).collect();
+    let first = by_context.url();
+    assert_eq!(same, vec![None, Some(first.as_str()), None]);
+    assert!(engines.engines.iter().all(|e| e.status == EngineStatus::Ok));
+
+    let doctor =
+        expect!(Reply::Doctor, harness.call(&client, Request::Doctor { fix: false }).await);
+    let second = check_named(&doctor.checks, "containers.engine.2");
+    assert!(second.detail.as_deref().unwrap_or_default().contains("The same engine"), "{second:?}");
+    let third = check_named(&doctor.checks, "containers.engine.3");
+    assert!(!third.detail.as_deref().unwrap_or_default().contains("The same engine"));
+}
+
+// ---------------------------------------------------------------------------
+// The real machine
+// ---------------------------------------------------------------------------
+
+/// Containers and WSL through a real daemon, against the **real** engine and
+/// the real `wsl.exe` on this machine.
+///
+/// **Every test here is `#[ignore]`d.** `cargo test` does not run them, CI
+/// has no engine to run them against, and nothing else in the suite needs
+/// one: the rest of this file covers the same ground against a pretend
+/// engine. These exist to answer what a pretend one cannot — does a real
+/// engine's inspect document parse, does a real stop come back within the
+/// time the daemon allows, does the real event stream produce a "changed".
+///
+/// Run them on purpose:
+///
+/// ```text
+/// cargo test -p superbackup --test daemon_containers -- --ignored --test-threads=1 --nocapture on_the_real_machine
+/// ```
+///
+/// # What these tests may touch
+///
+/// The daemon under test has a private home, as in every other daemon test;
+/// it never sees the real configuration or vault. Of the machine it is shown
+/// exactly two things, both read-only: where Docker engines are (the
+/// environment and `~/.docker`, as the `docker` command reads them), and what
+/// `wsl.exe --list --verbose` and `wsl.exe --version` print. The registry is
+/// not read.
+///
+/// On the engine:
+///
+/// - **Nothing that was already there is started, stopped, restarted,
+///   paused, renamed, removed or written to.** Existing containers, volumes,
+///   images and networks are listed and inspected, and one running
+///   container's log tail is read. The lifecycle test records the state of
+///   every other container before and after and fails if any differs.
+/// - The one container the lifecycle test acts on is one it created: named
+///   `sbtest-<random>-…`, labelled `superbackup.test=1`, from the `alpine`
+///   image, with no network. It is removed afterwards by the id the engine
+///   returned when it was created, by a request that first reads the label
+///   back from the engine. Nothing is removed by a pattern or a prune.
+/// - No image is pulled. If `alpine` is not on the engine the lifecycle test
+///   stops and says so.
+mod on_the_real_machine {
+    use super::*;
+
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::json;
+    use superbackup_core::containers::docker::{Client, Discovery, Endpoint, EngineError};
+    use superbackup_core::containers::host::{
+        run_read_only, Account, Host, Pending, SystemHost, WslOutput,
+    };
+    use superbackup_core::containers::view::{name_looks_secret, EngineStatus, WslAvailability};
+    use superbackup_core::containers::wsl::{RegisteredDistro, WslCommand};
+    use superbackup_core::ipc::protocol::{ContainerVerb, Reply, Request};
+    use superbackup_core::ipc::Topic;
+
+    const TEST_LABEL: &str = "superbackup.test";
+    const IMAGE: &str = "alpine";
+
+    /// The real machine, as far as these tests let the daemon see it: where the
+    /// engines are, and the two read-only `wsl.exe` commands. No registry.
+    #[derive(Debug)]
+    struct RealMachine {
+        /// When set, the only engine there is — `SUPERBACKUP_TEST_DOCKER_HOST`.
+        only: Option<Endpoint>,
+        ran: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl RealMachine {
+        fn new() -> Arc<RealMachine> {
+            let only = std::env::var("SUPERBACKUP_TEST_DOCKER_HOST").ok().map(|address| {
+                Endpoint::parse(&address).expect("SUPERBACKUP_TEST_DOCKER_HOST parses")
+            });
+            Arc::new(RealMachine { only, ran: Mutex::new(Vec::new()) })
+        }
+    }
+
+    impl Host for RealMachine {
+        fn discover(&self) -> Discovery {
+            let mut found = SystemHost::new(false).discover();
+            if let Some(only) = &self.only {
+                found.candidates.retain(|c| c.endpoint.as_ref().is_ok_and(|e| e == only));
+            }
+            found
+        }
+
+        fn docker_cli(&self) -> bool {
+            true
+        }
+
+        fn account(&self) -> Account {
+            Account::User
+        }
+
+        fn has_wsl(&self) -> bool {
+            cfg!(windows)
+        }
+
+        fn run_wsl<'a>(
+            &'a self,
+            command: &'a WslCommand,
+        ) -> Pending<'a, std::io::Result<WslOutput>> {
+            Box::pin(async move {
+                self.ran.lock().expect("the record").push(command.args_lossy());
+                // Refuses anything that is not read-only before starting it.
+                run_read_only(command).await
+            })
+        }
+
+        fn registered_distros(&self) -> Vec<RegisteredDistro> {
+            Vec::new()
+        }
+
+        fn disk_size(&self, _distro: &RegisteredDistro) -> Option<u64> {
+            None
+        }
+    }
+
+    /// The first engine that answers, and a client of our own to it.
+    async fn the_engine(machine: &RealMachine) -> (String, Client) {
+        let found = machine.discover();
+        let mut tried = Vec::new();
+        for (candidate, endpoint) in found.usable() {
+            match Client::connect(endpoint.clone()).await {
+                Ok(client) => return (endpoint.url(), client),
+                Err(e) => tried.push(format!("{} ({endpoint}): {e}", candidate.label)),
+            }
+        }
+        panic!("no container engine answered. Tried: {tried:#?}");
+    }
+
+    /// `id -> state` of every container but `except`.
+    async fn everything_else(client: &Client, except: &str) -> BTreeMap<String, String> {
+        client
+            .containers(true)
+            .await
+            .expect("list containers")
+            .into_iter()
+            .filter(|c| c.id != except)
+            .map(|c| (c.id.clone(), c.state.to_ascii_lowercase()))
+            .collect()
+    }
+
+    // ---------------------------------------------------------------------------
+
+    /// Looks, and touches nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "needs a real container engine; see this file's notes"]
+    async fn the_real_engine_is_listed_and_nothing_on_it_is_touched() {
+        let machine = RealMachine::new();
+        let (url, direct) = the_engine(&machine).await;
+        let before = everything_else(&direct, "").await;
+
+        let harness = Harness::start("ct-real-list", |_config, _home| {}).await;
+        harness.runtime.containers.install_host(machine.clone());
+        let client = harness.client().await;
+        let engine = Some(url.clone());
+
+        let engines = expect!(
+            Reply::ContainerEngines,
+            harness.call(&client, Request::ContainersEngines {}).await
+        );
+        for e in &engines.engines {
+            println!(
+                "engine {:<16} {:<16} {:?} {} api {} at {}{}{}",
+                e.label,
+                e.product_label,
+                e.status,
+                e.version.as_deref().unwrap_or("-"),
+                e.api_version.as_deref().unwrap_or("-"),
+                e.endpoint,
+                if e.current { " (current)" } else { "" },
+                e.same_as
+                    .as_ref()
+                    .map(|other| format!(" (the same engine as {other})"))
+                    .unwrap_or_default()
+            );
+        }
+        assert!(engines.engines.iter().any(|e| e.endpoint == url && e.status == EngineStatus::Ok));
+
+        let list = expect!(
+            Reply::Containers,
+            harness.call(&client, Request::ContainersList { engine: engine.clone() }).await
+        );
+        println!(
+            "{} containers, {} compose projects{}",
+            list.containers.len(),
+            list.projects.len(),
+            if list.truncated { " (truncated)" } else { "" }
+        );
+        assert_eq!(list.containers.len(), before.len(), "the list is every container");
+
+        // Every container can be inspected, and nothing an engine holds as the
+        // value of a secret-looking variable is in what comes back.
+        let mut values_checked = 0usize;
+        for row in &list.containers {
+            let reply = harness
+                .call(
+                    &client,
+                    Request::ContainersInspect { engine: engine.clone(), id: row.id.clone() },
+                )
+                .await;
+            let rendered = format!("{reply:?}");
+            let detail = expect!(Reply::Container, reply);
+            assert_eq!(detail.container.id, row.id);
+
+            let raw = direct.inspect_container(&row.id).await.expect("inspect directly");
+            let env = raw
+                .raw
+                .pointer("/Config/Env")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            assert!(detail.container.env.len() <= env.len(), "a name for each variable, at most");
+            for entry in env.iter().filter_map(|v| v.as_str()) {
+                let Some((name, value)) = entry.split_once('=') else { continue };
+                if name_looks_secret(name) && value.len() >= 8 {
+                    values_checked += 1;
+                    assert!(
+                        !rendered.contains(value),
+                        "the value of {name} on {} crossed the socket",
+                        row.name
+                    );
+                }
+            }
+        }
+        println!(
+            "{values_checked} secret-looking environment values were looked for and not found"
+        );
+
+        for request in [
+            Request::ContainersVolumes { engine: engine.clone() },
+            Request::ContainersImages { engine: engine.clone() },
+            Request::ContainersNetworks { engine: engine.clone() },
+        ] {
+            let name = request.command();
+            let reply = harness.call(&client, request).await;
+            let count = match &reply {
+                Reply::ContainerVolumes(r) => r.volumes.len(),
+                Reply::ContainerImages(r) => r.images.len(),
+                Reply::ContainerNetworks(r) => r.networks.len(),
+                other => panic!("unexpected {other:?}"),
+            };
+            println!("{name}: {count}");
+        }
+
+        // One running container's log tail, read and not kept.
+        if let Some(running) = list.containers.iter().find(|c| c.state == "running") {
+            let logs = expect!(
+                Reply::ContainerLogs,
+                harness
+                    .call(
+                        &client,
+                        Request::ContainersLogs {
+                            engine: engine.clone(),
+                            id: running.id.clone(),
+                            tail: Some(5),
+                            timestamps: Some(true),
+                        },
+                    )
+                    .await
+            );
+            assert!(logs.lines.len() <= 5);
+            println!("read {} log lines of one running container", logs.lines.len());
+        }
+
+        let doctor =
+            expect!(Reply::Doctor, harness.call(&client, Request::Doctor { fix: false }).await);
+        for check in doctor.checks.iter().filter(|c| c.id.starts_with("containers.")) {
+            println!(
+                "doctor {:<24} {:?} {}",
+                check.id,
+                check.status,
+                check.detail.as_deref().unwrap_or("")
+            );
+        }
+
+        assert_eq!(everything_else(&direct, "").await, before, "nothing changed state");
+    }
+
+    /// Start, stop and restart — of a container this test made, and of nothing
+    /// else.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "needs a real container engine; see this file's notes"]
+    async fn a_throwaway_container_is_started_stopped_and_restarted() {
+        let machine = RealMachine::new();
+        let (url, direct) = the_engine(&machine).await;
+        // Never pull: if the image is not here, there is no test.
+        if let Err(e) = direct.inspect_image(IMAGE).await {
+            panic!(
+                "this test uses the `{IMAGE}` image and does not pull it. It is not on this engine \
+                 ({e}). Pull it yourself if you want to run this."
+            );
+        }
+        let name = format!("sbtest-{}-life", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        println!("the one container this test creates and acts on is {name}");
+        let body = json!({
+            "Image": IMAGE,
+            "Cmd": ["sh", "-c", "echo sbtest-says-hello; exec sleep 300"],
+            "Labels": { TEST_LABEL: "1" },
+            "NetworkDisabled": true,
+            "HostConfig": { "NetworkMode": "none", "RestartPolicy": { "Name": "no" } },
+        });
+        let id = direct.create_container(Some(&name), &body).await.expect("create the container");
+
+        let outcome = exercise(&machine, &url, &direct, &id, &name).await;
+
+        // Clean up first, by the id the engine gave, after reading its label
+        // back; then say how it went.
+        match direct.remove_labelled_container(&id, TEST_LABEL, "1").await {
+            Ok(()) | Err(EngineError::NotFound { .. }) => {}
+            Err(e) => panic!("could not remove {name} ({id}): {e}"),
+        }
+        assert!(
+            matches!(direct.inspect_container(&id).await, Err(EngineError::NotFound { .. })),
+            "{name} is gone"
+        );
+        if let Err(why) = outcome {
+            panic!("{why}");
+        }
+    }
+
+    async fn exercise(
+        machine: &Arc<RealMachine>,
+        url: &str,
+        direct: &Client,
+        id: &str,
+        name: &str,
+    ) -> Result<(), String> {
+        let before = everything_else(direct, id).await;
+
+        let harness = Harness::start("ct-real-life", |_config, _home| {}).await;
+        harness.runtime.containers.install_host(machine.clone());
+        let client = harness.client().await;
+        let engine = Some(url.to_string());
+        let mut watching = client
+            .subscribe(vec![Topic::Containers])
+            .await
+            .map_err(|e| format!("subscribe: {e}"))?;
+        // Give the watcher a moment to be following the engine before anything
+        // happens on it.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        let ask = |request: Request| async {
+            let what = request.command();
+            client.request(request).await.map_err(|e| format!("`{what}`: {e}"))
+        };
+        let action = |reply: Reply| match reply {
+            Reply::ContainerAction(done) => Ok(done),
+            other => Err(format!("expected an action reply, got {other:?}")),
+        };
+
+        let started = action(
+            ask(Request::ContainersStart { engine: engine.clone(), id: id.to_string() }).await?,
+        )?;
+        if !(started.changed && started.state == "running" && started.id == id) {
+            return Err(format!("start: {started:?}"));
+        }
+        if started.name != name || started.action != ContainerVerb::Start {
+            return Err(format!("start named the wrong thing: {started:?}"));
+        }
+        // An engine that listens at two addresses is found twice and announces
+        // twice, once as each; the one that was asked is among them.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match next_change(&mut watching, left).await {
+                Some(engine) if engine == url => break,
+                Some(_) => {}
+                None => return Err("starting it was not announced on the containers topic".into()),
+            }
+        }
+        let again = action(
+            ask(Request::ContainersStart { engine: engine.clone(), id: id.to_string() }).await?,
+        )?;
+        if again.changed {
+            return Err(format!("starting a running container changed something: {again:?}"));
+        }
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let logs = ask(Request::ContainersLogs {
+            engine: engine.clone(),
+            id: id.to_string(),
+            tail: Some(10),
+            timestamps: Some(true),
+        })
+        .await?;
+        let Reply::ContainerLogs(logs) = logs else { return Err("not a log reply".into()) };
+        if !logs.lines.iter().any(|l| l.text == "sbtest-says-hello" && l.time.is_some()) {
+            return Err(format!("the log tail did not have the line it printed: {:?}", logs.lines));
+        }
+
+        let shell =
+            ask(Request::ContainersTerminal { engine: engine.clone(), id: id.to_string() }).await?;
+        let Reply::Terminal(shell) = shell else { return Err("not a terminal reply".into()) };
+        println!("terminal: {:?}", shell.argv);
+        if shell.argv.first().map(String::as_str) != Some("docker")
+            || !shell.argv.iter().any(|a| a == id)
+        {
+            return Err(format!(
+                "the terminal command does not name the container: {:?}",
+                shell.argv
+            ));
+        }
+
+        // `sleep` as process 1 ignores the polite signal, so each of these waits
+        // out its one second and is then killed — the slow path, on purpose.
+        let restarted = action(
+            ask(Request::ContainersRestart {
+                engine: engine.clone(),
+                id: id[..12].to_string(),
+                timeout_secs: Some(1),
+            })
+            .await?,
+        )?;
+        if !(restarted.changed && restarted.state == "running" && restarted.id == id) {
+            return Err(format!("restart: {restarted:?}"));
+        }
+        let stopped = action(
+            ask(Request::ContainersStop {
+                engine: engine.clone(),
+                id: id.to_string(),
+                timeout_secs: Some(1),
+            })
+            .await?,
+        )?;
+        if !(stopped.changed && stopped.state == "exited") {
+            return Err(format!("stop: {stopped:?}"));
+        }
+        let again = action(
+            ask(Request::ContainersStop {
+                engine: engine.clone(),
+                id: id.to_string(),
+                timeout_secs: Some(1),
+            })
+            .await?,
+        )?;
+        if again.changed {
+            return Err(format!("stopping a stopped container changed something: {again:?}"));
+        }
+
+        // By name it is refused, and so is the terminal now that it is stopped.
+        for refused in [
+            Request::ContainersStart { engine: engine.clone(), id: name.to_string() },
+            Request::ContainersTerminal { engine: engine.clone(), id: id.to_string() },
+        ] {
+            let what = refused.command();
+            if client.request(refused).await.is_ok() {
+                return Err(format!("`{what}` should have been refused"));
+            }
+        }
+
+        let events = std::fs::read_to_string(harness.paths.event_log()).unwrap_or_default();
+        for kind in ["containers.started", "containers.restarted", "containers.stopped"] {
+            if !events.contains(kind) {
+                return Err(format!("the activity log has no {kind}"));
+            }
+        }
+
+        let after = everything_else(direct, id).await;
+        if after != before {
+            return Err(format!(
+                "another container changed state while this ran.\nbefore: {before:#?}\nafter: {after:#?}"
+            ));
+        }
+        println!("{} other containers were looked at before and after: none changed", before.len());
+        Ok(())
+    }
+
+    /// The real `wsl.exe`, asked the two things it may be asked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "runs the real wsl.exe (read-only); see this file's notes"]
+    async fn real_wsl_is_listed_by_reading() {
+        let machine = RealMachine::new();
+        let harness = Harness::start("ct-real-wsl", |_config, _home| {}).await;
+        harness.runtime.containers.install_host(machine.clone());
+        let client = harness.client().await;
+
+        let wsl = expect!(Reply::WslDistros, harness.call(&client, Request::WslList {}).await);
+        println!(
+            "wsl: {:?}, version {:?}, kernel {:?}, {:?}",
+            wsl.availability, wsl.version, wsl.kernel, wsl.reason
+        );
+        for d in &wsl.distros {
+            println!(
+                "  {}{:<28} {:?} wsl{} {:?} {}",
+                if d.default { "* " } else { "  " },
+                d.name,
+                d.state,
+                d.version.map(|v| v.to_string()).unwrap_or_default(),
+                d.kind,
+                d.managed_by.as_deref().unwrap_or("")
+            );
+        }
+        if cfg!(windows) {
+            assert!(matches!(
+                wsl.availability,
+                WslAvailability::Ok | WslAvailability::NotInstalled
+            ));
+        } else {
+            assert_eq!(wsl.availability, WslAvailability::NotWindows);
+        }
+
+        let doctor =
+            expect!(Reply::Doctor, harness.call(&client, Request::Doctor { fix: false }).await);
+        for check in doctor.checks.iter().filter(|c| c.id.starts_with("wsl.")) {
+            println!(
+                "doctor {:<12} {:?} {}",
+                check.id,
+                check.status,
+                check.detail.as_deref().unwrap_or("")
+            );
+        }
+
+        let ran = machine.ran.lock().expect("the record").clone();
+        for args in &ran {
+            assert!(
+                args == &["--list", "--verbose"] || args == &["--version"],
+                "ran `wsl.exe {}`",
+                args.join(" ")
+            );
+        }
+    }
+}
