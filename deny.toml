@@ -24,10 +24,20 @@ yanked = "deny"
 # decoration. If you add one, say what the exposure actually is, why it is
 # acceptable *for this program*, and what would change the answer.
 #
-# All of these arrive through the Linux GUI stack (eframe -> winit/accesskit ->
-# GTK3 and AT-SPI). None is reachable on Windows, the priority platform, and
-# none is reachable at all in `superbackup daemon --no-tray` or in the service
-# host, which is the configuration that runs unattended.
+# Where each one is matters, so it is said here and again at the entry.
+#
+# Most arrive through the Linux desktop stack: eframe -> winit/accesskit ->
+# AT-SPI for the window, and D-Bus for the keyring and for notifications. Those
+# are not compiled into the Windows or macOS binaries at all, and what comes in
+# through the window is also unreachable in `superbackup daemon --no-tray` and
+# in the service host, which is the configuration that runs unattended.
+#
+# Three are in every build on every platform. `rustybuzz` and `ttf-parser` only
+# ever see SVG files checked into this repository. `chrono` is the other, and
+# it is the one exception on this list that the whole program rests on, so it
+# is last and has the longest argument. This paragraph used to say that nothing
+# here was reachable on Windows. With chrono on the list that is no longer
+# true, and it was already loose about the two font crates.
 ignore = [
     # --- Vulnerabilities -----------------------------------------------------
     # quick-xml 0.30: two denial-of-service issues (quadratic attribute
@@ -67,18 +77,51 @@ ignore = [
     { id = "RUSTSEC-2026-0195", reason = "quick-xml DoS; same reachability as above" },
 
     # --- Unmaintained --------------------------------------------------------
-    # gtk-rs GTK3 bindings. The entire Linux tray and file-dialog ecosystem
-    # (tray-icon, rfd) sits on these; GTK3 bindings were retired upstream in
-    # favour of GTK4, which that ecosystem has not moved to. Unmaintained is not
-    # the same as vulnerable, and there is no alternative that keeps a working
-    # Linux tray.
-    { id = "RUSTSEC-2024-0412", reason = "gdk: unmaintained GTK3 binding; required by the Linux tray, no GTK4 alternative in tray-icon" },
-    { id = "RUSTSEC-2024-0413", reason = "atk: as above" },
-    { id = "RUSTSEC-2024-0415", reason = "gtk: as above" },
-    { id = "RUSTSEC-2024-0416", reason = "atk-sys: as above" },
-    { id = "RUSTSEC-2024-0418", reason = "gdk-sys: as above" },
-    { id = "RUSTSEC-2024-0419", reason = "gdkwayland/gtk-sys: as above" },
-    { id = "RUSTSEC-2024-0420", reason = "gdkx11: as above" },
+    # Seven entries for the gtk-rs GTK3 bindings stood here (RUSTSEC-2024-0412,
+    # -0413, -0415, -0416, -0418, -0419, -0420). RustSec withdrew all seven on
+    # 2026-08-14: the gtk3-rs repository was unarchived and development picked
+    # up again. Since then they excused nothing, and cargo-deny said so with a
+    # warning apiece that nobody read. An exception that no longer excepts
+    # anything is how a list like this teaches people to skim it. If the
+    # advisories come back the build fails, which is the right way to find out.
+
+    # zvariant, zbus_names, zvariant_derive: not abandoned so much as absorbed.
+    # zbus 6.0 folded all three into the `zbus` crate itself — its `wire` and
+    # `names` modules and its own derives — and the standalone crates get no
+    # further releases (z-galaxy/zbus#2043; the advisories followed on
+    # 2026-10-16). They are about the crate names, and list no patched version
+    # because the fix is a different crate.
+    #
+    # Linux only; none of them is in the Windows or macOS dependency graph. Two
+    # generations of each are in the tree: one under zbus 4 (the keyring's
+    # Secret Service client, and accesskit's AT-SPI bridge) and one under
+    # zbus 5 (notify-rust). What they encode and decode is D-Bus traffic on the
+    # user's own session and accessibility buses: the Secret Service, the
+    # notification daemon, a screen reader. Something that can put hostile
+    # messages on those buses is already running as the user, and can read
+    # their files without our help. No vulnerability is known in any of the
+    # six; `zvariant_derive` is a proc-macro and is not in the binary at all.
+    #
+    # Unlike the window's share of this list, the keyring and notifications
+    # are used without a tray, so these may be reached in `daemon --no-tray`.
+    #
+    # Getting off them means every dependent of zbus here moving to zbus 6,
+    # and until all of them have the old names stay in the tree whatever is
+    # done about any one. notify-rust 4.19 has moved; taking it also takes a
+    # new major of the Windows toast backend (tauri-winrt-notification 0.8),
+    # and the priority platform's alerts are not something to change in a
+    # patch release for an informational advisory about Linux. keyring 3 -> 4
+    # and the accesskit inside eframe 0.31 are major upgrades of their own.
+    #
+    # What would change the answer: a vulnerability advisory against zvariant
+    # or against zbus 4 or 5 — it would arrive under its own ID and fail the
+    # build, since these three entries excuse nothing else — or superbackup
+    # ever speaking D-Bus to anything but the session's own buses. Review by
+    # 2027-02-08. notify-rust 4.19 belongs in the next minor release, which
+    # retires the zbus 5 generation; the zbus 4 one waits on keyring and egui.
+    { id = "RUSTSEC-2026-0370", reason = "zvariant: merged into zbus 6, no further standalone releases; Linux session D-Bus only, no known vulnerability; review by 2027-02-08" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names: as above" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive: as above, and a proc-macro, so build-time only" },
 
     # Build-time only; neither ships in the binary.
     { id = "RUSTSEC-2024-0370", reason = "proc-macro-error: build-time macro helper, not present at runtime" },
@@ -88,6 +131,57 @@ ignore = [
     # SVG assets, checked into this repository — never user-supplied.
     { id = "RUSTSEC-2026-0192", reason = "rustybuzz: unmaintained; only shapes text in our own bundled SVG assets" },
     { id = "RUSTSEC-2026-0206", reason = "ttf-parser: unmaintained; same reachability as rustybuzz" },
+
+    # chrono: declared unmaintained on 2026-09-14. Its maintainer said in
+    # January that he meant to wind it down ("Soft-deprecating chrono and
+    # chrono-tz", chronotope/chrono#1768): the API is dated, revising it would
+    # be a great deal of work, and there is now an alternative he is
+    # comfortable recommending, `jiff`. On 2026-12-01 he said he will not
+    # pursue a continuation himself. The advisory names no fork and no
+    # successor, only alternatives. 0.4.45 is the newest release there is.
+    #
+    # Unlike everything above, this one is everywhere: every platform, and the
+    # daemon and the service host as much as the window. Every timestamp in the
+    # configuration, the state file and the vault header is a
+    # `chrono::DateTime<Utc>`. Schedules are evaluated in local time through it
+    # (croner 3 takes a chrono time zone). Every time shown to a person is
+    # formatted by it. And it reads timestamps this program did not write:
+    # RFC 3339 strings in kopia's JSON, in release metadata from GitHub, and in
+    # the header of a vault fetched from a remote, which is parsed before the
+    # vault has been authenticated.
+    #
+    # So what is being accepted is not a vulnerability; there is none. The only
+    # other advisory chrono has ever had, RUSTSEC-2020-0159, was fixed in
+    # 0.4.20, and being declared unmaintained does not make 0.4.45 any less
+    # correct than it was in August. What is being accepted is the next one: a
+    # parser bug, or an operating system changing how it reports local time,
+    # would have nobody upstream to fix it, in the crate that decides when a
+    # backup runs.
+    #
+    # It is accepted for now because the alternative is worse in a patch
+    # release. chrono's types are in the serialised form of every file this
+    # program writes and in more than a hundred of its source files. Replacing
+    # it is a migration that needs its own tests for every on-disk format, not
+    # a dependency bump, and doing that in a hurry to turn a CI job green is
+    # how a backup tool comes to misread its own schedule.
+    #
+    # The way out is `jiff`, which the advisory and chrono's maintainer both
+    # name. croner is no longer in the way: 4.0 made chrono optional and 5.x
+    # evaluates against `jiff::ZonedDateTime`. We are on 3.0.1, so the two move
+    # together. `time`, the advisory's other suggestion, is already in the tree
+    # but croner does not speak it.
+    #
+    # `[bans]` below says nothing here should be pulling in an abandoned time
+    # library. As of this advisory something is, and that sentence is why this
+    # entry has a date on it instead of being left open.
+    #
+    # What would change the answer, at once: any vulnerability advisory against
+    # chrono — it would arrive under its own ID and fail the build, since this
+    # entry excuses RUSTSEC-2026-0543 and nothing else — or a schedule firing
+    # at the wrong local time for a reason that traces to chrono and not to us.
+    # Review by 2027-02-08. The migration belongs in the next minor release,
+    # not at that review.
+    { id = "RUSTSEC-2026-0543", reason = "chrono: unmaintained, no known vulnerability; every timestamp and local-time schedule goes through it; migrate to jiff with croner 5 in a minor release; review by 2027-02-08" },
 ]
 
 [licenses]
