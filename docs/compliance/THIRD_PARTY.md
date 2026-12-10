@@ -127,21 +127,30 @@ than a cargo dependency, and is documented under *Assets*.
 ### Advisory exceptions
 
 `cargo deny check advisories` fails the build on a known vulnerability or an
-unmaintained crate. Thirteen advisories are currently accepted, each with a
+unmaintained crate. Ten advisories are currently accepted, each with a
 written justification and a stated condition that would revoke it. They are
 listed in full in [`deny.toml`](../../deny.toml); the summary:
 
 | What | Why accepted |
 |---|---|
 | `quick-xml` 0.30 — two DoS advisories | Reached only through Linux accessibility (`accesskit_unix` → `atspi` → `zbus_xml`). The XML is D-Bus introspection data from the session's own accessibility bus, not untrusted input. quick-xml 0.31 is a semver break that `zbus_xml` 4 does not accept, so there is no upgrade path. |
-| gtk-rs GTK3 bindings (7 crates) — unmaintained | The whole Linux tray and file-dialog ecosystem sits on GTK3 bindings, which upstream retired in favour of GTK4 that `tray-icon` has not adopted. Unmaintained is not vulnerable, and no alternative keeps a working Linux tray. |
+| `zvariant`, `zbus_names`, `zvariant_derive` — unmaintained | Merged into `zbus` 6.0 and no longer released as separate crates. Linux only: they carry D-Bus traffic on the user's own session and accessibility buses, for the keyring, notifications and accessibility. No vulnerability is known. Leaving them means `notify-rust`, `keyring` and `eframe` all moving to zbus 6. Review by 2027-02-08. |
 | `proc-macro-error`, `paste` — unmaintained | Build-time macro helpers. Neither is present in the shipped binary. |
 | `rustybuzz`, `ttf-parser` — unmaintained | Text shaping via `resvg`, used only to rasterise tray icons from SVG assets checked into this repository. Never processes user-supplied input. |
+| `chrono` — unmaintained | Declared unmaintained in September 2026; its maintainer recommends `jiff`. No vulnerability is known in 0.4.45. Every timestamp superbackup stores, every schedule it evaluates in local time and every time it shows goes through it, so replacing it is a migration for a minor release and not a patch. Review by 2027-02-08. |
 
-Two properties of this list are deliberate. **None of these is reachable on
-Windows**, the priority platform — they are all in the Linux GUI stack. And
-**none is reachable at all** in `superbackup daemon --no-tray` or in the service
-host, which is the configuration that runs unattended and unsupervised.
+The seven gtk-rs GTK3 advisories that used to be on this list are gone because
+RustSec withdrew them in August 2026, when that project resumed development.
+
+This section used to say that nothing on the list was reachable on Windows.
+That stopped being true with `chrono`, which is in every build on every
+platform and in the unattended daemon as much as in the window, and it was
+already loose about `rustybuzz` and `ttf-parser`, which are in every build and
+see only our own SVG files. What remains true: everything that arrives through
+the Linux desktop stack is absent from the Windows and macOS binaries, and what
+arrives through the window is unreachable in `superbackup daemon --no-tray` and
+in the service host, which is the configuration that runs unattended and
+unsupervised.
 
 The exposure that would change these answers is stated in `deny.toml` next to
 each entry. The one worth repeating: if superbackup ever parses XML that came

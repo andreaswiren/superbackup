@@ -14,7 +14,81 @@ rather than mangling it.
 
 Nothing yet.
 
-## [0.11.1] - 2026-09-26
+## [0.11.1] - 2026-12-10
+
+### Security
+
+None of this is known to have been used against anybody, and most of it could
+not have been. It is here because the audit that runs on every change had been
+failing on all of it, and a release should say what it was built knowing.
+
+- **A server could stop superbackup with a JSON response.** serde_json had a
+  way round its own nesting limit (RUSTSEC-2026-0650): a crafted document
+  overflowed the stack, which ends the process instead of returning an error.
+  superbackup reads JSON from GitHub when it looks for releases, from a forge
+  when it inspects a repository and from the host of a shared configuration, so
+  any of those — or whatever answers in their place — could have stopped the
+  daemon, and a stopped daemon runs no backups. Nothing could be read or
+  changed this way. Updated to 1.0.157, which also closes two holes this
+  program does not reach (RUSTSEC-2026-0649, -0659).
+
+- **rustls 0.23.48 and rustls-webpki 0.103.17, for five advisories of which
+  two applied.** Somebody on the network path could answer one connection
+  attempt and so make later connections to the same server use the classical
+  key exchange instead of the post-quantum hybrid one (RUSTSEC-2026-0349).
+  Nothing becomes readable today; traffic recorded now would have X25519 alone
+  between it and a future quantum computer. And certificate chains through a
+  set of emSign intermediates whose private keys have become public were not
+  refused (RUSTSEC-2026-0382), which matters on Linux, where this library is
+  what decides whether a server is who it says; Windows and macOS ask the
+  operating system. The other three need things this build does not have: a
+  session store that logs its contents (-0346), Encrypted Client Hello
+  (-0347), Brotli certificate compression (-0348).
+
+- **The Ed25519 library, for a bug the released builds never contained.**
+  curve25519-dalek's AVX-512 code could compute a wrong answer
+  (RUSTSEC-2026-0620). In the version superbackup used, that code is compiled
+  only by a nightly compiler, and every release has been built with a stable
+  one. It is updated anyway — ed25519-dalek 3 on curve25519-dalek 5.1 —
+  because "not compiled in" is an argument that has to be re-made at every
+  build, and an upgrade does not. A vault's signer fingerprint and its
+  signatures are unchanged: both are now pinned to the test vectors in
+  RFC 8032, and the same test passed before the upgrade and after it. Nothing
+  needs re-pinning.
+
+- **The zip library, by four major versions, for seven advisories it could
+  not have been reached through.** All of them are about the library unpacking
+  an archive to disk — symbolic links that point outside the destination,
+  setuid bits, AES entries, three legacy compression methods.
+  superbackup reads one named executable out of a release archive into memory
+  and writes it itself, and never asks the library to extract anything.
+  Updated to 9.9.0 so that this stops being a thing that has to be argued.
+
+- **tokio 1.53.3 and url 2.5.9.** An unsound constructor in tokio's Unix file
+  descriptor support (RUSTSEC-2026-0386) and a stack overflow when asking a
+  deeply nested `blob:` URL for its origin (RUSTSEC-2026-0592). Nothing in
+  superbackup's own code calls either.
+
+- **Six dependencies at versions their authors had withdrawn.** serde and its
+  two companion crates at 1.0.229, pin-project-lite 0.2.17, async-executor
+  1.14.0 and clipboard-win 5.4.1 had each been yanked from crates.io. They are
+  at the releases that replaced them.
+
+- **One dependency fewer.** `humantime` was declared unmaintained and was used
+  for one thing: saying how much older a remote's copy of the vault is, in the
+  message that refuses a rollback. That is a few lines of our own now, and reads
+  `3 days 4 hours` where it used to read `3days 4h 12m 7s 123ms 456us 789ns`.
+
+- **Four unmaintained crates that are still here, on purpose.** `chrono` was
+  declared unmaintained in September. Every timestamp superbackup stores and
+  every schedule it evaluates goes through it, no vulnerability is known in
+  it, and replacing it is a migration for a minor release — to `jiff`, which
+  its own maintainer recommends — and not something to do in a patch. The
+  other three, `zvariant`, `zbus_names` and `zvariant_derive`, are Linux only,
+  carry D-Bus messages for the keyring, notifications and accessibility, and
+  were merged into `zbus` 6 and not abandoned. The full argument for each is
+  in `deny.toml`, with what would change the answer and a review date of
+  2027-02-08.
 
 ### Fixed
 
