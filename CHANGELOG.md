@@ -61,6 +61,54 @@ Nothing yet.
   the one that existed before and works as it did. A Google account you have
   already set up is offered first, and choosing it skips the setup entirely.
 
+- **Themes, and a page to choose them.** Settings has an Appearance page
+  with ten built-in themes — seven dark, from Graphite to a high-contrast
+  one, and three light — and eight accent colours to put on any of them, and
+  it can follow the system's light or dark setting with a theme for each. A
+  theme is twelve colours; everything else the window paints with — hover and
+  pressed states, borders, the colours of success and failure — is worked out
+  from those twelve, so a theme cannot leave a button unreadable. You can
+  make your own in the theme editor, starting from any built-in one, and
+  export or import a theme as a small JSON file. The choice is read before
+  the first frame, so the lock screen already wears it. Until you choose,
+  the window follows the old light/dark setting as before.
+
+- **A terminal inside the window.** `` Ctrl+` `` or the Terminal button in
+  the status bar folds a terminal up from the bottom: PowerShell, Windows
+  PowerShell, Command Prompt and each WSL distribution on Windows, your
+  own shell on Linux and macOS. Tabs, up to four panes side by side or
+  stacked (`Ctrl+Shift+D`, `Ctrl+Shift+E`), find (`Ctrl+Shift+F`), text size
+  (`Ctrl+=`, `Ctrl+-`, `Ctrl+0`), and a maximise that gives it the whole
+  window. Hiding the dock never ends a shell; closing a pane always does,
+  and stops everything it started.
+
+- **Administrator terminals on Windows.** A new tab can be opened as
+  administrator. Windows asks, as it does for anything elevated, and what
+  it starts is a second copy of superbackup that runs exactly one shell and
+  talks only to the window that asked for it. The pane is marked for as
+  long as it lives, and the program never inserts text into it — only what
+  you type or paste goes in. No real elevation prompt has been
+  raised by the tests, which cannot press Yes: the first one is yours.
+
+### Changed
+
+- **The window is redrawn.** One dark shell with the content as a panel
+  floating in it, in place of the blue-accented layout, and the same on the
+  lock screen and in setup. The colours are the theme's.
+
+- **The icons are Lucide.** They used to be drawings made to look like
+  Lucide's; now they are Lucide's own, and its licence (ISC) ships with the
+  program and is listed in the third-party notices.
+
+### Fixed
+
+- **The Linux packages.** 0.11.1 was published without its `.deb` and
+  `.rpm`: the package description pointed at the desktop file and icons by
+  a path that only resolved from a different folder than the one the tool
+  looks in, the step was allowed to fail, and it did. The paths are right
+  and every change is now checked by building both packages and looking
+  inside them for the program, its desktop entry and its icons.
+
 ### Notes
 
 - Kopia lists its Google Drive backend as not actively maintained. It works
@@ -69,6 +117,12 @@ Nothing yet.
   account with this build: the sign-in, the folder and the Kopia hand-over are
   tested against a stand-in for Google, and the first real sign-in is the
   owner's.
+
+- The core of container and WSL backup is in the source tree — an engine
+  client, the plan for stopping and copying, the journal that restarts
+  whatever a crash left stopped — and is tested, but nothing in the window
+  or the command line reaches it yet. It is not a feature of this version
+  until something does.
 
 ## [0.11.1] - 2026-12-10
 
