@@ -125,6 +125,20 @@ Nothing yet.
   its list against the history and the scheduler before telling anybody
   anything. This was found by reading the code, not reported from use.
 
+- **A hook with a quotation mark in it failed on Windows.** A before or
+  after command that named its program by a quoted path — the usual way to
+  write `"C:\Program Files\App\stop.exe" --now` — was handed to `cmd` with
+  its quotation marks rewritten in a form `cmd` does not read, and ended
+  with "is not recognized as an internal or external command". Commands are
+  now passed exactly as written.
+
+- **Stopping a hook stops what the hook started.** A hook that ran past its
+  time limit, or was stopped with the run, had only its shell killed; the
+  program the shell was waiting for ran on to its own end, unseen, and could
+  still be running when the job next started. The whole tree is stopped now,
+  on Windows, Linux and macOS. A hook that finishes by itself still leaves
+  running whatever it meant to leave running.
+
 ### Notes
 
 - Kopia lists its Google Drive backend as not actively maintained. It works

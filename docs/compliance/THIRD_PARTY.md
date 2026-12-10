@@ -176,6 +176,7 @@ being acceptable that day.
 | `globset`, `walkdir` | MIT / Unlicense | Exclusion matching, tree walking |
 | `portable-pty` | MIT | Pseudo-terminals for the terminal dock: ConPTY on Windows, `openpty` elsewhere |
 | `vt100` | MIT | The terminal emulator: turns what a shell writes into a grid of cells. Parses untrusted bytes, and is why `vte` is in the tree |
+| `libc` | MIT / Apache-2.0 | Unix only: one call, `killpg`, so that stopping a hook stops what the hook started. Was already in the tree through most of it |
 
 ---
 

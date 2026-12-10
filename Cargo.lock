@@ -5400,6 +5400,7 @@ dependencies = [
  "hyper-util",
  "interprocess",
  "keyring",
+ "libc",
  "notify",
  "notify-rust",
  "portable-pty",
