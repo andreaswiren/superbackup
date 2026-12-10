@@ -78,6 +78,9 @@ pub struct ContainerSummary {
     /// a distribution can be traced back to its files.
     #[serde(rename = "KiriWslDistro", deserialize_with = "nullable")]
     pub engine_distro: Option<String>,
+    /// The networks it is attached to. Only the names are read.
+    #[serde(rename = "NetworkSettings", deserialize_with = "nullable")]
+    pub network_settings: NetworkSettings,
 }
 
 impl ContainerSummary {
@@ -422,6 +425,9 @@ pub struct Network {
     pub labels: BTreeMap<String, String>,
     #[serde(rename = "IPAM", deserialize_with = "nullable")]
     pub ipam: Ipam,
+    /// `local` on a single engine; `swarm` or `global` on a cluster.
+    #[serde(rename = "Scope", deserialize_with = "nullable")]
+    pub scope: String,
 }
 
 impl Network {

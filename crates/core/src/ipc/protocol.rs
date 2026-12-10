@@ -135,6 +135,10 @@
 //! well-behaved client can stay inside them rather than discovering them by
 //! being hung up on.
 
+use crate::containers::view::{
+    ContainerDetail, ContainerRow, DistroRow, EngineSummary, ImageRow, LogLine, NetworkRow,
+    ProjectRow, SizesView, VolumeRow, WslAvailability, WslCapabilityView,
+};
 use crate::error::{Error, ErrorCode, Result};
 use crate::model::{
     BandwidthSettings, Destination, EncryptionSettings, Job, SecretRef, Settings, StorageProvider,
@@ -409,12 +413,33 @@ pub enum Topic {
     /// (a run starts or ends, the vault locks, pause toggles). Low volume, and
     /// enough on its own to drive a tray icon.
     Status,
+    /// A container engine's listing is no longer what it was: an event of
+    /// kind [`CONTAINERS_CHANGED`]. See [`StreamItem::containers_changed`]
+    /// for its shape and [`StreamItem::changed_engine`] for reading it.
+    ///
+    /// **Only delivered when asked for by name.** It is not in
+    /// [`Topic::all`], and an empty topic list does not include it. The other
+    /// topics report things the daemon is doing anyway; this one makes it do
+    /// something — hold a connection open to every container engine it can
+    /// find, for as long as anybody is subscribed. A tray that asked for
+    /// "everything" should not cause that, and a daemon nobody is watching
+    /// containers through should not be talking to an engine at all.
+    Containers,
 }
 
 impl Topic {
-    /// Every topic, for `subscribe` callers that want the firehose.
+    /// What a `subscribe` with no topics gets: everything the daemon produces
+    /// of its own accord.
+    ///
+    /// Not [`Topic::Containers`], which costs something to produce and is
+    /// therefore opt-in; see there.
     pub fn all() -> Vec<Topic> {
         vec![Topic::Events, Topic::Progress, Topic::Status]
+    }
+
+    /// Every topic there is, including the ones that must be asked for.
+    pub fn every() -> Vec<Topic> {
+        vec![Topic::Events, Topic::Progress, Topic::Status, Topic::Containers]
     }
 }
 
@@ -662,7 +687,60 @@ pub enum StreamItem {
     Lagged { missed: u64 },
 }
 
+/// The `kind` of the event that says a container engine's listing changed.
+///
+/// The design calls it `containers.changed { engine }`, and that is what it
+/// is on the wire: an event of this kind whose `fields.engine` is the
+/// engine's address.
+pub const CONTAINERS_CHANGED: &str = "containers.changed";
+
 impl StreamItem {
+    /// "Something was created, started, stopped, renamed or removed on this
+    /// engine — or the engine itself appeared or went away."
+    ///
+    /// It says *that*, not *what*: the reaction is to ask again
+    /// (`containers.list` and its siblings), which is the only way to be
+    /// right after a burst. The daemon coalesces, so `compose up` with thirty
+    /// services is one of these and not ninety. It carries nothing from the
+    /// engine but its address — no container name, no image, no label.
+    ///
+    /// # Why it is an event and not a variant of its own
+    ///
+    /// It travels as an [`Event`] of kind [`CONTAINERS_CHANGED`], with the
+    /// address in `fields.engine`, so that it is something every existing
+    /// client can already parse. Two things make it unlike other events, and
+    /// a client that shows an activity list has to know both:
+    ///
+    /// - **It is not in the activity log.** It is never written to
+    ///   `events.ndjson`, never in `status`'s recent events, and never
+    ///   delivered on the `events` topic. Its severity is `debug`.
+    /// - **It belongs to [`Topic::Containers`]**, which is opt-in. A
+    ///   subscription that did not ask for that topic never sees one.
+    ///
+    /// So: a client that subscribes to `containers` should pass every item
+    /// through [`StreamItem::changed_engine`] first and refresh its lists
+    /// when that answers, instead of appending the event to anything.
+    pub fn containers_changed(engine: &str) -> StreamItem {
+        let mut event = Event::new(
+            crate::state::Severity::Debug,
+            CONTAINERS_CHANGED,
+            format!("The containers on {engine} changed."),
+        );
+        event.fields.insert("engine".to_string(), serde_json::Value::String(engine.to_string()));
+        StreamItem::Event { event: Box::new(event) }
+    }
+
+    /// The engine whose listing changed, when this item is that
+    /// notification; `None` for everything else.
+    pub fn changed_engine(&self) -> Option<&str> {
+        match self {
+            StreamItem::Event { event } if event.kind == CONTAINERS_CHANGED => {
+                Some(event.fields.get("engine").and_then(|v| v.as_str()).unwrap_or_default())
+            }
+            _ => None,
+        }
+    }
+
     /// The topic this item belongs to, used to filter per subscription.
     ///
     /// [`StreamItem::Lagged`] deliberately has no topic of its own: it is
@@ -671,6 +749,10 @@ impl StreamItem {
     /// silently showing stale data.
     pub fn topic(&self) -> Option<Topic> {
         match self {
+            // Not an activity-log line, whatever it is carried in.
+            StreamItem::Event { event } if event.kind == CONTAINERS_CHANGED => {
+                Some(Topic::Containers)
+            }
             StreamItem::Event { .. } => Some(Topic::Events),
             StreamItem::Progress { .. } => Some(Topic::Progress),
             StreamItem::Status { .. } => Some(Topic::Status),
@@ -1566,6 +1648,196 @@ pub struct ServiceReply {
     pub applications_menu_path: Option<String>,
 }
 
+// ---------------------------------------------------------------------------
+// Containers and WSL
+// ---------------------------------------------------------------------------
+//
+// The rows inside these replies are defined in `crate::containers::view`,
+// which is the one place that decides what of an engine's own documents may
+// leave the daemon. Nothing here carries an environment value, a label
+// value, or more of a command line than a short redacted display string.
+
+/// Where Docker engines are, and which of them answer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContainerEnginesReply {
+    /// In the order the `docker` command itself would consider them; the one
+    /// marked `current` is the one it would use.
+    pub engines: Vec<EngineSummary>,
+    /// Anything odd found while looking: an unreadable context, a
+    /// `DOCKER_CONTEXT` that names nothing.
+    #[serde(default)]
+    pub notes: Vec<String>,
+    /// Whether the `docker` command is installed where the daemon can see
+    /// it. Listing does not need it; opening a terminal does.
+    pub docker_cli: bool,
+    /// The daemon runs as a service account, so it found engines without the
+    /// user's Docker contexts — an empty or short list here does **not** mean
+    /// the user has no engine.
+    #[serde(default)]
+    pub service_account: bool,
+}
+
+/// The containers on one engine, and the compose projects they form.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContainersReply {
+    /// The engine that was asked, as `containers.engines` names it.
+    pub engine: String,
+    pub containers: Vec<ContainerRow>,
+    #[serde(default)]
+    pub projects: Vec<ProjectRow>,
+    /// The list was cut to fit in one reply.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// One container, in as much detail as leaves the daemon.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContainerReply {
+    pub engine: String,
+    pub container: ContainerDetail,
+}
+
+/// The volumes on one engine.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContainerVolumesReply {
+    pub engine: String,
+    pub volumes: Vec<VolumeRow>,
+    /// When the sizes in the rows were measured; `None` when they have not
+    /// been. `containers.sizes` measures.
+    #[serde(default)]
+    pub sizes_measured_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// The images on one engine.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContainerImagesReply {
+    pub engine: String,
+    pub images: Vec<ImageRow>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// The networks on one engine.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContainerNetworksReply {
+    pub engine: String,
+    pub networks: Vec<NetworkRow>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// How much room an engine's volumes, images and containers take.
+///
+/// Measuring means the engine walks every volume, which takes from seconds
+/// to minutes. So this never waits for it: it returns what was last
+/// measured, starts a measurement when there is none (or one was asked
+/// for), and says so in `measuring`. Ask again to see it land.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContainerSizesReply {
+    pub engine: String,
+    /// A measurement is running now.
+    pub measuring: bool,
+    /// When `sizes` was measured.
+    #[serde(default)]
+    pub measured_at: Option<DateTime<Utc>>,
+    /// The last measurement, when there has been one.
+    #[serde(default)]
+    pub sizes: Option<SizesView>,
+    /// Why the last attempt to measure failed, when it did.
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// What was asked of a container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContainerVerb {
+    Start,
+    Stop,
+    Restart,
+}
+
+/// What became of a request to start, stop or restart one container.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContainerActionReply {
+    pub engine: String,
+    /// The container's full id.
+    pub id: String,
+    pub name: String,
+    pub action: ContainerVerb,
+    /// False when it was already so: starting a running container, or
+    /// stopping a stopped one, succeeds and changes nothing.
+    pub changed: bool,
+    /// Its state afterwards: `running`, `exited`, … — or `removed`, for a
+    /// container created with `--rm`, which the engine deletes when it stops.
+    pub state: String,
+}
+
+/// The end of one container's log.
+///
+/// A tail, not a stream: the newest lines, oldest first, at most
+/// [`MAX_LOG_TAIL`](crate::containers::view::MAX_LOG_TAIL) of them and at
+/// most half a megabyte. The text is what the container wrote, passed
+/// through the same redaction as everything else that leaves the daemon —
+/// so a line that looks like a credential assignment arrives masked, which
+/// `docker logs` would not do. It is never written to this application's own
+/// log or activity list.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContainerLogsReply {
+    pub engine: String,
+    pub id: String,
+    pub name: String,
+    pub lines: Vec<LogLine>,
+    /// Lines were dropped, or cut short, to fit.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// A command that, run in a terminal, is a shell inside a container or a
+/// distribution.
+///
+/// The daemon runs nothing: this is the argument list for whoever owns a
+/// terminal to run, **directly, with no shell in between**. `argv[0]` is the
+/// program.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalReply {
+    /// What to call the tab.
+    pub title: String,
+    pub argv: Vec<String>,
+    /// The folder to start in, when it matters. It does not, so far.
+    #[serde(default)]
+    pub cwd: Option<String>,
+}
+
+/// The WSL distributions the daemon's account can see.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WslDistrosReply {
+    /// Whether WSL could be asked at all. Anything but `ok` comes with an
+    /// empty list **that does not mean there are no distributions.**
+    pub availability: WslAvailability,
+    /// Why, when `availability` is not `ok`. A whole sentence.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// WSL's own version; `None` for the WSL that shipped inside Windows,
+    /// which has none to report.
+    #[serde(default)]
+    pub version: Option<String>,
+    /// The Linux kernel WSL runs.
+    #[serde(default)]
+    pub kernel: Option<String>,
+    /// What this WSL can be asked to do, when it is there.
+    #[serde(default)]
+    pub capabilities: Option<WslCapabilityView>,
+    #[serde(default)]
+    pub distros: Vec<DistroRow>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
 /// A subscription was opened. Stream items follow on the same `id` until the
 /// client sends `{"type":"cancel","id":N}` or closes the connection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1729,6 +2001,28 @@ replies! {
         "What applying the remote configuration would change."
     "service" Service(ServiceReply)
         "Service installation and autostart state."
+    "container_engines" ContainerEngines(ContainerEnginesReply)
+        "The Docker engines that were found, and which of them answer."
+    "containers" Containers(ContainersReply)
+        "The containers on one engine and the compose projects they form."
+    "container" Container(ContainerReply)
+        "One container: its state, ports, mounts and networks, the keys of its labels and the names of its environment variables."
+    "container_volumes" ContainerVolumes(ContainerVolumesReply)
+        "The volumes on one engine and which containers mount them."
+    "container_images" ContainerImages(ContainerImagesReply)
+        "The images on one engine and which containers were made from them."
+    "container_networks" ContainerNetworks(ContainerNetworksReply)
+        "The networks on one engine and which containers are attached to them."
+    "container_sizes" ContainerSizes(ContainerSizesReply)
+        "The last measurement of how much room an engine's volumes, images and containers take."
+    "container_action" ContainerAction(ContainerActionReply)
+        "What became of starting, stopping or restarting one container."
+    "container_logs" ContainerLogs(ContainerLogsReply)
+        "The end of one container's log."
+    "terminal" Terminal(TerminalReply)
+        "An argument list that, run in a terminal, is a shell inside a container or a distribution."
+    "wsl_distros" WslDistros(WslDistrosReply)
+        "The WSL distributions the daemon's account can see, and what this WSL can do."
     "subscribed" Subscribed(SubscribedReply)
         "A stream was opened on this request id."
 }
@@ -1792,6 +2086,33 @@ impl Reply {
             }
             Reply::Service(r) => scrub_opt(&mut r.detail),
             Reply::KeyCheck(r) => scrub_opt(&mut r.detail),
+            // The container replies are built from fields chosen one by one
+            // in `containers::view`, so what is scrubbed here is only what
+            // can still quote somebody else's text: an error's sentence, a
+            // command line's first words, and — the one that matters — the
+            // lines of a log, which are whatever the container printed.
+            Reply::ContainerEngines(r) => {
+                for engine in &mut r.engines {
+                    scrub_opt(&mut engine.reason);
+                    scrub_opt(&mut engine.description);
+                }
+                for note in &mut r.notes {
+                    scrub_in_place(note);
+                }
+            }
+            Reply::Containers(r) => {
+                for container in &mut r.containers {
+                    scrub_in_place(&mut container.command);
+                }
+            }
+            Reply::Container(r) => scrub_in_place(&mut r.container.command),
+            Reply::ContainerSizes(r) => scrub_opt(&mut r.error),
+            Reply::ContainerLogs(r) => {
+                for line in &mut r.lines {
+                    scrub_in_place(&mut line.text);
+                }
+            }
+            Reply::WslDistros(r) => scrub_opt(&mut r.reason),
             Reply::KopiaProbe(r) => {
                 // The invocations carry kopia's own bytes, already scrubbed
                 // where they were captured. Scrubbing again is free and
@@ -2903,6 +3224,133 @@ protocol! {
             params {
                 enabled: bool = "True to add the entry, false to remove it.",
             }
+
+        // ---------------------------------------------------------- containers
+        //
+        // Every one of these names its engine the same way: `engine` is an
+        // address, a context name or a label **out of `containers.engines`**,
+        // and is only ever matched against what the daemon found for itself.
+        // It is never an address to connect to. A daemon that connected to
+        // whatever pipe or port a client named would be a way of making it —
+        // possibly as SYSTEM — talk to something of the client's choosing.
+        "containers.engines" ContainersEngines => container_engines -> ContainerEngines(ContainerEnginesReply)
+            flags [elevated]
+            doc "Find Docker engines the way the `docker` command does - DOCKER_HOST, the current context, the other contexts, then the well-known addresses - and ask each whether it is there. Reads; changes nothing. An engine that is not running is listed as `not_running`, which is ordinary."
+            params {}
+
+        "containers.list" ContainersList => list_containers -> Containers(ContainersReply)
+            flags [elevated]
+            doc "Every container on one engine, running or not, and the compose projects they form. No environment values, no label values, and only the first words of each command line."
+            params {
+                engine: Option<String> = "Which engine: an `endpoint`, `context` or `label` from `containers.engines`. Omit for the one the `docker` command would use.",
+            }
+
+        "containers.inspect" ContainersInspect => inspect_container -> Container(ContainerReply)
+            flags [elevated]
+            doc "One container in detail: state, restart policy, ports, mounts, networks, the *keys* of its labels and the *names* of its environment variables. Never a value of either - a container's environment is where its passwords are."
+            params {
+                engine: Option<String> = "Which engine, as for `containers.list`.",
+                id: String = "The container's id: 12 to 64 hex digits, from `containers.list`. Not a name and not a pattern.",
+            }
+
+        "containers.volumes" ContainersVolumes => list_container_volumes -> ContainerVolumes(ContainerVolumesReply)
+            flags [elevated]
+            doc "The volumes on one engine and which containers mount them. Sizes are filled in from the last `containers.sizes` measurement, when there has been one."
+            params {
+                engine: Option<String> = "Which engine, as for `containers.list`.",
+            }
+
+        "containers.images" ContainersImages => list_container_images -> ContainerImages(ContainerImagesReply)
+            flags [elevated]
+            doc "The images on one engine, whether a registry could supply each again, and which containers were made from them."
+            params {
+                engine: Option<String> = "Which engine, as for `containers.list`.",
+            }
+
+        "containers.networks" ContainersNetworks => list_container_networks -> ContainerNetworks(ContainerNetworksReply)
+            flags [elevated]
+            doc "The networks on one engine and which containers are attached to them."
+            params {
+                engine: Option<String> = "Which engine, as for `containers.list`.",
+            }
+
+        "containers.sizes" ContainersSizes => container_sizes -> ContainerSizes(ContainerSizesReply)
+            flags [elevated]
+            doc "How much room an engine's volumes, images and containers take. The engine has to walk every volume to say, which can take minutes, so this returns at once with the last measurement and `measuring: true` while a new one runs; ask again to see it."
+            params {
+                engine: Option<String> = "Which engine, as for `containers.list`.",
+                refresh: Option<bool> = "Measure again even though there is a measurement already.",
+            }
+
+        // Start, stop and restart change the engine, not this application's
+        // configuration — but they are the first requests on this surface
+        // that can take something of the user's down, so they are `mutating`,
+        // and a client that only reads will not send them. They are
+        // `operational` because they are on the same footing as `job.run`
+        // and `job.stop`: operating what is there, with no way to read a
+        // backup, redirect one or reach a credential. They need no unlocked
+        // vault, because nothing in the vault is involved.
+        //
+        // Each names exactly one container by id. There is no "all", no
+        // pattern and no name: a name can be reused by a different container
+        // between the listing and the click, an id cannot.
+        "containers.start" ContainersStart => start_container -> ContainerAction(ContainerActionReply)
+            flags [mutating, operational, elevated]
+            doc "Start one container. Starting one that is already running succeeds with `changed: false`."
+            params {
+                engine: Option<String> = "Which engine, as for `containers.list`.",
+                id: String = "The container's id: 12 to 64 hex digits. Exactly one container; not a name and not a pattern.",
+            }
+
+        "containers.stop" ContainersStop => stop_container -> ContainerAction(ContainerActionReply)
+            flags [mutating, operational, elevated]
+            doc "Stop one container: ask it to exit, and kill it if it has not after the timeout. A container created with `--rm` is DELETED by its engine when it stops; `state` is then `removed`. Stopping one that is not running succeeds with `changed: false`."
+            params {
+                engine: Option<String> = "Which engine, as for `containers.list`.",
+                id: String = "The container's id: 12 to 64 hex digits. Exactly one container; not a name and not a pattern.",
+                timeout_secs: Option<u32> = "Seconds to wait before killing it. Omit for the container's own setting, or 10. At most 60.",
+            }
+
+        "containers.restart" ContainersRestart => restart_container -> ContainerAction(ContainerActionReply)
+            flags [mutating, operational, elevated]
+            doc "Stop one container and start it again, in one engine call."
+            params {
+                engine: Option<String> = "Which engine, as for `containers.list`.",
+                id: String = "The container's id: 12 to 64 hex digits. Exactly one container; not a name and not a pattern.",
+                timeout_secs: Option<u32> = "Seconds to wait for it to stop before killing it. Omit for the container's own setting, or 10. At most 60.",
+            }
+
+        "containers.logs" ContainersLogs => container_logs -> ContainerLogs(ContainerLogsReply)
+            flags [elevated]
+            doc "The end of one container's log: the newest lines, oldest first. A tail and not a stream - ask again for more. The text is the container's own, redacted like everything else that leaves the daemon, and is not written to superbackup's log."
+            params {
+                engine: Option<String> = "Which engine, as for `containers.list`.",
+                id: String = "The container's id: 12 to 64 hex digits.",
+                tail: Option<u32> = "How many lines, from the end. 200 when omitted; at most 2000.",
+                timestamps: Option<bool> = "Have the engine timestamp each line.",
+            }
+
+        "containers.terminal" ContainersTerminal => container_terminal -> Terminal(TerminalReply)
+            flags [elevated]
+            doc "The argument list that opens a shell in one running container: the `docker` command, `exec -it`, and a one-line script that picks bash when the image has it. Runs nothing - the caller's terminal does."
+            params {
+                engine: Option<String> = "Which engine, as for `containers.list`.",
+                id: String = "The container's id: 12 to 64 hex digits.",
+            }
+
+        // ----------------------------------------------------------------- wsl
+        "wsl.list" WslList => list_wsl -> WslDistros(WslDistrosReply)
+            flags [elevated]
+            doc "The WSL distributions the daemon's account can see, with WSL's version and what it can do. Reads only: `wsl --list --verbose`, `wsl --version` and the registry. A daemon running as a service account sees none of the user's distributions and says so in `availability`, rather than reporting an empty list."
+            params {}
+
+        "wsl.terminal" WslTerminal => wsl_terminal -> Terminal(TerminalReply)
+            flags []
+            doc "The argument list that opens a shell in one WSL distribution, in its home folder. Runs nothing - the caller's terminal does."
+            params {
+                name: String = "The distribution's name, from `wsl.list`.",
+                user: Option<String> = "The Linux user to be. Omit for the distribution's default.",
+            }
     }
 
     manual {
@@ -2915,7 +3363,7 @@ protocol! {
             flags [streaming]
             doc "Open a live stream of events, progress and status on this request id until cancelled."
             params {
-                topics: Vec<Topic> = "Which classes of item to receive. An empty list means every topic.",
+                topics: Vec<Topic> = "Which classes of item to receive. An empty list means `events`, `progress` and `status`; `containers` has to be asked for by name.",
             }
     }
 }
@@ -2975,6 +3423,15 @@ pub fn schema_with_limits(limits: &Limits) -> Schema {
             TopicSpec {
                 name: "status".to_string(),
                 summary: "A full status snapshot whenever the aggregate picture changes."
+                    .to_string(),
+            },
+            TopicSpec {
+                name: "containers".to_string(),
+                summary: "A container engine's listing changed; ask it again. Arrives as \
+                          an event of kind `containers.changed` with the engine's address in \
+                          `fields.engine`, and is not an activity-log line. Opt-in: not part \
+                          of an empty topic list, and the daemon only watches engines while \
+                          somebody is subscribed."
                     .to_string(),
             },
         ],
