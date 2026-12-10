@@ -17,8 +17,9 @@ use egui::{Align, Context, Layout, Rect, Sense, Stroke, Vec2};
 use uuid::Uuid;
 
 use superbackup_core::ipc::protocol::{ConflictPolicy, Reply, Request, SecretString};
-use superbackup_core::model::{Job, Theme};
+use superbackup_core::model::Job;
 
+use super::appearance;
 use super::copy;
 use super::daemon::{self, Bridge, Daemon, Incoming, Intent};
 use super::data::{Action, Data, Gate};
@@ -95,10 +96,18 @@ pub struct App {
     /// whether `--home` was on the command line. Empty for a test window,
     /// which must never start a background process.
     pub launch: Vec<String>,
+    /// How the window looks: the mode, the two chosen themes, the accent,
+    /// the custom themes, and the palette derived from them.
+    ///
+    /// This is the window's own, read from `appearance.json` before the first
+    /// frame rather than received from the daemon — see
+    /// [`appearance`](super::appearance) for why. A window that was not told
+    /// its paths (a test, the screenshot harness) has one that reads and
+    /// writes nothing.
+    pub look: appearance::Look,
     tokens: Tokens,
     style_installed: bool,
     system_dark: bool,
-    last_theme: Option<(Theme, bool)>,
     /// When the unlock in flight stops being worth waiting for.
     ///
     /// See [`App::settle_unlock`]. `None` means no unlock is outstanding.
@@ -131,6 +140,11 @@ impl App {
         if !superbackup_core::config::is_initialised(&paths) {
             self.begin_onboarding();
         }
+        // Read here, synchronously, and not when the daemon first answers:
+        // the first frame is drawn before any reply can arrive, onboarding
+        // and the lock screen are drawn with no reply at all, and a window
+        // that paints one frame in the wrong theme has flashed.
+        self.look = appearance::Look::open(&paths);
         self.paths = Some(paths);
         self
     }
@@ -142,7 +156,9 @@ impl App {
         // effect when the next pass begins, and the named weight families are
         // referenced by the type scale from the very first widget.
         ctx.set_fonts(theme::fonts());
-        let tokens = Tokens::for_theme(Theme::System, ctx.style().visuals.dark_mode);
+        let system_dark = ctx.style().visuals.dark_mode;
+        let mut look = appearance::Look::unsaved();
+        let tokens = look.refresh(system_dark).unwrap_or(look.current().tokens);
         ctx.set_style(theme::style(&tokens));
 
         App {
@@ -159,10 +175,10 @@ impl App {
             blocked: None,
             paths: None,
             launch: Vec::new(),
+            look,
             tokens,
             style_installed: true,
-            system_dark: ctx.style().visuals.dark_mode,
-            last_theme: None,
+            system_dark,
             unlock_deadline: None,
             opened: false,
             last_refresh: None,
@@ -1546,6 +1562,36 @@ impl App {
 
     // -- the frame ----------------------------------------------------------
 
+    /// Bring the palette up to date and hand it to egui.
+    ///
+    /// Runs at the top of every frame, before anything is painted, and does
+    /// work on almost none of them: [`appearance::Look::refresh`] derives a
+    /// palette only when the preference, the theme library, the theme being
+    /// edited or the operating system's light/dark setting has changed.
+    fn apply_look(&mut self, ctx: &Context) {
+        // The OS setting, live. eframe reports it on Windows and macOS and on
+        // the Linux desktops that publish one; where it reports nothing the
+        // window keeps what it believed, rather than guessing afresh.
+        if let Some(system) = ctx.system_theme() {
+            self.system_dark = system == egui::Theme::Dark;
+        }
+        // An installation that has never chosen anything on the Appearance
+        // page goes on following the old `theme` setting.
+        self.look.follow_legacy(self.data.settings.theme);
+        if let Some(tokens) = self.look.refresh(self.system_dark) {
+            self.tokens = tokens;
+            // Both of egui's styles, not only the active one. egui keeps a
+            // dark and a light style and switches between them itself when
+            // the OS setting flips; setting one would leave the other as
+            // egui's stock theme for the frame in which that happens.
+            // (`set_fonts` is never called here: it would not take effect
+            // until the next pass.)
+            let style = theme::style(&tokens);
+            ctx.all_styles_mut(|s| *s = style.clone());
+        }
+        theme::install(ctx, self.tokens);
+    }
+
     pub fn frame(&mut self, ctx: &Context) {
         self.pump();
 
@@ -1554,15 +1600,7 @@ impl App {
             self.refresh();
         }
 
-        let wanted = (self.data.settings.theme, self.system_dark);
-        if self.last_theme != Some(wanted) {
-            self.tokens = Tokens::for_theme(wanted.0, wanted.1);
-            // `set_style` takes effect immediately; `set_fonts` would not, so
-            // it is never called from inside a pass.
-            ctx.set_style(theme::style(&self.tokens));
-            self.last_theme = Some(wanted);
-        }
-        theme::install(ctx, self.tokens);
+        self.apply_look(ctx);
 
         if self.onboarding.is_some() {
             self.show_onboarding(ctx);
@@ -2668,5 +2706,177 @@ mod tests {
         app.pump();
         assert!(!app.screens.locked.busy);
         assert_eq!(app.unlock_deadline, None, "a settled attempt must not fire twice");
+    }
+
+    // -- appearance ---------------------------------------------------------
+
+    /// A home under the system temporary directory, removed afterwards. These
+    /// tests never read or write the real configuration.
+    struct ScratchHome(std::path::PathBuf);
+
+    impl ScratchHome {
+        fn new(tag: &str) -> ScratchHome {
+            let root = std::env::temp_dir()
+                .join(format!("sb-app-look-{tag}-{}", uuid::Uuid::new_v4().simple()));
+            ScratchHome(root)
+        }
+        fn paths(&self) -> superbackup_core::paths::Paths {
+            superbackup_core::paths::Paths::rooted_at(&self.0, false)
+        }
+    }
+
+    impl Drop for ScratchHome {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn one_frame(app: &mut App, ctx: &Context) {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1100.0, 720.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.frame(ctx));
+    }
+
+    fn window_on(home: &ScratchHome) -> (App, Context) {
+        let (app, ctx) = app();
+        (app.with_paths(home.paths()), ctx)
+    }
+
+    /// The reason appearance is the window's own file: the very first frame is
+    /// already the saved theme. Nothing has been pumped from any daemon when
+    /// it is drawn, the vault does not exist (so this is the onboarding
+    /// screen), and egui's own default here is dark.
+    #[test]
+    fn the_saved_theme_is_in_force_on_the_first_frame_before_any_daemon_reply() {
+        let home = ScratchHome::new("first-frame");
+        let chosen = appearance::Appearance {
+            mode: superbackup_core::model::Theme::Light,
+            light_theme: "sand".into(),
+            ..appearance::Appearance::default()
+        };
+        appearance::save(&home.paths().config_dir, &chosen).expect("saved by an earlier session");
+
+        let (mut app, ctx) = window_on(&home);
+        assert!(app.onboarding.is_some(), "no vault: this is a first run");
+        assert!(app.data.loading, "and nothing has been heard from a daemon");
+        one_frame(&mut app, &ctx);
+
+        let sand = super::super::themes::built_in().theme("sand").expect("sand ships").tokens(None);
+        assert_eq!(theme::tokens(&ctx), sand);
+        assert_eq!(app.look.current().theme_id, "sand");
+        assert!(!ctx.style().visuals.dark_mode);
+        assert_eq!(ctx.style().visuals.panel_fill, sand.bg_canvas);
+        // Both of egui's styles carry it, so an OS flip cannot show a frame of
+        // egui's stock theme.
+        assert_eq!(ctx.style_of(egui::Theme::Dark).visuals.panel_fill, sand.bg_canvas);
+        assert_eq!(ctx.style_of(egui::Theme::Light).visuals.panel_fill, sand.bg_canvas);
+    }
+
+    /// The lock screen is the first thing most launches show, and it is drawn
+    /// while the vault — and so everything the daemon guards — is closed.
+    #[test]
+    fn the_lock_screen_wears_the_chosen_theme() {
+        let home = ScratchHome::new("locked");
+        let chosen = appearance::Appearance {
+            mode: superbackup_core::model::Theme::Dark,
+            dark_theme: "plum".into(),
+            accent: appearance::Accent::Swatch("teal".into()),
+            ..appearance::Appearance::default()
+        };
+        appearance::save(&home.paths().config_dir, &chosen).expect("saved");
+
+        let (mut app, ctx) = window_on(&home);
+        // Past onboarding, daemon heard from, vault locked.
+        app.onboarding = None;
+        app.data.loading = false;
+        assert!(!app.data.unlocked());
+        one_frame(&mut app, &ctx);
+
+        let built_in = super::super::themes::built_in();
+        let teal = built_in.accent("teal").expect("teal ships").dark;
+        let plum = built_in.theme("plum").expect("plum ships").tokens(Some(teal));
+        assert_eq!(theme::tokens(&ctx), plum);
+    }
+
+    /// An installation from before any of this: only `config.json`, with the
+    /// old `theme` setting. Its first frame after upgrading is right too, and
+    /// the daemon's later word on the same setting is still followed.
+    #[test]
+    fn an_upgraded_installation_opens_in_the_mode_its_old_setting_named() {
+        let home = ScratchHome::new("upgrade");
+        let config_dir = home.paths().config_dir;
+        std::fs::create_dir_all(&config_dir).expect("config dir");
+        std::fs::write(config_dir.join("config.json"), r#"{ "settings": { "theme": "light" } }"#)
+            .expect("an old config");
+
+        let (mut app, ctx) = window_on(&home);
+        assert_eq!(app.data.settings.theme, superbackup_core::model::Theme::System);
+        one_frame(&mut app, &ctx);
+        assert_eq!(theme::tokens(&ctx), Tokens::light(), "Paper, from the old setting");
+
+        // The daemon answers, and somebody has since set the old setting to
+        // dark from another client.
+        app.data.settings.theme = superbackup_core::model::Theme::Dark;
+        one_frame(&mut app, &ctx);
+        assert_eq!(theme::tokens(&ctx), Tokens::dark());
+        assert!(!config_dir.join(appearance::FILE_NAME).exists(), "following writes nothing");
+    }
+
+    /// Once the user has chosen, the daemon's old setting is history.
+    #[test]
+    fn a_choice_made_here_is_not_undone_by_the_daemons_old_setting() {
+        let home = ScratchHome::new("explicit");
+        let (mut app, ctx) = window_on(&home);
+        app.look.set_mode(superbackup_core::model::Theme::Light).expect("saved");
+        app.look.set_theme("sage").expect("saved");
+        one_frame(&mut app, &ctx);
+        assert_eq!(app.look.current().theme_id, "sage");
+
+        app.data.settings.theme = superbackup_core::model::Theme::Dark;
+        one_frame(&mut app, &ctx);
+        assert_eq!(app.look.current().theme_id, "sage");
+        assert!(!theme::tokens(&ctx).dark);
+    }
+
+    /// A custom theme is found at startup, from the folder beside the
+    /// preference, and a broken neighbour does not cost it.
+    #[test]
+    fn a_custom_theme_chosen_last_time_is_loaded_and_shown_at_startup() {
+        let home = ScratchHome::new("custom");
+        let config_dir = home.paths().config_dir;
+        let mut look = appearance::Look::open_at(config_dir.clone());
+        let id = look.library.duplicate("graphite", "Mine").expect("created");
+        let mut mine = look.library.editable(&id).expect("editable");
+        mine.seeds.canvas = theme::parse_hex("#202830").expect("a colour");
+        look.library.save(&mine).expect("saved");
+        look.set_mode(superbackup_core::model::Theme::Dark).expect("saved");
+        look.set_theme(&id).expect("saved");
+        std::fs::write(
+            config_dir.join(super::super::theme_library::FOLDER).join("broken.json"),
+            "{ not a theme",
+        )
+        .expect("a broken neighbour");
+
+        let (mut app, ctx) = window_on(&home);
+        one_frame(&mut app, &ctx);
+        assert_eq!(app.look.current().theme_id, id);
+        assert_eq!(theme::tokens(&ctx).bg_canvas, mine.seeds.canvas);
+        assert_eq!(app.look.library.broken.len(), 1, "and the broken file is reported");
+    }
+
+    /// A window with no paths — every other test, and the screenshot harness —
+    /// keeps working exactly as before: the old setting picks dark or light.
+    #[test]
+    fn a_window_without_paths_still_follows_the_old_setting() {
+        let (mut app, ctx) = app();
+        assert_eq!(app.look.home(), None);
+        app.data.settings.theme = superbackup_core::model::Theme::Light;
+        one_frame(&mut app, &ctx);
+        assert_eq!(theme::tokens(&ctx), Tokens::light());
+        app.data.settings.theme = superbackup_core::model::Theme::Dark;
+        one_frame(&mut app, &ctx);
+        assert_eq!(theme::tokens(&ctx), Tokens::dark());
     }
 }

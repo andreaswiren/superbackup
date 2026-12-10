@@ -25,6 +25,7 @@ use superbackup_core::paths::Paths;
 use nav::{Route, SettingsSection};
 
 pub mod app;
+pub mod appearance;
 pub mod copy;
 pub mod daemon;
 pub mod data;
@@ -39,6 +40,7 @@ pub mod passkey;
 pub mod render;
 pub mod screens;
 pub mod theme;
+pub mod theme_library;
 pub mod themes;
 pub mod toasts;
 pub mod validation;
