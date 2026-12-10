@@ -201,6 +201,7 @@ Three things worth knowing up front:
 | | |
 |---|---|
 | [Architecture](docs/ARCHITECTURE.md) | How it's built and why |
+| [Roadmap](docs/ROADMAP.md) | What is being built now, and what has been put off |
 | [UX specification](design/UX_SPEC.md) | Every screen, state and string |
 | [Compliance](docs/compliance/) | Threat model, privacy, licences, EU CRA, SBOM |
 | [Contributing](CONTRIBUTING.md) | The rules that don't bend |
