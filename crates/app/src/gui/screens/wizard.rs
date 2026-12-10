@@ -538,7 +538,7 @@ fn step_destinations(ui: &mut Ui, state: &mut WizardState, data: &Data) {
     ui.add_space(space::XL);
 
     if data.destinations.is_empty() {
-        // No destinations yet: the four kinds, each with its trade-off, and
+        // No destinations yet: the kinds, each with its trade-off, and
         // the mirror's line saying plainly that it is not encrypted.
         for (index, (title, trade_off)) in
             crate::gui::screens::destinations::KIND_CHOICES.iter().enumerate()

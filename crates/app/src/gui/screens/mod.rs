@@ -13,6 +13,7 @@ pub mod dashboard;
 pub mod destination_editor;
 pub mod destinations;
 pub mod git;
+pub mod google_setup;
 pub mod job_detail;
 pub mod job_editor;
 pub mod jobs;
@@ -46,6 +47,7 @@ pub struct Screens {
     pub job_detail: job_detail::State,
     pub about: about::State,
     pub appearance: appearance::State,
+    pub google_setup: google_setup::State,
 }
 
 /// The six `keep_*` values plus the maintenance interval, shared by the job
@@ -66,5 +68,6 @@ impl Screens {
             || self.preview.busy()
             || self.git.busy()
             || self.credentials.busy()
+            || self.google_setup.waiting()
     }
 }

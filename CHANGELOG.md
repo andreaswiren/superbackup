@@ -14,6 +14,62 @@ rather than mangling it.
 
 Nothing yet.
 
+## [0.12.0] - not yet released
+
+### Added
+
+- **Google Drive as a destination, by signing in with Google.** A repository
+  can now live in your Google Drive without the Google Drive app: superbackup
+  signs in as you and Kopia writes straight to Drive over HTTPS, so a backup
+  is offsite when the run says it finished rather than whenever a sync client
+  gets round to it. The permission asked for is `drive.file`, which reaches
+  only the files superbackup creates — the rest of your Drive is invisible to
+  it.
+
+  Google only admits a program through an OAuth client that belongs to a
+  Google Cloud project, and superbackup does not ship one: a client shared by
+  every installation is one Google can suspend for all of them, with a secret
+  anybody can read out of the binary. So you create your own, once per Google
+  account, and **the window walks you through it**: an eight-step setup that
+  opens each Google page for you, names the buttons to press, offers the
+  values to type as click-to-copy chips, and says what the page should show
+  when the step is done. It checks what you paste — the client secret in the
+  client ID box is the commonest slip and is named as such — and it accepts
+  Google's downloaded JSON file instead. When Google refuses a sign-in for a
+  reason it tells superbackup (the Drive API is off, the secret is wrong), you
+  are taken to the step that fixes it.
+
+  One step is easy to skip and expensive to: a new Google app starts in
+  "Testing", and Google cancels a Testing app's sign-ins after seven days. The
+  setup says so before the instructions, and if Google puts an expiry on the
+  sign-in anyway the last step shows the date and the way back.
+
+  The client secret and the sign-in live in the vault and nowhere else. Kopia
+  is given them through a file only your user can read that exists while
+  Kopia runs, named in its environment — never on a command line — and any
+  such file left by a crash is removed at start-up. The log scrubber knows
+  the shape of Google's tokens.
+
+  The long version of the setup is [docs/GOOGLE_DRIVE.md](docs/GOOGLE_DRIVE.md).
+  From a terminal: `superbackup provider google-sign-in` and
+  `superbackup destination add --google-drive NAME`.
+
+- **One chooser for both Google Drive routes.** "Google Drive" is now a
+  destination kind of its own. Choosing it asks how superbackup should reach
+  Drive — sign in with Google, or use the folder the Google Drive app already
+  syncs — with what each costs and gives beside it. The Drive app route is
+  the one that existed before and works as it did. A Google account you have
+  already set up is offered first, and choosing it skips the setup entirely.
+
+### Notes
+
+- Kopia lists its Google Drive backend as not actively maintained. It works
+  with the version superbackup installs; the Drive app's folder is the other
+  route if that ever changes. Nobody has yet signed in to a real Google
+  account with this build: the sign-in, the folder and the Kopia hand-over are
+  tested against a stand-in for Google, and the first real sign-in is the
+  owner's.
+
 ## [0.11.1] - 2026-12-10
 
 ### Security

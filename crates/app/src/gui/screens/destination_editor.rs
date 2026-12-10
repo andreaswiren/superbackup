@@ -1,4 +1,4 @@
-//! `T-2` and `T-4`. One editor over four kinds, plus repository creation and
+//! `T-2` and `T-4`. One editor over five kinds, plus repository creation and
 //! the full encryption panel.
 
 use chrono::Utc;
@@ -346,13 +346,27 @@ impl App {
             match kind_index {
                 0 | 1 => self.destination_local(ui, &shown, kind_index == 1),
                 2 => self.destination_s3(ui, &shown),
-                _ => self.destination_mirror(ui, &shown),
+                3 => self.destination_mirror(ui, &shown),
+                _ => self.destination_google(ui, creating),
             }
 
             // A mirror has no encryption panel and no retention section: both
             // are omitted entirely rather than shown disabled, because neither
             // applies to a plain copy.
             let is_repository = kind_index != 3;
+            // A Google Drive destination that has not chosen its route yet is
+            // not a destination yet: the chooser is the whole form, and the
+            // sections below would be settings for something undecided.
+            let undecided = self.screens.destination_editor.draft.as_ref().is_some_and(|d| {
+                matches!(
+                    &d.kind,
+                    DestinationKind::GoogleDrive { provider_id, .. } if provider_id.is_nil()
+                )
+            });
+            if undecided {
+                ui.add_space(space::H2);
+                return;
+            }
             if is_repository {
                 self.replication_panel(ui, &shown);
             }
@@ -516,7 +530,9 @@ impl App {
 
         if let Some(index) = kind_change {
             let path = std::path::PathBuf::from(self.screens.destination_editor.path_input.clone());
-            let provider = self.data.providers.first().map(|p| p.id);
+            // The first *bucket* provider: a Google account is in the same
+            // list now, and is not something a bucket can live in.
+            let provider = self.data.providers.iter().find(|p| p.s3().is_some()).map(|p| p.id);
             if let Some(draft) = &mut self.screens.destination_editor.draft {
                 draft.kind = kind_for_index(index, path, provider);
                 draft.encryption = (index != 3).then(EncryptionSettings::default);
@@ -574,7 +590,7 @@ impl App {
                 DestinationKind::LocalRepository { path: p }
                 | DestinationKind::OneDrive { path: p, .. }
                 | DestinationKind::LocalMirror { path: p } => *p = path.clone(),
-                DestinationKind::S3 { .. } => {}
+                DestinationKind::S3 { .. } | DestinationKind::GoogleDrive { .. } => {}
             }
         }
 
@@ -751,11 +767,18 @@ impl App {
         let t = theme::tokens(ui.ctx());
         widgets::form_group(ui, copy::dest::S3_PROVIDER, None);
 
-        let providers: Vec<String> = self
+        // Bucket providers only. A Google account is a provider too, and
+        // offering one here would let a bucket be pointed at it.
+        let s3_providers: Vec<(Uuid, String)> = self
             .data
             .providers
             .iter()
-            .map(|p| p.name.clone())
+            .filter(|p| p.s3().is_some())
+            .map(|p| (p.id, p.name.clone()))
+            .collect();
+        let providers: Vec<String> = s3_providers
+            .iter()
+            .map(|(_, name)| name.clone())
             .chain(std::iter::once(copy::dest::S3_PROVIDER_NEW.to_string()))
             .collect();
         let current = self
@@ -765,14 +788,14 @@ impl App {
             .as_ref()
             .and_then(|d| d.kind.provider_id().copied());
         let mut index =
-            current.and_then(|id| self.data.providers.iter().position(|p| p.id == id)).unwrap_or(0);
+            current.and_then(|id| s3_providers.iter().position(|(p, _)| *p == id)).unwrap_or(0);
         let new_index = providers.len() - 1;
         let mut new_provider = false;
         if widgets::combo(ui, "dest-provider", &mut index, &providers, 400.0, true) {
             if index == new_index {
                 new_provider = true;
-            } else if let Some(provider) = self.data.providers.get(index) {
-                let provider_id = provider.id;
+            } else if let Some((provider_id, _)) = s3_providers.get(index) {
+                let provider_id = *provider_id;
                 if let Some(draft) = &mut self.screens.destination_editor.draft {
                     if let DestinationKind::S3 { provider_id: p, .. } = &mut draft.kind {
                         *p = provider_id;
@@ -786,20 +809,20 @@ impl App {
         let mut open_admin: Option<String> = None;
         match current.and_then(|id| self.data.provider(&id)) {
             Some(provider) => {
-                let superbackup_core::model::ProviderKind::S3 {
-                    endpoint,
-                    region,
-                    flavour,
-                    admin_url,
-                    ..
-                } = &provider.kind;
+                let Some(s3) = provider.s3() else {
+                    // The validator refuses a bucket whose provider is a
+                    // Google account, so this is a hand-edited file. There is
+                    // no endpoint to describe.
+                    return;
+                };
+                let (endpoint, region, flavour, admin_url) =
+                    (s3.endpoint, s3.region, s3.flavour, s3.admin_url);
                 let line = format!("{endpoint} · {region} · {}", flavour.title());
                 // The console link belongs to the account, so it is stored on
                 // the provider — but the question "where do I log in to fix
                 // this?" is asked from here, looking at a destination. A
                 // destination knows its provider, so it can answer.
                 let admin = admin_url
-                    .as_deref()
                     .filter(|u| !u.trim().is_empty())
                     .filter(|u| superbackup_core::model::validate_admin_url(u).is_ok())
                     .map(str::to_string);

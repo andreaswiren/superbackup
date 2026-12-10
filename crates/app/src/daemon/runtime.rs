@@ -134,6 +134,8 @@ pub struct Runtime {
     pub stream: broadcast::Sender<StreamItem>,
     pub environment: Arc<super::environment::DaemonEnvironment>,
     pub notifier: Arc<Notifier>,
+    /// The Google sign-in in progress, if there is one. See `daemon::google`.
+    pub google: super::google::GoogleSessions,
 
     kopia: RwLock<Option<KopiaBinary>>,
     scheduler: RwLock<Option<SchedulerHandle>>,
@@ -232,6 +234,7 @@ impl Runtime {
             stream,
             environment,
             notifier,
+            google: super::google::GoogleSessions::new(),
             kopia: RwLock::new(None),
             scheduler: RwLock::new(None),
             active: Mutex::new(BTreeMap::new()),

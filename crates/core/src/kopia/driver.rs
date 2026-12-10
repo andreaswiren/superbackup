@@ -17,12 +17,14 @@
 use super::binary::KopiaBinary;
 use super::command::{CommandOutput, KopiaCommand, RunContext};
 use super::error::{KopiaError, KopiaFailure};
+use crate::google::adc::{AdcFile, GoogleCredentials, ADC_ENV};
 use crate::model::{
     Destination, DestinationKind, EncryptionSettings, ProviderKind, StorageProvider,
 };
 use crate::paths::Paths;
 use crate::secret::Secret;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use uuid::Uuid;
 
 /// Shorthand for the driver's fallible operations.
@@ -41,6 +43,13 @@ pub struct DestinationSecrets {
     pub access_key: Option<Secret>,
     pub secret_key: Option<Secret>,
     pub session_token: Option<Secret>,
+    /// The Google sign-in, for a destination in Google Drive.
+    ///
+    /// Unlike the three above this cannot travel in an environment variable:
+    /// kopia finds a Google sign-in through a *file*. The driver writes one
+    /// when it is built and removes it when it is dropped; see
+    /// [`crate::google::adc`].
+    pub google: Option<GoogleCredentials>,
 }
 
 impl DestinationSecrets {
@@ -50,6 +59,10 @@ impl DestinationSecrets {
     pub fn with_s3(mut self, access_key: Secret, secret_key: Secret) -> Self {
         self.access_key = Some(access_key);
         self.secret_key = Some(secret_key);
+        self
+    }
+    pub fn with_google(mut self, credentials: GoogleCredentials) -> Self {
+        self.google = Some(credentials);
         self
     }
 }
@@ -83,6 +96,13 @@ pub struct KopiaDriver {
     config_file: PathBuf,
     cache_dir: PathBuf,
     log_dir: PathBuf,
+    /// The Google credentials file every command of this driver points kopia
+    /// at, for a Google Drive destination. Shared, because a driver is cloned
+    /// freely and the file must outlive the last clone and no longer.
+    google_adc: Option<Arc<AdcFile>>,
+    /// Where a second such file is written for the length of one `sync-to`
+    /// whose target is in Google Drive.
+    google_adc_dir: PathBuf,
 }
 
 impl KopiaDriver {
@@ -96,7 +116,7 @@ impl KopiaDriver {
         paths: &Paths,
         destination: &Destination,
         provider: Option<&StorageProvider>,
-        secrets: DestinationSecrets,
+        mut secrets: DestinationSecrets,
     ) -> KopiaResult<KopiaDriver> {
         let label = format!("destination {}", destination.name);
         if !destination.kind.is_repository() {
@@ -116,6 +136,36 @@ impl KopiaDriver {
             ));
         }
 
+        // A Google Drive destination gets its credentials file here, or it
+        // gets no driver.
+        //
+        // That is deliberately all-or-nothing. With no file named in the
+        // environment, Google's library does not fail — it goes looking, and
+        // what it finds next is the user's own `gcloud` login if they have
+        // one. A backup would then be written as an account nobody chose for
+        // it. Refusing to build the driver is what makes that unreachable
+        // rather than merely unlikely.
+        let google_adc = if matches!(destination.kind, DestinationKind::GoogleDrive { .. }) {
+            check_google_provider(&label, &destination.name, provider)?;
+            let Some(credentials) = secrets.google.take() else {
+                return Err(KopiaError::local(label, KopiaFailure::GoogleSignInExpired, None)
+                    .with_message(format!(
+                        "No Google sign-in is available for \"{}\". Unlock the vault, or sign \
+                         in to the Google account again.",
+                        destination.name
+                    )));
+            };
+            Some(Arc::new(write_google_credentials(
+                &label,
+                &paths.google_credentials_dir(),
+                &credentials,
+            )?))
+        } else {
+            // Never carried by a driver that has no use for it.
+            secrets.google = None;
+            None
+        };
+
         Ok(KopiaDriver {
             binary,
             destination_id: destination.id,
@@ -131,7 +181,16 @@ impl KopiaDriver {
             // not something kopia supports.
             cache_dir: paths.kopia_cache_dir().join(destination.id.to_string()),
             log_dir: paths.log_dir.join("kopia"),
+            google_adc,
+            google_adc_dir: paths.google_credentials_dir(),
         })
+    }
+
+    /// The Google credentials file this driver points kopia at, if it has
+    /// one. Exposed so a test can assert that the file exists exactly as long
+    /// as the driver does.
+    pub fn google_credentials_file(&self) -> Option<&Path> {
+        self.google_adc.as_deref().map(AdcFile::path)
     }
 
     pub fn binary(&self) -> &KopiaBinary {
@@ -233,6 +292,13 @@ impl KopiaDriver {
         }
         if let Some(k) = &self.secrets.session_token {
             cmd.secret_env("AWS_SESSION_TOKEN", k);
+        }
+        // The *path* to the Google credentials, which is all kopia can be
+        // given: Google's library reads a file, and has no variable that
+        // carries the sign-in itself. The path is not a secret; what it
+        // points at is, and is owner-only and gone when this driver is.
+        if let Some(adc) = &self.google_adc {
+            cmd.env(ADC_ENV, adc.path());
         }
     }
 
@@ -635,6 +701,46 @@ impl KopiaDriver {
             _ => {}
         }
 
+        // A Google Drive target is signed in to through a file, and kopia has
+        // one variable for where that file is.
+        //
+        // Held in a binding that lives to the end of this function, which is
+        // past the `await` on the command: the file is there for exactly as
+        // long as the kopia that reads it, and not a moment of the next one.
+        let _target_credentials: Option<AdcFile> = match &target.kind {
+            DestinationKind::GoogleDrive { .. } => {
+                // Drive to Drive works only inside one Google account: both
+                // ends would be read through the same variable. The validator
+                // reports this when the configuration is saved; it is refused
+                // again here because a configuration can also be edited by
+                // hand, and the failure otherwise is a 404 on a folder that
+                // is plainly there.
+                if matches!(self.kind, DestinationKind::GoogleDrive { .. })
+                    && self.provider.as_ref().map(|p| p.id)
+                        != target.provider.as_ref().map(|p| p.id)
+                {
+                    return Err(KopiaError::local(label, KopiaFailure::Unusable, None)
+                        .with_message(format!(
+                            "\"{}\" and \"{}\" are in two different Google accounts, and kopia \
+                             can only be signed in to one of them while it copies.",
+                            self.destination_name, target.name
+                        )));
+                }
+                let Some(credentials) = &target.secrets.google else {
+                    return Err(KopiaError::local(label, KopiaFailure::GoogleSignInExpired, None)
+                        .with_message(format!(
+                            "No Google sign-in is available for \"{}\", so the offsite copy \
+                             cannot be written.",
+                            target.name
+                        )));
+                };
+                let file = write_google_credentials(label, &self.google_adc_dir, credentials)?;
+                cmd.replace_env(ADC_ENV, file.path());
+                Some(file)
+            }
+            _ => None,
+        };
+
         if options.dry_run {
             // See "The dry-run trap" above: these two go together or not at all.
             cmd.switch("dry-run").switch("must-exist");
@@ -804,6 +910,9 @@ impl SyncTarget {
                 ),
             ));
         }
+        if matches!(destination.kind, DestinationKind::GoogleDrive { .. }) {
+            check_google_provider(&label, &destination.name, provider)?;
+        }
         Ok(SyncTarget {
             id: destination.id,
             name: destination.name.clone(),
@@ -816,6 +925,9 @@ impl SyncTarget {
                 access_key: secrets.access_key,
                 secret_key: secrets.secret_key,
                 session_token: secrets.session_token,
+                // Kept as credentials, not as a file: the file is written for
+                // the one command that needs it and removed when that ends.
+                google: secrets.google,
             },
         })
     }
@@ -931,12 +1043,80 @@ fn append_storage_args(
                 cmd.switch("disable-tls");
             }
         }
+        // `cli/storage_gdrive.go`: `--folder-id` (required), `--credentials-file`
+        // and `--embed-credentials`. Only the first is ever passed.
+        //
+        // `--credentials-file` takes a *service account* key and nothing else,
+        // which is a different identity with its own empty quota — not the
+        // user's Drive. `--embed-credentials` copies credential JSON into
+        // kopia's config file, a second resting place for a secret the vault
+        // is meant to be the only home of. The sign-in reaches kopia through
+        // `GOOGLE_APPLICATION_CREDENTIALS` instead; see `credential_env`.
+        DestinationKind::GoogleDrive { folder_id, .. } => {
+            let folder_id = folder_id.trim();
+            // An id is letters, digits, `-` and `_`. Anything else did not
+            // come from Drive, and is refused rather than handed to a command
+            // line.
+            let well_formed = !folder_id.is_empty()
+                && folder_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+            if !well_formed {
+                return Err(KopiaError::local("repository", KopiaFailure::Unusable, None)
+                    .with_message(
+                        "This destination has no Google Drive folder yet. Open it and let \
+                         superbackup create one.",
+                    ));
+            }
+            check_google_provider("repository", "This destination", provider)?;
+            cmd.command("gdrive").flag("folder-id", folder_id);
+        }
         DestinationKind::LocalMirror { .. } => {
             return Err(KopiaError::local("repository", KopiaFailure::Unusable, None)
                 .with_message("A folder mirror has no kopia repository."));
         }
     }
     Ok(())
+}
+
+/// A Google Drive destination needs a provider, and it has to be a Google one.
+fn check_google_provider(
+    label: &str,
+    destination_name: &str,
+    provider: Option<&StorageProvider>,
+) -> KopiaResult<()> {
+    match provider {
+        Some(p) if p.kind.is_google() => Ok(()),
+        Some(p) => {
+            Err(KopiaError::local(label, KopiaFailure::Unusable, None).with_message(format!(
+                "\"{destination_name}\" is a Google Drive destination, but \"{}\" is not a \
+                 Google account.",
+                p.name
+            )))
+        }
+        None => Err(KopiaError::local(label, KopiaFailure::Unusable, None).with_message(format!(
+            "\"{destination_name}\" points at a Google account that no longer exists in the \
+             configuration. Open the destination and choose or set up a Google account again."
+        ))),
+    }
+}
+
+/// Write a Google sign-in where kopia will read it, as a kopia failure when
+/// that cannot be done.
+fn write_google_credentials(
+    label: &str,
+    dir: &Path,
+    credentials: &GoogleCredentials,
+) -> KopiaResult<AdcFile> {
+    AdcFile::write_in(dir, credentials).map_err(|e| {
+        KopiaError::local(
+            label,
+            KopiaFailure::PermissionDenied,
+            Some(format!("could not write the Google credentials file in {}: {e}", dir.display())),
+        )
+        .with_message(
+            "The Google sign-in could not be handed to kopia, because its private credentials \
+             file could not be written.",
+        )
+    })
 }
 
 /// Kopia's `--upload-bytes-per-second` value: a byte count, or the literal

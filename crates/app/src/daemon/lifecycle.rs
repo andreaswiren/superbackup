@@ -143,6 +143,9 @@ pub async fn lock(runtime: &Arc<Runtime>, kind: &str, message: &str) {
     runtime.environment.set_vault_unlocked(false);
     runtime.forget_master();
     runtime.disarm_auto_lock();
+    // A Google sign-in still waiting on a browser has nowhere to put its
+    // result now, so it stops waiting and its port closes.
+    runtime.google.cancel_any();
     if let Err(e) = super::keychain::forget_if_cached(&runtime.paths).await {
         tracing::warn!(error = %e, "could not clear the cached passphrase");
         runtime.record_event(Event::new(

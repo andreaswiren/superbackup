@@ -200,15 +200,35 @@ impl App {
                         let Some(provider) = rows.get(index) else {
                             return;
                         };
-                        let ProviderKind::S3 { endpoint, region, tls, flavour, .. } =
-                            &provider.kind;
+                        // What a row says about itself differs by kind: a
+                        // bucket host has an endpoint and a region, a Google
+                        // account has an address.
+                        let (line, spoken, no_tls, kind_title, kind_icon) = match &provider.kind {
+                            ProviderKind::S3 { endpoint, region, tls, flavour, .. } => (
+                                format!("{endpoint} · {region}"),
+                                format!("{endpoint}, {region}"),
+                                !*tls,
+                                flavour.title(),
+                                Icon::Database,
+                            ),
+                            // The address alone: the icon and the name
+                            // already say Google Drive, and the column is
+                            // too narrow to say it a third time.
+                            ProviderKind::GoogleDrive { account_email, .. } => {
+                                let who = account_email.clone().unwrap_or_else(|| {
+                                    crate::gui::copy_gdrive::editor::NOT_SIGNED_IN.to_string()
+                                });
+                                (who.clone(), who, false, provider.kind.title(), Icon::Cloud)
+                            }
+                        };
+                        let has_keys = provider.s3().is_some();
                         let usage = self.data.provider_usage(provider.id);
 
                         row.col(|ui| {
                             let (rect, response) =
                                 ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-                            Icon::Database.paint(ui.painter(), rect, t.text_secondary);
-                            response.on_hover_text(flavour.title());
+                            kind_icon.paint(ui.painter(), rect, t.text_secondary);
+                            response.on_hover_text(kind_title);
                         });
                         row.col(|ui| {
                             // Drawn straight into the cell, with no
@@ -253,13 +273,12 @@ impl App {
                         });
                         row.col(|ui| {
                             ui.horizontal(|ui| {
-                                if !*tls {
+                                if no_tls {
                                     let (rect, response) =
                                         ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
                                     Icon::Shield.paint(ui.painter(), rect, t.warning.mark);
                                     response.on_hover_text(copy::prov::NO_TLS);
                                 }
-                                let line = format!("{endpoint} · {region}");
                                 let width = ui.available_width();
                                 widgets::elided(
                                     ui,
@@ -378,7 +397,11 @@ impl App {
                                         if widgets::menu_item(ui, copy::action::EDIT, true) {
                                             menu = Some(("edit", provider.id));
                                         }
-                                        if widgets::menu_item(ui, "Rotate keys…", true) {
+                                        // A Google account has no key pair to
+                                        // rotate; signing in again is on its
+                                        // own page.
+                                        if has_keys && widgets::menu_item(ui, "Rotate keys…", true)
+                                        {
                                             menu = Some(("rotate", provider.id));
                                         }
                                         widgets::divider(ui);
@@ -403,7 +426,7 @@ impl App {
                         });
 
                         let response = row.response();
-                        let announce = format!("{}, {endpoint}, {region}", provider.name);
+                        let announce = format!("{}, {spoken}", provider.name);
                         response.widget_info(|| {
                             egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &announce)
                         });

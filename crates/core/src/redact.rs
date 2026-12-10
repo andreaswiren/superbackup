@@ -88,17 +88,108 @@ pub fn scrub(input: &str) -> Cow<'_, str> {
     // carries across the line boundary.
     let mut value_pending = false;
     for line in input.split_inclusive('\n') {
-        let masked = mask_urls(line);
+        let masked = mask_token_shapes(line);
+        let masked = mask_urls(&masked);
         mask_assignments(&masked, &mut out, &mut value_pending);
     }
     Cow::Owned(out)
+}
+
+/// Credentials recognisable by their own spelling, wherever they turn up.
+///
+/// Everything else in this module needs a *key* to know that a value is
+/// secret: `password=…`, `"token": …`. These do not. Google's credentials
+/// announce themselves, and they reach text with no key beside them — a Go
+/// error chain quoting a request, a JSON body echoed in a 400 — so they are
+/// matched by shape:
+///
+/// * `ya29.…` — an OAuth access token. Good for an hour, and for that hour it
+///   is the Drive.
+/// * `1//…` — a refresh token: the long-lived sign-in itself.
+/// * `GOCSPX-…` — an OAuth client secret.
+/// * `4/0…` — an authorization code. Single-use and minutes-lived, and still
+///   not something to leave in a log.
+///
+/// Each is `(prefix, minimum number of token characters after it)`. The
+/// minimum is what keeps `1//` from matching a date or a path: real tokens are
+/// several times longer than any of these floors.
+const TOKEN_SHAPES: &[(&str, usize)] = &[("ya29.", 20), ("1//", 20), ("GOCSPX-", 16), ("4/0", 20)];
+
+fn is_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.'
+}
+
+/// Can a token start right after this byte? Not in the middle of a word or a
+/// path: `v1//` and `2024/0` are not credentials.
+fn precedes_a_token(b: u8) -> bool {
+    !(is_token_char(b) || b == b'/')
+}
+
+fn has_token_shape(input: &str) -> bool {
+    TOKEN_SHAPES.iter().any(|(prefix, _)| input.contains(prefix))
+}
+
+/// Replace every credential-shaped run in `line` with the mask.
+///
+/// One forward pass. A prefix that is *not* followed by a long enough run
+/// costs at most the minimum length to find that out, and a prefix that is
+/// gets skipped whole, so no byte is examined more than a constant number of
+/// times however the input is arranged.
+fn mask_token_shapes(line: &str) -> Cow<'_, str> {
+    if !has_token_shape(line) {
+        return Cow::Borrowed(line);
+    }
+    let bytes = line.as_bytes();
+    let mut out: Option<String> = None;
+    let mut emitted = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let at_boundary = i == 0 || precedes_a_token(bytes[i - 1]);
+        let matched = at_boundary
+            .then(|| {
+                TOKEN_SHAPES.iter().find_map(|(prefix, minimum)| {
+                    let prefix = prefix.as_bytes();
+                    if !bytes[i..].starts_with(prefix) {
+                        return None;
+                    }
+                    let body = i + prefix.len();
+                    // Only as far as needed to decide; the full extent is
+                    // measured once, below, and only for a real match.
+                    let enough = bytes[body..].iter().take(*minimum).all(|b| is_token_char(*b))
+                        && bytes.len() - body >= *minimum;
+                    enough.then_some(body)
+                })
+            })
+            .flatten();
+        match matched {
+            Some(body) => {
+                let mut end = body;
+                while end < bytes.len() && is_token_char(bytes[end]) {
+                    end += 1;
+                }
+                let out = out.get_or_insert_with(|| String::with_capacity(line.len()));
+                out.push_str(&line[emitted..i]);
+                out.push_str(MASK);
+                emitted = end;
+                i = end;
+            }
+            None => i += 1,
+        }
+    }
+    match out {
+        Some(mut out) => {
+            out.push_str(&line[emitted..]);
+            Cow::Owned(out)
+        }
+        None => Cow::Borrowed(line),
+    }
 }
 
 /// Cheap pre-check so clean text allocates nothing.
 ///
 /// Linear, single pass, no allocation: lowercase comparison is done on the fly.
 fn needs_scrubbing(input: &str) -> bool {
-    if input.contains("://") {
+    if input.contains("://") || has_token_shape(input) {
         return true;
     }
     let bytes = input.as_bytes();
@@ -267,6 +358,23 @@ fn key_names_a_credential(key: &str) -> bool {
     // Anything holding an actual secret is named for the secret.
     let lowered = key.to_ascii_lowercase();
     if lowered.ends_with("_ref") || lowered.ends_with("-ref") {
+        return false;
+    }
+    // `oauth2:` is the name of a Go package at the front of an error chain,
+    // not a key with a credential after it.
+    //
+    // It contains "auth", so it was treated as one, and what it masked was the
+    // only useful word in the line. kopia reports a rejected Google sign-in as
+    // `oauth2: "invalid_grant" "Token has been expired or revoked."`; scrubbed
+    // to `oauth2: [redacted] …`, that could no longer be told apart from any
+    // other failure, and a person whose sign-in had expired was shown "kopia
+    // reported an error".
+    //
+    // Exactly this one word, and it costs nothing in safety: what follows it
+    // is an error name and a sentence from Google's token endpoint, and an
+    // actual token anywhere on the line is caught by its shape
+    // ([`TOKEN_SHAPES`]) whatever key it sits behind.
+    if lowered == "oauth2" {
         return false;
     }
     // Substring rather than suffix matching, because real credential variables
@@ -516,6 +624,119 @@ mod tests {
         let start = std::time::Instant::now();
         let _ = scrub(&hostile);
         assert!(start.elapsed() < std::time::Duration::from_millis(250));
+    }
+
+    // Every value below is made up. They have the *shape* of Google's
+    // credentials, which is the only thing being tested.
+    const FAKE_ACCESS_TOKEN: &str =
+        "ya29.a0AfB_byExampleOnlyNotARealToken-0123456789_abcdefghijklmnop";
+    const FAKE_REFRESH_TOKEN: &str = "1//0gExampleOnlyNotARealRefreshToken-0123456789_abcdefgh";
+    const FAKE_CLIENT_SECRET: &str = "GOCSPX-ExampleOnlyNotReal_0123456789";
+    const FAKE_AUTH_CODE: &str = "4/0AExampleOnlyNotARealCode-0123456789_abc";
+
+    #[test]
+    fn a_google_access_token_is_masked_with_no_key_beside_it() {
+        // The shape it takes in a Go error chain: no `token=` anywhere near.
+        let line = format!("Get \"https://www.googleapis.com/drive/v3/files\": sent {FAKE_ACCESS_TOKEN} and got 401");
+        let s = scrub(&line);
+        assert!(!s.contains("ya29."), "{s}");
+        assert!(!s.contains("ExampleOnly"), "{s}");
+        assert!(s.contains("[redacted]") && s.contains("and got 401"), "{s}");
+    }
+
+    #[test]
+    fn a_google_refresh_token_is_masked_with_no_key_beside_it() {
+        let line =
+            format!("oauth2: cannot fetch token: 400 Bad Request, sent {FAKE_REFRESH_TOKEN}.");
+        let s = scrub(&line);
+        assert!(!s.contains("1//0g"), "{s}");
+        assert!(!s.contains("ExampleOnly"), "{s}");
+        // And on a line that would otherwise not have been looked at at all.
+        let bare = format!("value {FAKE_REFRESH_TOKEN}");
+        assert!(needs_scrubbing(&bare));
+        assert!(!scrub(&bare).contains("ExampleOnly"));
+    }
+
+    #[test]
+    fn a_google_client_secret_is_masked_with_no_key_beside_it() {
+        let line = format!("the box says {FAKE_CLIENT_SECRET} here");
+        let s = scrub(&line);
+        assert_eq!(s, "the box says [redacted] here");
+    }
+
+    #[test]
+    fn a_google_authorization_code_is_masked_in_a_callback_address() {
+        let line = format!("GET /?state=abc&code={FAKE_AUTH_CODE}&scope=x HTTP/1.1");
+        let s = scrub(&line);
+        assert!(!s.contains("ExampleOnly"), "{s}");
+    }
+
+    #[test]
+    fn googles_tokens_are_masked_inside_json_and_form_bodies_too() {
+        let json = format!(
+            r#"{{"type":"authorized_user","client_id":"1-a.apps.googleusercontent.com","client_secret":"{FAKE_CLIENT_SECRET}","refresh_token":"{FAKE_REFRESH_TOKEN}"}}"#
+        );
+        let s = scrub(&json);
+        assert!(!s.contains("ExampleOnly"), "{s}");
+        // The client ID is not a secret and is what tells an operator which
+        // client a message is about.
+        assert!(s.contains("1-a.apps.googleusercontent.com"), "{s}");
+
+        let form = format!("grant_type=refresh_token&refresh_token={FAKE_REFRESH_TOKEN}&client_secret={FAKE_CLIENT_SECRET}");
+        assert!(!scrub(&form).contains("ExampleOnly"));
+    }
+
+    /// Verbatim from kopia 0.23.1. The error name is what the classifier
+    /// reads, so it has to survive; a token on the same line still must not.
+    #[test]
+    fn a_go_oauth2_error_keeps_its_error_name_and_still_loses_any_token() {
+        let line = "unexpected Google Drive error: Get \"https://www.googleapis.com/drive/v3/files?alt=json\": oauth2: \"invalid_client\" \"The OAuth client was not found.\"";
+        let s = scrub(line);
+        assert!(s.contains("oauth2: \"invalid_client\""), "{s}");
+        assert!(s.contains("The OAuth client was not found."), "{s}");
+
+        let with_token = format!("oauth2: \"invalid_grant\" sent {FAKE_REFRESH_TOKEN}");
+        let s = scrub(&with_token);
+        assert!(s.contains("invalid_grant"), "{s}");
+        assert!(!s.contains("ExampleOnly"), "{s}");
+
+        // Only that exact word. Everything else with "auth" in it is still a key.
+        assert!(!scrub("oauth2_token: abc123").contains("abc123"));
+        assert!(!scrub("auth: abc123").contains("abc123"));
+        assert!(!scrub("Authorization: Bearer abc123").contains("abc123"));
+    }
+
+    #[test]
+    fn things_that_only_begin_like_a_token_are_left_alone() {
+        for innocent in [
+            "retention 1//2 of the plan",
+            "ratio 1//3",
+            "see docs/v1//0gABCDEFGHIJKLMNOPQRSTUVWXYZ for more",
+            "built 2024/0123456789012345678901234567",
+            "GOCSPX- is how a client secret starts",
+            "ya29. is how an access token starts",
+            "folder 14/0abcdefghijklmnopqrstuvwxyz",
+        ] {
+            let s = scrub(innocent);
+            assert!(!s.contains("[redacted]"), "{innocent:?} was masked: {s}");
+        }
+    }
+
+    #[test]
+    fn masking_token_shapes_is_idempotent_and_linear() {
+        let line = format!("{FAKE_ACCESS_TOKEN} {FAKE_REFRESH_TOKEN} {FAKE_CLIENT_SECRET}");
+        let once = scrub(&line).into_owned();
+        assert_eq!(once, "[redacted] [redacted] [redacted]");
+        assert_eq!(scrub(&once), once);
+
+        // Prefixes with nothing after them, a hundred thousand times over.
+        for hostile in
+            ["ya29. ".repeat(100_000), "1// ".repeat(100_000), "ya29.ya29.".repeat(50_000)]
+        {
+            let start = std::time::Instant::now();
+            let _ = scrub(&hostile);
+            assert!(start.elapsed() < std::time::Duration::from_millis(500));
+        }
     }
 
     #[test]

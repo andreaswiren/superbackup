@@ -101,7 +101,7 @@ struct BucketProbe {
 /// The IPC surface of a running daemon.
 #[derive(Debug, Clone)]
 pub struct DaemonHandler {
-    runtime: Arc<Runtime>,
+    pub(super) runtime: Arc<Runtime>,
 }
 
 impl DaemonHandler {
@@ -110,7 +110,7 @@ impl DaemonHandler {
     }
 
     /// Refuse anything that needs secret material while the vault is locked.
-    async fn require_unlocked(&self) -> Result<()> {
+    pub(super) async fn require_unlocked(&self) -> Result<()> {
         if self.runtime.store.lock().await.is_locked() {
             return Err(Error::Locked);
         }
@@ -118,7 +118,7 @@ impl DaemonHandler {
     }
 
     /// The current configuration, cloned out from under the lock.
-    async fn config(&self) -> superbackup_core::model::Config {
+    pub(super) async fn config(&self) -> superbackup_core::model::Config {
         self.runtime.store.lock().await.config().clone()
     }
 
@@ -128,7 +128,7 @@ impl DaemonHandler {
     /// Every mutating command funnels through this so that "saved but the
     /// scheduler never heard about it" cannot happen — the failure that makes
     /// a user edit a schedule twice and then stop trusting the app.
-    async fn commit(
+    pub(super) async fn commit(
         &self,
         mutate: impl FnOnce(&mut superbackup_core::model::Config) -> Result<()>,
     ) -> Result<superbackup_core::model::Config> {
@@ -260,8 +260,17 @@ impl DaemonHandler {
         &self,
         provider: &StorageProvider,
     ) -> Result<superbackup_core::s3::S3Keys> {
-        let ProviderKind::S3 { credentials, .. } = &provider.kind;
-        self.resolve_keys(credentials, &provider.name).await
+        let Some(s3) = provider.s3() else {
+            // Every caller of this is about buckets and objects. A Google
+            // account has neither, and saying so beats signing an S3 request
+            // with nothing.
+            return Err(Error::Validation(format!(
+                "\"{}\" is a Google account, not an S3 provider, so it has no access keys and \
+                 no buckets.",
+                provider.name
+            )));
+        };
+        self.resolve_keys(s3.credentials, &provider.name).await
     }
 
     /// Resolve one credential handle set. Shared by the provider probe and the
@@ -302,7 +311,7 @@ impl DaemonHandler {
     ///
     /// A failure to persist it is swallowed: a bookkeeping timestamp must
     /// never turn a successful credential check into a reported failure.
-    async fn mark_provider_verified(&self, id: Uuid) {
+    pub(super) async fn mark_provider_verified(&self, id: Uuid) {
         let now = Utc::now();
         if let Err(e) = self
             .commit(move |config| {
@@ -661,6 +670,7 @@ fn gui_location(destination: &Destination) -> String {
             path.display().to_string()
         }
         K::S3 { bucket, prefix, .. } => format!("s3://{bucket}/{prefix}"),
+        K::GoogleDrive { folder_path, .. } => format!("Google Drive/{folder_path}"),
     }
 }
 
@@ -1189,7 +1199,7 @@ impl Handler for DaemonHandler {
                         }
                         checks.push(c);
                     }
-                    DestinationKind::S3 { .. } => {
+                    DestinationKind::S3 { .. } | DestinationKind::GoogleDrive { .. } => {
                         // A network round trip per destination would make
                         // `doctor` take minutes on a laptop with a dozen
                         // buckets. `dest.test` is the deliberate, per
@@ -2550,6 +2560,13 @@ impl Handler for DaemonHandler {
             }
             return Ok(ProbeReply { latency_ms: Some(elapsed()), ..reply });
         }
+        if let DestinationKind::GoogleDrive { folder_id, .. } = &target.kind {
+            let reply = self.probe_google_destination(&target, folder_id).await;
+            if reply.reachable && reply.writable {
+                self.mark_destination_verified(target.id).await;
+            }
+            return Ok(ProbeReply { latency_ms: Some(elapsed()), ..reply });
+        }
 
         let Some(path) = target.kind.local_path().cloned() else {
             return Err(Error::Internal(format!("\"{}\" has no location to test", target.name)));
@@ -2877,11 +2894,34 @@ impl Handler for DaemonHandler {
         created.created_at = Utc::now();
         let name = created.name.clone();
         // Credential handles name the provider that owns them, so they can
-        // only be minted once the id is known. `ProviderKind` has one variant
-        // today; the match keeps this correct when a second one arrives.
+        // only be minted once the id is known.
         match &mut created.kind {
             ProviderKind::S3 { credentials, .. } => {
                 *credentials = superbackup_core::model::S3Credentials::for_provider(&created.id);
+            }
+            // A Google account made this way has a client and no sign-in: the
+            // handles are minted here and everything a sign-in establishes is
+            // cleared, so a client cannot create an account that claims to be
+            // signed in. `google.sign_in_start` fills those in, and is the
+            // normal way to create one in the first place.
+            ProviderKind::GoogleDrive {
+                client_id,
+                client_secret_ref,
+                refresh_token_ref,
+                account_email,
+                account_name,
+                signed_in_at,
+                sign_in_expires_at,
+            } => {
+                superbackup_core::google::check_client_id(client_id)
+                    .map_err(|problem| Error::Validation(problem.message().to_string()))?;
+                *client_id = client_id.trim().to_string();
+                (*client_secret_ref, *refresh_token_ref) =
+                    ProviderKind::google_secret_refs(&created.id);
+                *account_email = None;
+                *account_name = None;
+                *signed_in_at = None;
+                *sign_in_expires_at = None;
             }
         }
         let id = created.id;
@@ -2924,14 +2964,34 @@ impl Handler for DaemonHandler {
                     Error::Validation(format!("no provider with id {}", stored.id))
                 })?;
             let created_at = slot.created_at;
-            // Credential handles are the daemon's, not the client's — see
-            // `update_destination` for the same reasoning.
-            let ProviderKind::S3 { credentials, .. } = &slot.kind;
-            let existing = credentials.clone();
-            *slot = stored;
+            match (&slot.kind, stored.kind.clone()) {
+                // Credential handles are the daemon's, not the client's — see
+                // `update_destination` for the same reasoning.
+                (ProviderKind::S3 { credentials, .. }, ProviderKind::S3 { .. }) => {
+                    let existing = credentials.clone();
+                    *slot = stored;
+                    if let ProviderKind::S3 { credentials, .. } = &mut slot.kind {
+                        *credentials = existing;
+                    }
+                }
+                // Everything inside a Google account is established by a
+                // sign-in: which client, which account, when, until when. A
+                // client editing the provider may rename it and annotate it;
+                // changing any of the rest is `google.sign_in_start`'s job,
+                // because only a sign-in makes it true.
+                (ProviderKind::GoogleDrive { .. }, ProviderKind::GoogleDrive { .. }) => {
+                    slot.name = stored.name;
+                    slot.notes = stored.notes;
+                }
+                _ => {
+                    return Err(Error::Validation(format!(
+                        "\"{}\" cannot be turned into a different kind of provider. Add a new \
+                         one instead.",
+                        slot.name
+                    )))
+                }
+            }
             slot.created_at = created_at;
-            let ProviderKind::S3 { credentials, .. } = &mut slot.kind;
-            *credentials = existing;
             Ok(())
         })
         .await?;
@@ -3012,6 +3072,9 @@ impl Handler for DaemonHandler {
         self.require_unlocked().await?;
         let config = self.config().await;
         let target = resolve_provider(&config, &provider)?.clone();
+        if target.kind.is_google() {
+            return Ok(self.probe_google_account(&target).await);
+        }
         let probe = self.probe_provider(&target).await;
 
         // A key that authenticates and then is not allowed to list buckets is
@@ -3157,10 +3220,15 @@ impl Handler for DaemonHandler {
         }
         let config = self.config().await;
         let target = resolve_provider(&config, &provider)?.clone();
-        // `ProviderKind` has one variant today, so this is an irrefutable
-        // binding rather than a match; a second variant would make it a
-        // compile error here, which is where the decision belongs.
-        let ProviderKind::S3 { credentials, .. } = &target.kind;
+        // A Google account has no key pair to replace. What it has instead
+        // is a sign-in, and the way to replace that is to sign in again.
+        let Some(credentials) = target.s3().map(|s3| s3.credentials) else {
+            return Err(Error::Validation(format!(
+                "\"{}\" is a Google account and has no access keys to replace. Sign in to it \
+                 again instead.",
+                target.name
+            )));
+        };
 
         let mut store = self.runtime.store.lock().await;
         store.put_secret(credentials.access_key_ref.clone(), access_key_id.into_secret())?;
@@ -3200,6 +3268,46 @@ impl Handler for DaemonHandler {
                 Error::Validation(format!("provider {id} vanished during rotation"))
             })?),
         })
+    }
+
+    // -- google drive ----------------------------------------------------
+    //
+    // The work is in `daemon::google`, beside the sign-in slot it operates.
+
+    async fn google_sign_in_start(
+        &self,
+        _ctx: &RequestContext,
+        provider: Option<String>,
+        client_id: Option<String>,
+        client_secret: Option<SecretString>,
+        name: Option<String>,
+    ) -> Result<GoogleSignInReply> {
+        self.start_google_sign_in(provider, client_id, client_secret, name).await
+    }
+
+    async fn google_sign_in_status(
+        &self,
+        _ctx: &RequestContext,
+        session: String,
+    ) -> Result<GoogleSignInReply> {
+        self.google_sign_in_reply(&session).await
+    }
+
+    async fn google_sign_in_cancel(
+        &self,
+        _ctx: &RequestContext,
+        session: String,
+    ) -> Result<GoogleSignInReply> {
+        self.cancel_google_sign_in(&session).await
+    }
+
+    async fn google_ensure_folder(
+        &self,
+        _ctx: &RequestContext,
+        provider: String,
+        name: Option<String>,
+    ) -> Result<GoogleFolderReply> {
+        self.ensure_google_folder(&provider, name).await
     }
 
     // -- snapshots and restore -------------------------------------------
@@ -4691,10 +4799,11 @@ pub fn service_reach_summary(config: &superbackup_core::model::Config) -> String
 /// the right thing — a bucket is not a folder — say what a repository *is* in
 /// terms of what it does for them, and say where the control lives, because
 /// "use Create repository" is useless if you do not know which screen it is on.
-fn copy_no_repository_yet(kind: &DestinationKind, copy_of: Option<&str>) -> String {
+pub(super) fn copy_no_repository_yet(kind: &DestinationKind, copy_of: Option<&str>) -> String {
     let place = match kind {
         DestinationKind::S3 { .. } => "bucket",
         DestinationKind::OneDrive { .. } => "OneDrive folder",
+        DestinationKind::GoogleDrive { .. } => "Google Drive folder",
         _ => "folder",
     };
     // A copy has no "Create repository" step, and telling somebody to look for
@@ -4716,7 +4825,7 @@ fn copy_no_repository_yet(kind: &DestinationKind, copy_of: Option<&str>) -> Stri
 }
 
 /// The name of the destination this one copies from, when it copies from one.
-fn replica_source_name(
+pub(super) fn replica_source_name(
     config: &superbackup_core::model::Config,
     destination: &superbackup_core::model::Destination,
 ) -> Option<String> {

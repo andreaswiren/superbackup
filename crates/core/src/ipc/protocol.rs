@@ -1185,6 +1185,105 @@ pub struct ProbeReply {
     pub detail: Option<String>,
 }
 
+/// Where a Google sign-in has got to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoogleSignInState {
+    /// The listener is open and nobody has come back from the browser yet.
+    Pending,
+    /// Google approved it, the sign-in is in the vault, and `provider` is the
+    /// account it was saved as.
+    Completed,
+    /// It ended without a sign-in. `error` says why.
+    Failed,
+    /// It was cancelled from this side, or replaced by a newer attempt.
+    Cancelled,
+}
+
+/// One Google sign-in, from the moment it is started until it ends.
+///
+/// The daemon runs the sign-in — it owns the vault the result goes into, and
+/// it may be a service with no desktop to open a browser on. So starting one
+/// returns straight away with the address to open, the *client* opens it, and
+/// the client then asks `google.sign_in_status` until `state` is no longer
+/// `pending`. Nothing here blocks for the minutes a person takes to read a
+/// consent page.
+///
+/// # What is in here and what is not
+///
+/// `auth_url` is not a secret: it carries the client ID, a one-time `state`
+/// and a PKCE *challenge*, all of which are in the browser's address bar a
+/// moment later. The PKCE verifier, the client secret, the authorization code
+/// and every token stay in the daemon and are in no reply of any kind.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoogleSignInReply {
+    /// Names this attempt in `google.sign_in_status` and
+    /// `google.sign_in_cancel`. Unguessable, and good for this attempt only.
+    pub session: String,
+    pub state: GoogleSignInState,
+    /// The address to open in the user's browser. Present while `pending`.
+    #[serde(default)]
+    pub auth_url: Option<String>,
+    /// When the daemon stops waiting. Present while `pending`.
+    #[serde(default)]
+    pub gives_up_at: Option<DateTime<Utc>>,
+    /// The Google account as stored, once `completed`. Its secrets appear only
+    /// as vault handles.
+    #[serde(default)]
+    pub provider: Option<Box<StorageProvider>>,
+    /// Why it did not finish, when `failed`.
+    #[serde(default)]
+    pub error: Option<GoogleSignInFailure>,
+}
+
+/// Why a Google sign-in did not finish, in a shape a setup guide can act on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoogleSignInFailure {
+    /// Stable identifier: `drive_api_disabled`, `access_denied`, `timed_out`…
+    /// Branch on this, never on `message`.
+    pub code: String,
+    /// What happened, as a sentence.
+    pub message: String,
+    /// What to do about it.
+    #[serde(default)]
+    pub hint: Option<String>,
+    /// The setup step that fixes this, when one does. A guide showing the
+    /// steps moves the person to it rather than leaving them to work out
+    /// which Google Cloud page an error name belongs to.
+    #[serde(default)]
+    pub fix_step: Option<crate::google::SetupStep>,
+    /// A page that addresses it, when there is exactly one.
+    #[serde(default)]
+    pub help_url: Option<String>,
+}
+
+impl From<&crate::google::GoogleError> for GoogleSignInFailure {
+    fn from(error: &crate::google::GoogleError) -> Self {
+        GoogleSignInFailure {
+            code: error.code().to_string(),
+            message: error.message(),
+            hint: error.hint(),
+            fix_step: error.fix_step(),
+            help_url: error.help_url(),
+        }
+    }
+}
+
+/// The Drive folder a destination will live in.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoogleFolderReply {
+    pub provider_id: Uuid,
+    /// Drive's id for the folder: what a `google_drive` destination stores.
+    pub folder_id: String,
+    /// `Superbackup/awpc34-3d27b710`. For display.
+    pub folder_path: String,
+    /// True when this call made the folder; false when it was already there.
+    pub created: bool,
+    /// Whether the folder already holds a kopia repository — in which case a
+    /// new destination should connect to it, not create one over it.
+    pub repository_present: bool,
+}
+
 /// State of the kopia repository behind a destination.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepositoryReply {
@@ -1594,6 +1693,10 @@ replies! {
         "One page of object keys under a prefix."
     "probe" Probe(ProbeReply)
         "The outcome of a connectivity test."
+    "google_sign_in" GoogleSignIn(GoogleSignInReply)
+        "A Google sign-in: the address to open while it is pending, then the stored account or the reason it did not finish."
+    "google_folder" GoogleFolder(GoogleFolderReply)
+        "The Google Drive folder a destination will live in."
     "repository" Repository(RepositoryReply)
         "The state of a destination's kopia repository."
     "kopia_probe" KopiaProbe(KopiaProbeReply)
@@ -1665,6 +1768,19 @@ impl Reply {
             Reply::Probe(r) => scrub_opt(&mut r.detail),
             Reply::Buckets(r) => scrub_opt(&mut r.detail),
             Reply::Objects(r) => scrub_opt(&mut r.detail),
+            Reply::GoogleSignIn(r) => {
+                // The failure quotes Google's own words, so it is scrubbed.
+                //
+                // `auth_url` is deliberately *not*. It holds no secret (see
+                // `GoogleSignInReply`), and the scrubber, which reads
+                // `…/oauth2/v2/auth?client_id=…` as a credential assignment,
+                // would replace the client ID with `[redacted]` and hand the
+                // browser an address Google rejects.
+                if let Some(error) = &mut r.error {
+                    scrub_in_place(&mut error.message);
+                    scrub_opt(&mut error.hint);
+                }
+            }
             Reply::RemoteStatus(r) => {
                 scrub_opt(&mut r.detail);
                 scrub_opt(&mut r.url);
@@ -2484,6 +2600,39 @@ protocol! {
                 access_key_id: SecretString = "New access key id.",
                 secret_access_key: SecretString = "New secret access key.",
                 session_token: Option<SecretString> = "New session token, for temporary credentials.",
+            }
+
+        // -------------------------------------------------------- google drive
+        "google.sign_in_start" GoogleSignInStart => google_sign_in_start -> GoogleSignIn(GoogleSignInReply)
+            flags [mutating, needs_unlock]
+            doc "Start signing in to Google Drive with the user's own OAuth client. Opens a listener on 127.0.0.1 and returns at once with `auth_url`, which the caller opens in the user's browser; poll `google.sign_in_status` for the outcome. On success the sign-in is stored in the vault and a `google_drive` provider is created, or the named one updated. One sign-in at a time: starting another cancels the first. Give `provider` to sign in again to an existing account with its stored client, or `client_id` and `client_secret` for a new one."
+            params {
+                provider: Option<String> = "An existing Google account to sign in to again: id, or a unique prefix of its name. Its stored client ID and secret are reused unless new ones are given.",
+                client_id: Option<String> = "The OAuth client ID, ending in `.apps.googleusercontent.com`. Required for a new account.",
+                client_secret: Option<SecretString> = "The OAuth client secret. Required for a new account; stored only in the vault.",
+                name: Option<String> = "What to call a new account in the provider list. Defaults to `Google Drive`.",
+            }
+
+        "google.sign_in_status" GoogleSignInStatus => google_sign_in_status -> GoogleSignIn(GoogleSignInReply)
+            flags []
+            doc "Where a sign-in started with `google.sign_in_start` has got to. Cheap, and meant to be polled about once a second while `state` is `pending`."
+            params {
+                session: String = "The `session` that `google.sign_in_start` returned.",
+            }
+
+        "google.sign_in_cancel" GoogleSignInCancel => google_sign_in_cancel -> GoogleSignIn(GoogleSignInReply)
+            flags []
+            doc "Stop waiting for a sign-in and close its listener. Nothing is stored. Cancelling one that has already ended returns how it ended."
+            params {
+                session: String = "The `session` that `google.sign_in_start` returned.",
+            }
+
+        "google.ensure_folder" GoogleEnsureFolder => google_ensure_folder -> GoogleFolder(GoogleFolderReply)
+            flags [mutating, needs_unlock, elevated]
+            doc "Find or create this machine's backup folder in a signed-in Google Drive: `Superbackup/<name>`. A `google_drive` destination has to point at a folder superbackup created itself, because the sign-in can only see files its own client made; this is the call that makes one and returns its id."
+            params {
+                provider: String = "The Google account: id, or a unique prefix of its name.",
+                name: Option<String> = "Folder name inside `Superbackup`. Defaults to this machine's own folder name, the same one its other destinations use.",
             }
 
         // ------------------------------------------------- snapshots / restore

@@ -16,7 +16,7 @@ use crate::cli::args::{
     DestinationMaintainArgs, DestinationRemoveArgs, GitCommand, GitListArgs, JobAddArgs,
     JobCommand, JobEditArgs, JobListArgs, JobPreviewArgs, JobRemoveArgs, JobTemplate,
     PassphraseMode, ProjectCommand, ProviderAddArgs, ProviderCommand, ProviderEditArgs,
-    ProviderFlavour, ProviderRemoveArgs,
+    ProviderFlavour, ProviderGoogleSignInArgs, ProviderRemoveArgs,
 };
 use crate::cli::client::{reply, Daemon, Start};
 use crate::cli::context::Ctx;
@@ -502,6 +502,7 @@ fn location_of(kind: &DestinationKind) -> String {
         | DestinationKind::OneDrive { path, .. }
         | DestinationKind::LocalMirror { path } => path.display().to_string(),
         DestinationKind::S3 { bucket, prefix, .. } => format!("s3://{bucket}/{prefix}"),
+        DestinationKind::GoogleDrive { folder_path, .. } => format!("Google Drive/{folder_path}"),
     }
 }
 
@@ -709,8 +710,39 @@ fn destination_kind(
             credential_override: None,
         });
     }
+    if let Some(needle) = &args.google_drive {
+        let provider = resolve_provider(daemon, needle)?;
+        if !provider.kind.is_google() {
+            return Err(CliError::usage(format!(
+                "{} is not a Google account, so it has no Drive",
+                provider.name
+            ))
+            .with_hint("Sign in to one with `superbackup provider google-sign-in`."));
+        }
+        // The daemon makes the folder, or finds the one an earlier setup
+        // made: the sign-in is in its vault, and a folder this process
+        // invented an id for would not exist.
+        let folder = reply!(
+            daemon,
+            Request::GoogleEnsureFolder { provider: provider.id.to_string(), name: None },
+            GoogleFolder
+        )?;
+        if folder.repository_present && !args.connect_existing {
+            ctx.ui.warn(format!(
+                "{} in that Drive already holds a backup repository. Creating another one \
+                 there will be refused; pass --connect-existing to use the one that is there.",
+                folder.folder_path
+            ));
+        }
+        return Ok(DestinationKind::GoogleDrive {
+            provider_id: provider.id,
+            folder_id: folder.folder_id,
+            folder_path: folder.folder_path,
+        });
+    }
     Err(CliError::usage("say where the backups go").with_hint(
-        "Pass one of --local PATH, --onedrive, --s3 PROVIDER --bucket NAME, or --mirror PATH.",
+        "Pass one of --local PATH, --onedrive, --s3 PROVIDER --bucket NAME, \
+         --google-drive PROVIDER, or --mirror PATH.",
     ))
 }
 
@@ -780,6 +812,7 @@ fn default_name(kind: &DestinationKind) -> String {
             account.clone().unwrap_or_else(|| "onedrive".to_string())
         }
         DestinationKind::S3 { bucket, .. } => bucket.clone(),
+        DestinationKind::GoogleDrive { .. } => "google-drive".to_string(),
     }
 }
 
@@ -1028,6 +1061,7 @@ pub fn provider(ctx: &mut Ctx, command: ProviderCommand) -> CliResult<Outcome> {
         ProviderCommand::Test { provider } => provider_test(ctx, &daemon, &provider),
         ProviderCommand::Rotate { provider } => provider_rotate(ctx, &daemon, &provider),
         ProviderCommand::UsedBy { provider } => provider_used_by(ctx, &daemon, &provider),
+        ProviderCommand::GoogleSignIn(args) => provider_google_sign_in(ctx, &daemon, args),
     }
 }
 
@@ -1047,6 +1081,9 @@ fn provider_list(ctx: &mut Ctx, daemon: &Daemon) -> CliResult<Outcome> {
             all_destinations.iter().filter(|d| d.kind.provider_id() == Some(&provider.id)).count();
         let (endpoint, region) = match &provider.kind {
             ProviderKind::S3 { endpoint, region, .. } => (endpoint.clone(), region.clone()),
+            // A Google account has no endpoint and no region. Which account
+            // it is, is the thing a person scanning this column wants.
+            ProviderKind::GoogleDrive { .. } => (provider.location_summary(), String::new()),
         };
         table.push(vec![
             Cell::new(provider.name.clone()),
@@ -1074,6 +1111,27 @@ fn provider_show(ctx: &mut Ctx, daemon: &Daemon, needle: &str) -> CliResult<Outc
             // there will not be one.
             ctx.ui.field("Access key", credentials.access_key_ref.as_str(), pad);
             ctx.ui.field("Secret key", credentials.secret_key_ref.as_str(), pad);
+        }
+        ProviderKind::GoogleDrive {
+            client_id,
+            client_secret_ref,
+            refresh_token_ref,
+            account_email,
+            signed_in_at,
+            sign_in_expires_at,
+            ..
+        } => {
+            ctx.ui.field("Service", "Google Drive", pad);
+            ctx.ui.field("Account", account_email.as_deref().unwrap_or("not signed in"), pad);
+            // The client ID is not a secret: it is in the address bar of
+            // every sign-in.
+            ctx.ui.field("Client ID", client_id, pad);
+            ctx.ui.field("Client secret", client_secret_ref.as_str(), pad);
+            ctx.ui.field("Sign-in", refresh_token_ref.as_str(), pad);
+            ctx.ui.field("Signed in", format::opt_timestamp_local(*signed_in_at), pad);
+            if sign_in_expires_at.is_some() {
+                ctx.ui.field("Sign-in ends", format::opt_timestamp_local(*sign_in_expires_at), pad);
+            }
         }
     }
     ctx.ui.field("Last checked", format::opt_timestamp_local(provider.last_verified_at), pad);
@@ -1188,6 +1246,15 @@ fn provider_edit(ctx: &mut Ctx, daemon: &Daemon, args: ProviderEditArgs) -> CliR
                 changes.push(format!("region is now {new}"));
             }
         }
+        ProviderKind::GoogleDrive { .. } => {
+            if args.endpoint.is_some() || args.region.is_some() {
+                return Err(CliError::usage(format!(
+                    "{} is a Google account, which has no endpoint or region. To change its \
+                     client or account, run `superbackup provider google-sign-in --provider {}`.",
+                    provider.name, provider.name
+                )));
+            }
+        }
     }
     if changes.is_empty() {
         return Err(CliError::usage(format!("nothing to change on {}", provider.name)));
@@ -1280,6 +1347,134 @@ fn provider_rotate(ctx: &mut Ctx, daemon: &Daemon, needle: &str) -> CliResult<Ou
     ctx.ui.line(format!("Replaced the credentials for {}.", updated.name));
     ctx.ui.line(format!("Check them with `superbackup provider test {}`.", updated.name));
     Outcome::data(updated)
+}
+
+/// Sign in to Google, from a terminal.
+///
+/// The daemon does the signing in: it listens for Google's answer, exchanges
+/// it, and stores what comes back. This process only says which client to
+/// use, shows the address, and waits. That is why nothing here can leak the
+/// refresh token — it never has it.
+///
+/// The client secret arrives one of three ways and never as an argument: it
+/// is already in the vault (`--provider`), it is in Google's own file
+/// (`--client-file`), or it is typed at a prompt that does not echo.
+fn provider_google_sign_in(
+    ctx: &mut Ctx,
+    daemon: &Daemon,
+    args: ProviderGoogleSignInArgs,
+) -> CliResult<Outcome> {
+    use superbackup_core::google::{check_client_id, ImportedClient};
+    use superbackup_core::ipc::protocol::GoogleSignInState;
+
+    let (provider, client_id, client_secret) = if let Some(needle) = &args.provider {
+        let provider = resolve_provider(daemon, needle)?;
+        if !provider.kind.is_google() {
+            return Err(CliError::usage(format!("{} is not a Google account", provider.name)));
+        }
+        (Some(provider.id.to_string()), None, None)
+    } else if let Some(path) = &args.client_file {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| CliError::usage(format!("could not read {}: {e}", path.display())))?;
+        let client = ImportedClient::parse(&text).map_err(CliError::usage)?;
+        (None, Some(client.client_id), Some(SecretString::new(client.client_secret)))
+    } else if let Some(id) = &args.client_id {
+        let id = id.trim().to_string();
+        check_client_id(&id).map_err(|problem| CliError::usage(problem.message()))?;
+        let secret = prompt::from_terminal(ctx, "Client secret: ")?;
+        (None, Some(id), Some(SecretString::new(secret)))
+    } else {
+        return Err(CliError::usage("say which Google client to sign in with").with_hint(
+            "Pass --client-file PATH (Google's downloaded JSON), --client-id ID, or \
+             --provider NAME to sign in again. docs/GOOGLE_DRIVE.md describes how to create \
+             the client.",
+        ));
+    };
+
+    let started = reply!(
+        daemon,
+        Request::GoogleSignInStart { provider, client_id, client_secret, name: args.name.clone() },
+        GoogleSignIn
+    )?;
+    let Some(address) = started.auth_url.clone() else {
+        return Err(CliError::protocol("the daemon started a sign-in but gave no address for it"));
+    };
+    // On stderr, and not silenced by --quiet or --json: without the address
+    // there is no way to finish what was asked for.
+    ctx.ui.announce("Open this address in a browser on this machine and approve the request:");
+    ctx.ui.announce(format!("  {address}"));
+    // Only ever for a person at a terminal. A script, a pipe or a test gets
+    // the address and nothing is launched on its behalf.
+    let for_a_person = ctx.ui.out_is_tty && !ctx.ui.json;
+    if !args.no_browser && for_a_person && open::that_detached(&address).is_ok() {
+        ctx.ui.note("Your browser should have opened it.");
+    }
+    ctx.ui.note("Waiting for Google. Press Ctrl-C to cancel.");
+
+    let session = started.session.clone();
+    let finished = loop {
+        let interrupted = daemon.block_on(async {
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => false,
+                _ = tokio::signal::ctrl_c() => true,
+            }
+        });
+        if interrupted {
+            // Close the listener rather than leave it open for five minutes.
+            let _ = daemon.request(Request::GoogleSignInCancel { session: session.clone() });
+            return Err(CliError::new(ErrorCode::JobCancelled, "the sign-in was cancelled"));
+        }
+        let now =
+            reply!(daemon, Request::GoogleSignInStatus { session: session.clone() }, GoogleSignIn)?;
+        if now.state != GoogleSignInState::Pending {
+            break now;
+        }
+    };
+
+    match finished.state {
+        GoogleSignInState::Completed => {
+            let Some(provider) = finished.provider else {
+                return Err(CliError::protocol(
+                    "the daemon reported a finished sign-in without the account it stored",
+                ));
+            };
+            let account = provider.google();
+            let who = account
+                .as_ref()
+                .and_then(|a| a.account_email)
+                .unwrap_or("an account Google did not name");
+            ctx.ui.line(format!("Signed in to Google Drive as {who}. Saved as {}.", provider.name));
+            if let Some(ends) = account.as_ref().and_then(|a| a.sign_in_expires_at) {
+                ctx.ui.warn(format!(
+                    "Google gave this sign-in an expiry: {}. That is what it does while the \
+                     app is still in Testing; publish it in Google Cloud and sign in again, or \
+                     backups to Drive stop that day.",
+                    ends.format("%Y-%m-%d")
+                ));
+            }
+            ctx.ui.line(format!(
+                "Add a destination with `superbackup destination add --google-drive \"{}\"`.",
+                provider.name
+            ));
+            Outcome::data(provider)
+        }
+        GoogleSignInState::Cancelled => {
+            Err(CliError::new(ErrorCode::JobCancelled, "the sign-in was cancelled"))
+        }
+        GoogleSignInState::Failed | GoogleSignInState::Pending => {
+            let Some(failure) = finished.error else {
+                return Err(CliError::new(ErrorCode::Remote, "Google did not accept the sign-in"));
+            };
+            let mut hint = failure.hint.clone().unwrap_or_default();
+            if let Some(step) = failure.fix_step {
+                hint.push_str(&format!(" (Step {} in docs/GOOGLE_DRIVE.md.)", step.number()));
+            }
+            if let Some(url) = &failure.help_url {
+                hint.push_str(&format!(" {url}"));
+            }
+            Err(CliError::new(ErrorCode::Remote, failure.message).with_hint(hint))
+        }
+    }
 }
 
 fn provider_used_by(ctx: &mut Ctx, daemon: &Daemon, needle: &str) -> CliResult<Outcome> {

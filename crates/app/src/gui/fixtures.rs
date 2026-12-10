@@ -40,6 +40,11 @@ pub const DEST_MIRROR: Uuid = Uuid::from_u128(0x22220000_0000_4000_8000_00000000
 
 pub const PROVIDER_STORJ: Uuid = Uuid::from_u128(0x33330000_0000_4000_8000_000000000001);
 pub const PROVIDER_B2: Uuid = Uuid::from_u128(0x33330000_0000_4000_8000_000000000002);
+/// A Google account. Not part of [`providers`]: the fixture machine has two
+/// bucket providers and every count and screenshot was built on that. A shot
+/// or test that is about Google Drive adds it with [`add_google`].
+pub const PROVIDER_GOOGLE: Uuid = Uuid::from_u128(0x33330000_0000_4000_8000_000000000003);
+pub const DEST_GOOGLE: Uuid = Uuid::from_u128(0x22220000_0000_4000_8000_000000000005);
 
 pub const RUN_ACTIVE: Uuid = Uuid::from_u128(0x44440000_0000_4000_8000_000000000001);
 pub const RUN_PARTIAL: Uuid = Uuid::from_u128(0x44440000_0000_4000_8000_000000000002);
@@ -533,6 +538,62 @@ pub fn snapshot() -> StatusSnapshot {
         uptime_seconds: 273_600,
         generated_at: Utc::now(),
     }
+}
+
+/// A signed-in Google account, with its own OAuth client.
+///
+/// `expires` gives the sign-in the finite life Google hands out while the
+/// app is still in Testing, which is the state the interface has to warn
+/// about. Every value here is made up; the client ID belongs to nobody.
+pub fn google_provider(expires: bool) -> StorageProvider {
+    let (client_secret_ref, refresh_token_ref) = ProviderKind::google_secret_refs(&PROVIDER_GOOGLE);
+    StorageProvider {
+        id: PROVIDER_GOOGLE,
+        name: "Google Drive (personal)".into(),
+        kind: ProviderKind::GoogleDrive {
+            client_id: "482913057746-k3f0q9d2m7v1x8b5.apps.googleusercontent.com".into(),
+            client_secret_ref,
+            refresh_token_ref,
+            account_email: Some("andreas@example.com".into()),
+            account_name: Some("Andreas".into()),
+            signed_in_at: Some(Utc::now() - Duration::days(3)),
+            sign_in_expires_at: expires.then(|| Utc::now() + Duration::days(4)),
+        },
+        notes: String::new(),
+        created_at: Utc::now() - Duration::days(3),
+        last_verified_at: Some(Utc::now() - Duration::hours(5)),
+    }
+}
+
+/// A repository in that account's Drive.
+pub fn google_destination() -> Destination {
+    Destination {
+        shared: false,
+        id: DEST_GOOGLE,
+        name: "Google Drive offsite".into(),
+        kind: DestinationKind::GoogleDrive {
+            provider_id: PROVIDER_GOOGLE,
+            folder_id: "1FolderIdExampleOnly_0123456789".into(),
+            folder_path: "Superbackup/andreas-pc-a3f9c2d1".into(),
+        },
+        encryption: Some(EncryptionSettings::default()),
+        passphrase_ref: Some(SecretRef::new("repo", &DEST_GOOGLE)),
+        retention: RetentionPolicy::default(),
+        enabled: true,
+        auto_discovered: false,
+        bandwidth: None,
+        replicate_from: None,
+        created_at: Utc::now() - Duration::days(3),
+        last_verified_at: Some(Utc::now() - Duration::hours(5)),
+    }
+}
+
+/// Add the Google account and its destination to a seeded `Data`.
+pub fn add_google(data: &mut Data, expires: bool) {
+    data.providers.retain(|p| p.id != PROVIDER_GOOGLE);
+    data.destinations.retain(|d| d.id != DEST_GOOGLE);
+    data.providers.push(google_provider(expires));
+    data.destinations.push(google_destination());
 }
 
 /// Fill a `Data` with the fixture machine.

@@ -185,6 +185,12 @@ impl App {
             );
             return;
         }
+        // A Google account is not a form: nothing about it is typed in. It
+        // has a page of its own, and the S3 editor below never sees one.
+        if let Some(account) = existing.as_ref().filter(|p| p.kind.is_google()) {
+            self.show_google_account(ui, account);
+            return;
+        }
         self.screens.provider_editor.load(existing.as_ref());
 
         // Arrived here from a half-finished destination. Say so, and offer the
@@ -417,7 +423,10 @@ impl App {
             return None;
         };
         let ProviderKind::S3 { endpoint, region, tls, path_style, flavour, admin_url, .. } =
-            &mut draft.kind;
+            &mut draft.kind
+        else {
+            return None;
+        };
 
         let flavours: Vec<String> =
             S3Flavour::all().iter().map(|f| f.title().to_string()).collect();
@@ -720,7 +729,10 @@ impl App {
                 );
                 if copy_details {
                     let ProviderKind::S3 { endpoint, region, tls, path_style, flavour, .. } =
-                        &provider.kind;
+                        &provider.kind
+                    else {
+                        return;
+                    };
                     let block = format!(
                         "provider: {}\nflavour: {}\nendpoint: {endpoint}\nregion: {region}\ntls: {tls}\npath_style: {path_style}\nresult: {message}",
                         provider.name,
@@ -748,7 +760,9 @@ impl App {
         let Some((access, secret)) = self.screens.provider_editor.pending_credentials.take() else {
             return;
         };
-        let ProviderKind::S3 { credentials, .. } = &provider.kind;
+        let ProviderKind::S3 { credentials, .. } = &provider.kind else {
+            return;
+        };
         let (access_ref, secret_ref) =
             (credentials.access_key_ref.clone(), credentials.secret_key_ref.clone());
 

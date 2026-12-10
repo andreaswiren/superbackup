@@ -628,7 +628,7 @@ pub fn write_manifest_for_destinations(
             DestinationKind::LocalRepository { path }
             | DestinationKind::OneDrive { path, .. }
             | DestinationKind::LocalMirror { path } => Some((d.id, write_manifest(path, identity))),
-            DestinationKind::S3 { .. } => None,
+            DestinationKind::S3 { .. } | DestinationKind::GoogleDrive { .. } => None,
         })
         .collect()
 }
@@ -648,7 +648,7 @@ pub fn list_machines_for(destination: &Destination) -> Result<Vec<MachineRecord>
         DestinationKind::LocalRepository { path }
         | DestinationKind::OneDrive { path, .. }
         | DestinationKind::LocalMirror { path } => list_machines(path),
-        DestinationKind::S3 { .. } => Ok(Vec::new()),
+        DestinationKind::S3 { .. } | DestinationKind::GoogleDrive { .. } => Ok(Vec::new()),
     }
 }
 

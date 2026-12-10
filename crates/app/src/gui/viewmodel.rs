@@ -12,7 +12,7 @@
 use chrono::{DateTime, Duration, Utc};
 use uuid::Uuid;
 
-use superbackup_core::model::{Destination, Job, ProviderKind, Schedule, StorageProvider};
+use superbackup_core::model::{Destination, Job, Schedule, StorageProvider};
 use superbackup_core::state::{DestinationRun, Event, JobRun, JobSummary, RunStatus, Severity};
 
 use super::copy;
@@ -796,7 +796,8 @@ pub fn order_destinations<'a>(
         let kind_rank = match d.kind {
             superbackup_core::model::DestinationKind::LocalRepository { .. } => 0,
             superbackup_core::model::DestinationKind::OneDrive { .. } => 1,
-            superbackup_core::model::DestinationKind::S3 { .. } => 2,
+            superbackup_core::model::DestinationKind::S3 { .. }
+            | superbackup_core::model::DestinationKind::GoogleDrive { .. } => 2,
             superbackup_core::model::DestinationKind::LocalMirror { .. } => 3,
         };
         (if ticked.contains(&d.id) { 0 } else { 1 }, kind_rank, d.name.to_lowercase())
@@ -1259,6 +1260,7 @@ pub fn destination_location(destination: &Destination) -> String {
             path.display().to_string()
         }
         K::S3 { bucket, prefix, .. } => format!("s3://{bucket}/{prefix}"),
+        K::GoogleDrive { folder_path, .. } => format!("Google Drive/{folder_path}"),
     }
 }
 
@@ -1276,9 +1278,19 @@ pub fn destination_location_full(
 ) -> String {
     use superbackup_core::model::DestinationKind as K;
     match (&destination.kind, provider) {
+        // Whose Drive, for the same reason an S3 line names its endpoint: two
+        // accounts can each hold a `Superbackup` folder.
+        (K::GoogleDrive { folder_path, .. }, Some(provider)) => {
+            match provider.google().and_then(|g| g.account_email) {
+                Some(email) => format!("Google Drive ({email})/{folder_path}"),
+                None => destination_location(destination),
+            }
+        }
         (K::S3 { bucket, prefix, .. }, Some(provider)) => {
-            let ProviderKind::S3 { endpoint, .. } = &provider.kind;
-            let endpoint = endpoint.trim().trim_end_matches('/');
+            let Some(s3) = provider.s3() else {
+                return destination_location(destination);
+            };
+            let endpoint = s3.endpoint.trim().trim_end_matches('/');
             if endpoint.is_empty() {
                 return destination_location(destination);
             }

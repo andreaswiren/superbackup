@@ -27,6 +27,7 @@ Only these, and only because you configured them:
 |---|---|---|---|
 | A Kopia repository (local disk, external drive, network share, OneDrive folder) | Your file contents and metadata | N/A (local) or SMB | **Yes** — Kopia encrypts client-side |
 | An S3 bucket (StorJ, AWS, Backblaze, Wasabi, MinIO, R2) | Your file contents and metadata | **Yes** — HTTPS | **Yes** — Kopia encrypts client-side |
+| A folder in your Google Drive, by signing in with Google | Your file contents and metadata | **Yes** — HTTPS | **Yes** — Kopia encrypts client-side |
 | A folder mirror | Your files, **as plain readable copies** | N/A (local) | **No — by design** |
 | A shared config Git repository | Only the sealed vault file | **Yes** — HTTPS | **Yes** — the vault is encrypted |
 
@@ -40,8 +41,12 @@ Network connections superbackup makes at all:
 4. **To GitHub's releases API for superbackup itself**, to see whether a newer
    version has been published. Once a week by default, and whenever you press
    "Check for updates".
+5. **To Google**, only if you add a Google Drive destination by signing in —
+   see [What a Google sign-in discloses](#what-a-google-sign-in-discloses).
+   A Google Drive destination that uses the Drive app's folder makes no
+   connection at all from superbackup; the Drive app does its own.
 
-That is the complete list. There is no fifth.
+That is the complete list. There is no sixth.
 
 ### What an update check discloses
 
@@ -65,6 +70,42 @@ Neither affects backups. superbackup never installs an update by itself: it
 tells you one exists and you decide. Replacing the binary that is holding your
 repository keys, possibly mid-backup, is not a decision this application makes
 on your behalf.
+
+### What a Google sign-in discloses
+
+Nothing is sent to Google until you press **Sign in with Google**, and nothing
+ever is if you do not add a Google Drive destination that way. The sign-in
+uses an OAuth client **you** create in your own Google Cloud project; there is
+no client, project or server belonging to superbackup in between, and nobody
+but you and Google is party to it.
+
+Three Google hosts are contacted, and no others:
+
+| Host | When | What is sent |
+|---|---|---|
+| `accounts.google.com` | Your **browser** opens it when you sign in | Your client ID, the one permission being asked for (`drive.file`), a one-time challenge, and the local address to answer to (`http://127.0.0.1:<port>`). Your Google password goes from your browser to Google and never passes through superbackup. |
+| `oauth2.googleapis.com` | Once at sign-in, then whenever a short-lived access token is needed | Your client ID and client secret, with either the one-time code from the sign-in or the stored refresh token |
+| `www.googleapis.com` (Drive API) | At sign-in, when a destination is tested, and by Kopia during every backup, restore and check | An access token, and: a request for the signed-in account's e-mail address, display name and storage quota; the names `Superbackup` and your machine's folder name, to find or create the folder; and the encrypted repository files themselves |
+
+What Google can therefore know: that a client you own reads and writes files
+in one folder of your Drive, how much, and when — plus the folder's name,
+which contains this machine's name. What it cannot know is what you back up:
+every file Kopia uploads is encrypted on this machine first.
+
+superbackup asks for the `drive.file` permission and no other. With it, a
+program can reach only the files and folders it created itself. The rest of
+your Drive is not visible to superbackup, to Kopia, or to anyone who obtained
+the stored sign-in.
+
+The client secret and the refresh token are stored in the vault. While Kopia
+is running against a Drive destination they are also in a file in
+superbackup's data directory that only your user account can read; the file
+is deleted when Kopia exits, and any left behind by a crash is deleted at the
+next start. They are never placed on a command line, in the configuration
+file, or in a log.
+
+You can end the arrangement from Google's side at any time, at
+<https://myaccount.google.com/linkedapps>.
 
 ---
 
@@ -125,8 +166,9 @@ that are cancelled or fail.
 
 | File | Contents | Protection |
 |---|---|---|
-| `config.json` | Job definitions, folder paths, schedules, bucket names, endpoints — **no secrets** | Filesystem permissions (`0700` on Unix) |
-| `config.sbvault` | Every repository passphrase, S3 key pair, and token | Encrypted with your master passphrase |
+| `config.json` | Job definitions, folder paths, schedules, bucket names, endpoints; for a Google sign-in, the client ID, the account's e-mail address and the Drive folder's ID — **no secrets** | Filesystem permissions (`0700` on Unix) |
+| `config.sbvault` | Every repository passphrase, S3 key pair, and token, including a Google client secret and refresh token | Encrypted with your master passphrase |
+| `google-adc/` | A Google sign-in in the form Kopia reads, **only while a Kopia process is using it** | Readable by your user account only (`0600` on Unix, the profile's ACL on Windows); deleted when Kopia exits and swept at start-up |
 | `state.json` | Run history, timings, byte counts | Filesystem permissions |
 | `events.ndjson` | Activity log | Filesystem permissions; rotated per `log_retention_days` |
 | Kopia cache | Content indexes for speed | Filesystem permissions |
@@ -196,11 +238,13 @@ superbackup doctor --json
 # on Linux `ss -tp` or strace, on macOS Little Snitch or `lsof -i`.
 ```
 
-The source is public. Searching it for HTTP clients will find `reqwest` used in
-exactly three places: `remote.rs` (shared config), `kopia/install.rs` (fetching
-and verifying the Kopia binary), and `update.rs` (the release check). There is
-no analytics dependency in `Cargo.toml`, and `cargo deny` would flag one
-arriving transitively.
+The source is public. Searching it for HTTP clients will find `reqwest` used
+for exactly the connections listed above and nothing else: `remote.rs` and
+`git/forge.rs` (shared config and your Git host), `s3.rs` (listing buckets on
+your S3 endpoint), `kopia/install.rs` (fetching and verifying the Kopia
+binary), `update.rs` (the release check), and `google/` (the Google sign-in
+and the Drive folder). There is no analytics dependency in `Cargo.toml`, and
+`cargo deny` would flag one arriving transitively.
 
 ---
 

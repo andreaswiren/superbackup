@@ -42,6 +42,7 @@ pub mod dryrun;
 pub mod environment;
 pub mod events;
 pub mod executor;
+pub mod google;
 pub mod handler;
 pub mod keychain;
 pub mod keyexport;
@@ -174,6 +175,19 @@ pub async fn run(
     // 1. Single instance. Before anything is opened, and never by displacing
     //    whoever is already there.
     let guard = acquire_instance(&paths)?;
+
+    // Google credentials files exist only while the kopia process that reads
+    // them does, and are removed when its driver is dropped. A daemon that
+    // was killed never got to drop anything, so whatever is there now was
+    // left by one. Holding the instance guard is what makes this safe: no
+    // other daemon is using this directory.
+    let swept = superbackup_core::google::sweep_stale_credentials(&paths);
+    if swept > 0 {
+        tracing::warn!(
+            files = swept,
+            "removed Google credentials files left behind by a previous run"
+        );
+    }
 
     // 2. Configuration and vault. The vault stays locked.
     let store = open_store(&paths)?;

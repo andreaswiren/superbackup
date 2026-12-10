@@ -314,6 +314,13 @@ fn location(config: &Config, destination: &Destination) -> String {
                     format!("{endpoint} (region {region})")
                 }
                 Some(ProviderKind::S3 { endpoint, .. }) => endpoint.clone(),
+                // The configuration validator refuses a bucket that points at
+                // a Google account, so this is a document somebody edited by
+                // hand. Say what is there rather than inventing a host.
+                Some(ProviderKind::GoogleDrive { .. }) => {
+                    "unknown endpoint - the provider is a Google account, not a bucket host"
+                        .to_string()
+                }
                 // The provider is gone from the configuration. Say so rather
                 // than printing a bucket with no host, which cannot be used.
                 None => "unknown endpoint - the storage provider is missing".to_string(),
@@ -324,6 +331,22 @@ fn location(config: &Config, destination: &Destination) -> String {
                 format!("{bucket}/{}", prefix.trim_start_matches('/'))
             };
             format!("{key} on {endpoint}")
+        }
+        DestinationKind::GoogleDrive { provider_id, folder_id, folder_path } => {
+            // The folder id is what kopia needs and what cannot be read off a
+            // Drive window, so it is printed in full. It is not a secret: it
+            // opens nothing without a sign-in to the account that owns it.
+            let account = config
+                .provider(provider_id)
+                .and_then(|p| p.google())
+                .and_then(|g| g.account_email.map(str::to_string));
+            match account {
+                Some(email) => format!(
+                    "Google Drive folder \"{folder_path}\" (folder id {folder_id}) in the \
+                     account {email}"
+                ),
+                None => format!("Google Drive folder \"{folder_path}\" (folder id {folder_id})"),
+            }
         }
     }
 }
@@ -356,6 +379,15 @@ fn connect_command(config: &Config, destination: &Destination) -> String {
             cmd.push_str(" --access-key=... --secret-access-key=...");
             cmd
         }
+        // kopia finds the Google sign-in through an environment variable, not
+        // a flag, so the line alone is not enough and says what else it needs.
+        // `--embed-credentials` is deliberately not suggested: it writes the
+        // sign-in into kopia's own configuration file in the clear.
+        DestinationKind::GoogleDrive { folder_id, .. } => format!(
+            "kopia repository connect gdrive --folder-id=\"{folder_id}\"   (first set \
+             GOOGLE_APPLICATION_CREDENTIALS to a Google \"authorized_user\" credentials file \
+             for the account above)"
+        ),
         DestinationKind::LocalMirror { .. } => {
             "not a repository - the files are stored as ordinary copies".to_string()
         }

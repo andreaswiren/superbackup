@@ -41,6 +41,11 @@ in S3. It knows what a build cache is and skips it.
 - **OneDrive detection that works** — reads the real account registration, not
   a guess at `%USERPROFILE%\OneDrive`. Warns when Files On-Demand would
   dehydrate the repository.
+- **Google Drive, two ways** — sign in with Google and back up straight to
+  your Drive, with a permission that only reaches the files superbackup
+  creates; or use the folder the Google Drive app already syncs. Signing in
+  needs a Google client ID of your own, and the window walks you through
+  creating one, page by page. See [Google Drive](docs/GOOGLE_DRIVE.md).
 - **Developer-aware exclusions** — presets for `node_modules`, bundler caches,
   Rust `target`, virtualenvs, build output.
 - **Per-PC layout** — a self-describing `_superbackup/` manifest so a human can
@@ -202,6 +207,7 @@ Three things worth knowing up front:
 |---|---|
 | [Architecture](docs/ARCHITECTURE.md) | How it's built and why |
 | [Roadmap](docs/ROADMAP.md) | What is being built now, and what has been put off |
+| [Google Drive](docs/GOOGLE_DRIVE.md) | Both ways to back up to Drive, and the sign-in setup step by step |
 | [UX specification](design/UX_SPEC.md) | Every screen, state and string |
 | [Compliance](docs/compliance/) | Threat model, privacy, licences, EU CRA, SBOM |
 | [Contributing](CONTRIBUTING.md) | The rules that don't bend |

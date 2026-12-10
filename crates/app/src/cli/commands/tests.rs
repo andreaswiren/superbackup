@@ -601,6 +601,63 @@ fn provider_commands_never_print_a_secret() {
     assert!(listed.stdout.contains("No storage providers yet"));
 }
 
+/// The daemon the tests talk to ends every sign-in as cancelled, which is
+/// enough to check the two things that matter from this side: the address
+/// reaches a script on stderr, and the secret that was read from the file is
+/// printed nowhere.
+#[test]
+fn a_google_sign_in_shows_the_address_on_stderr_and_never_the_secret() {
+    let harness = Harness::start("google-sign-in");
+    let file = std::path::PathBuf::from(temp_path("client")).with_extension("json");
+    std::fs::write(
+        &file,
+        r#"{"installed":{"client_id":"482913057746-example0only.apps.googleusercontent.com",
+            "client_secret":"GOCSPX-ExampleOnlyNotReal_0123456789",
+            "redirect_uris":["http://localhost"]}}"#,
+    )
+    .expect("write the client file");
+    let result = run(
+        &harness,
+        &["provider", "google-sign-in", "--client-file", &file.display().to_string(), "--json"],
+    );
+    let _ = std::fs::remove_file(&file);
+
+    assert_eq!(result.code, exit::CANCELLED, "{}{}", result.stdout, result.stderr);
+    assert!(result.stderr.contains("http://127.0.0.1:9/"), "{}", result.stderr);
+    for stream in [&result.stdout, &result.stderr] {
+        assert!(!stream.contains("GOCSPX-"), "the client secret was printed: {stream}");
+    }
+}
+
+#[test]
+fn a_google_sign_in_with_no_client_says_how_to_name_one() {
+    let harness = Harness::start("google-no-client");
+    let result = run(&harness, &["provider", "google-sign-in"]);
+    assert_eq!(result.code, exit::USAGE);
+    assert!(result.stderr.contains("--client-file"), "{}", result.stderr);
+}
+
+/// A web client's file is the commonest wrong download, and it is refused
+/// here rather than after a round trip through Google.
+#[test]
+fn a_google_client_file_for_a_web_application_is_refused_before_anything_is_sent() {
+    let harness = Harness::start("google-web-client");
+    let file = std::path::PathBuf::from(temp_path("web-client")).with_extension("json");
+    std::fs::write(
+        &file,
+        r#"{"web":{"client_id":"1-x.apps.googleusercontent.com","client_secret":"GOCSPX-ExampleOnlyNotReal_0123456789"}}"#,
+    )
+    .expect("write the client file");
+    let result = run(
+        &harness,
+        &["provider", "google-sign-in", "--client-file", &file.display().to_string()],
+    );
+    let _ = std::fs::remove_file(&file);
+    assert_eq!(result.code, exit::USAGE);
+    assert!(result.stderr.contains("Desktop app"), "{}", result.stderr);
+    assert!(!result.stderr.contains("GOCSPX-"));
+}
+
 #[test]
 fn project_commands_say_exactly_what_is_missing() {
     let harness = Harness::start("project");

@@ -601,7 +601,7 @@ pub mod empty {
         title: "No destinations yet",
         body: "A destination is a place backups are written to: a local disk, a folder you already sync, or object storage.",
         primary: Some("Add a destination"),
-        secondary: Some("Learn about the four kinds"),
+        secondary: Some("Learn about the kinds"),
     };
     pub const DESTINATIONS_INJOB: Empty = Empty {
         title: "This job has nowhere to go",
@@ -611,7 +611,7 @@ pub mod empty {
     };
     pub const PROVIDERS: Empty = Empty {
         title: "No storage providers yet",
-        body: "A provider holds the endpoint and keys for an object-storage account. Define it once and reuse it for every bucket. Local disks and OneDrive folders do not need one.",
+        body: "A provider holds what it takes to reach an account: the endpoint and keys of an object-storage account, or a Google sign-in. Define it once and reuse it for every destination. Local disks and synced folders do not need one.",
         primary: Some("Add a storage provider"),
         secondary: None,
     };

@@ -15,6 +15,7 @@
 //!    │
 //!  kopia  ── drive the kopia CLI, parse its JSON progress
 //!  s3     ── ask an object store what it holds, and whether these keys work
+//!  google ── sign in to Google Drive, and lend kopia that sign-in
 //!  engine ── decide what to run, run it, throttle it, record it
 //!    │
 //!  ipc    ── expose all of the above to the tray, GUI and CLI
@@ -27,7 +28,10 @@
 //! 2. `config.json` never contains a secret — only [`model::SecretRef`]
 //!    handles resolved against the unlocked vault.
 //! 3. Secrets reach kopia through environment variables and stdin, never
-//!    through argv, which is world-readable on every supported platform.
+//!    through argv, which is world-readable on every supported platform. The
+//!    one secret kopia will only read from a *file* — a Google sign-in — is
+//!    written owner-only, for the lifetime of the driver that needs it, and
+//!    removed again: see [`google::adc`].
 //! 4. Anything written to a log, an event, an IPC response, or a notification
 //!    passes through redaction first.
 
@@ -42,6 +46,7 @@ pub mod engine;
 pub mod error;
 pub mod firstrun;
 pub mod git;
+pub mod google;
 pub mod ipc;
 pub mod kopia;
 pub mod model;

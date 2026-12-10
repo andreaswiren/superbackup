@@ -56,6 +56,21 @@ pub enum KopiaFailure {
     StorageAuth,
     /// The bucket named by the destination does not exist.
     BucketNotFound,
+    /// Google no longer accepts the stored sign-in: expired, or revoked.
+    ///
+    /// Its own variant rather than [`KopiaFailure::StorageAuth`] because the
+    /// remedy is a different one. Nobody has an access key to check; they
+    /// have a button that opens a browser.
+    GoogleSignInExpired,
+    /// Google does not know the OAuth client, or does not accept its secret.
+    GoogleClientRejected,
+    /// The Drive API is switched off in the Google Cloud project.
+    GoogleApiDisabled,
+    /// The Drive folder the repository lives in is gone, or was made with a
+    /// different Google client and so cannot be seen with this one.
+    GoogleFolderNotFound,
+    /// The storage service is asking us to slow down.
+    RateLimited,
     /// DNS, TCP, TLS or timeout failure talking to the object store.
     StorageUnreachable,
     /// Another process holds the repository, or an upgrade is in progress.
@@ -104,6 +119,21 @@ impl KopiaFailure {
                 "The storage provider rejected the access key for this destination."
             }
             KopiaFailure::BucketNotFound => "The bucket does not exist on this provider.",
+            KopiaFailure::GoogleSignInExpired => {
+                "Google no longer accepts superbackup's sign-in for this account."
+            }
+            KopiaFailure::GoogleClientRejected => {
+                "Google did not accept the client ID and client secret for this account."
+            }
+            KopiaFailure::GoogleApiDisabled => {
+                "The Google Drive API is not switched on in the Google Cloud project this account's client belongs to."
+            }
+            KopiaFailure::GoogleFolderNotFound => {
+                "The Google Drive folder for this destination cannot be found."
+            }
+            KopiaFailure::RateLimited => {
+                "The storage service is limiting how fast this account may be used right now."
+            }
             KopiaFailure::StorageUnreachable => "The storage provider could not be reached.",
             KopiaFailure::Locked => {
                 "The repository is in use by another process and cannot be modified right now."
@@ -148,6 +178,21 @@ impl KopiaFailure {
             }
             KopiaFailure::BucketNotFound => {
                 Some("Create the bucket at the provider, or correct the bucket name on the destination.")
+            }
+            KopiaFailure::GoogleSignInExpired => Some(
+                "Open the Google account under Storage providers and choose \"Sign in again\". If this happens every seven days, the app is still in \"Testing\" in the Google Cloud console: publish it, then sign in once more.",
+            ),
+            KopiaFailure::GoogleClientRejected => Some(
+                "Open the Google account under Storage providers and check the client ID and secret. If the client was deleted in the Google Cloud console — Google removes clients that go unused for six months — create a new one; the setup guide walks through it.",
+            ),
+            KopiaFailure::GoogleApiDisabled => Some(
+                "In the Google Cloud console, open the Google Drive API page for the project, press Enable, wait a minute, and run the backup again.",
+            ),
+            KopiaFailure::GoogleFolderNotFound => Some(
+                "If the folder was deleted, restore it from the bin in Google Drive. If the Google client was replaced, the folder made with the old one is invisible to the new one: sign in with the original client, or create a new destination.",
+            ),
+            KopiaFailure::RateLimited => {
+                Some("Nothing to do: superbackup tries again by itself. If it keeps happening, lower the upload parallelism or spread the jobs out.")
             }
             KopiaFailure::StorageUnreachable => {
                 Some("Check the network connection and the provider's endpoint and region.")
@@ -198,7 +243,10 @@ impl KopiaFailure {
         // fails the same way. The next scheduled run is the better bet.
         matches!(
             self,
-            KopiaFailure::StorageUnreachable | KopiaFailure::Locked | KopiaFailure::Timeout
+            KopiaFailure::StorageUnreachable
+                | KopiaFailure::RateLimited
+                | KopiaFailure::Locked
+                | KopiaFailure::Timeout
         )
     }
 }
@@ -218,6 +266,39 @@ impl KopiaFailure {
 ///   likely to drift. They are matched last and failing to match is harmless.
 const PATTERNS: &[(&str, KopiaFailure)] = &[
     ("invalid repository password", KopiaFailure::WrongPassword),
+    // Google Drive. Before everything else storage-shaped, because Google's
+    // errors arrive wrapped in kopia's — `unable to read format blob: …
+    // googleapi: Error 403: … accessNotConfigured` — and matching the wrapper
+    // first would report a project with the API switched off as "there is no
+    // repository here yet", with a button offering to create one.
+    //
+    // * `oauth2: "invalid_grant"` and friends — `golang.org/x/oauth2`, quoting
+    //   Google's token endpoint. Seen verbatim from kopia 0.23.1:
+    //   `oauth2: "invalid_client" "The OAuth client was not found."`.
+    // * `could not find default credentials` — `golang.org/x/oauth2/google`,
+    //   when `GOOGLE_APPLICATION_CREDENTIALS` names nothing usable. The driver
+    //   always sets it, so this means the file was removed under a running
+    //   kopia; signing in again is still the thing that fixes it.
+    // * `accessNotConfigured`, `storageQuotaExceeded`, `userRateLimitExceeded`
+    //   — the `reason` field of a Drive API error, which `googleapi.Error`
+    //   prints after the message.
+    // * `googleapi: Error 404` — a folder id Drive does not know. A missing
+    //   *blob* never produces this: kopia looks blobs up by listing the
+    //   folder, and reports its own `BLOB not found`.
+    ("invalid_grant", KopiaFailure::GoogleSignInExpired),
+    ("token has been expired or revoked", KopiaFailure::GoogleSignInExpired),
+    ("could not find default credentials", KopiaFailure::GoogleSignInExpired),
+    ("invalid_client", KopiaFailure::GoogleClientRejected),
+    ("unauthorized_client", KopiaFailure::GoogleClientRejected),
+    ("deleted_client", KopiaFailure::GoogleClientRejected),
+    ("accessnotconfigured", KopiaFailure::GoogleApiDisabled),
+    ("service_disabled", KopiaFailure::GoogleApiDisabled),
+    ("has not been used in project", KopiaFailure::GoogleApiDisabled),
+    ("storagequotaexceeded", KopiaFailure::DiskFull),
+    ("storage quota has been exceeded", KopiaFailure::DiskFull),
+    ("userratelimitexceeded", KopiaFailure::RateLimited),
+    ("ratelimitexceeded", KopiaFailure::RateLimited),
+    ("googleapi: error 404", KopiaFailure::GoogleFolderNotFound),
     // `repo/blob` when `sync-to` finds a format blob with a different unique
     // id. Checked before the generic "existing data" patterns, because it is
     // the more specific statement of the same situation.
@@ -426,6 +507,11 @@ mod tests {
             KopiaFailure::NotConnected,
             KopiaFailure::StorageAuth,
             KopiaFailure::BucketNotFound,
+            KopiaFailure::GoogleSignInExpired,
+            KopiaFailure::GoogleClientRejected,
+            KopiaFailure::GoogleApiDisabled,
+            KopiaFailure::GoogleFolderNotFound,
+            KopiaFailure::RateLimited,
             KopiaFailure::StorageUnreachable,
             KopiaFailure::Locked,
             KopiaFailure::SourceUnreadable,
@@ -474,6 +560,63 @@ mod tests {
         );
         assert_eq!(classify(repository), KopiaFailure::Locked);
         assert!(KopiaFailure::Locked.is_transient());
+    }
+
+    /// Real stderr from kopia 0.23.1's Drive backend, and the shapes Google's
+    /// API errors take inside it.
+    #[test]
+    fn googles_refusals_are_told_apart_and_none_is_mistaken_for_a_missing_repository() {
+        // Captured from `kopia repository connect gdrive` with a client ID
+        // Google has never heard of.
+        let unknown_client = concat!(
+            "can't connect to storage: unable to list from the folder: List in ListBlobs(",
+            "kopia-gdrive-storage-initializing-1796860516221096800): unexpected Google Drive ",
+            "error: Get \"https://www.googleapis.com/drive/v3/files?alt=json\": oauth2: ",
+            "\"invalid_client\" \"The OAuth client was not found.\"",
+        );
+        assert_eq!(classify(unknown_client), KopiaFailure::GoogleClientRejected);
+
+        let expired =
+            "unable to list: oauth2: \"invalid_grant\" \"Token has been expired or revoked.\"";
+        assert_eq!(classify(expired), KopiaFailure::GoogleSignInExpired);
+        assert_eq!(
+            classify(
+                "unable to initialize token source: google: could not find default credentials."
+            ),
+            KopiaFailure::GoogleSignInExpired
+        );
+
+        // Wrapped in kopia's own "unable to read format blob", which on its
+        // own means "no repository here". The API being off must win.
+        let api_off = concat!(
+            "unable to read format blob: googleapi: Error 403: Google Drive API has not been ",
+            "used in project 482913057746 before or it is disabled., accessNotConfigured",
+        );
+        assert_eq!(classify(api_off), KopiaFailure::GoogleApiDisabled);
+
+        let missing_folder =
+            "unable to list from the folder: googleapi: Error 404: File not found: 1AbC., notFound";
+        assert_eq!(classify(missing_folder), KopiaFailure::GoogleFolderNotFound);
+
+        let full = "error writing blob: googleapi: Error 403: The user's Drive storage quota has been exceeded., storageQuotaExceeded";
+        assert_eq!(classify(full), KopiaFailure::DiskFull);
+
+        let slow = "googleapi: Error 403: User rate limit exceeded., userRateLimitExceeded";
+        assert_eq!(classify(slow), KopiaFailure::RateLimited);
+        assert!(KopiaFailure::RateLimited.is_transient());
+
+        // An expired sign-in is not fixed by trying again in ninety seconds.
+        assert!(!KopiaFailure::GoogleSignInExpired.is_transient());
+        assert!(KopiaFailure::GoogleSignInExpired
+            .hint()
+            .unwrap_or_default()
+            .contains("Sign in again"));
+
+        // And an empty Drive folder is still simply "no repository yet".
+        assert_eq!(
+            classify("unable to read format blob: BLOB not found"),
+            KopiaFailure::RepositoryNotFound
+        );
     }
 
     #[test]

@@ -773,6 +773,78 @@ impl Handler for MockHandler {
         self.get_provider(_ctx, provider).await
     }
 
+    async fn google_sign_in_start(
+        &self,
+        _ctx: &RequestContext,
+        _provider: Option<String>,
+        _client_id: Option<String>,
+        client_secret: Option<SecretString>,
+        _name: Option<String>,
+    ) -> Result<GoogleSignInReply> {
+        let _guard = self.enter("google.sign_in_start").await?;
+        // Received and dropped: the mock keeps no secret anywhere.
+        drop(client_secret);
+        Ok(GoogleSignInReply {
+            session: "mock-session".into(),
+            state: GoogleSignInState::Pending,
+            // An address that goes nowhere: the mock must never send a client
+            // towards a real sign-in page.
+            auth_url: Some("http://127.0.0.1:9/o/oauth2/v2/auth?state=mock".into()),
+            gives_up_at: None,
+            provider: None,
+            error: None,
+        })
+    }
+
+    async fn google_sign_in_status(
+        &self,
+        _ctx: &RequestContext,
+        session: String,
+    ) -> Result<GoogleSignInReply> {
+        let _guard = self.enter("google.sign_in_status").await?;
+        Ok(GoogleSignInReply {
+            session,
+            state: GoogleSignInState::Cancelled,
+            auth_url: None,
+            gives_up_at: None,
+            provider: None,
+            error: None,
+        })
+    }
+
+    async fn google_sign_in_cancel(
+        &self,
+        _ctx: &RequestContext,
+        session: String,
+    ) -> Result<GoogleSignInReply> {
+        let _guard = self.enter("google.sign_in_cancel").await?;
+        Ok(GoogleSignInReply {
+            session,
+            state: GoogleSignInState::Cancelled,
+            auth_url: None,
+            gives_up_at: None,
+            provider: None,
+            error: None,
+        })
+    }
+
+    async fn google_ensure_folder(
+        &self,
+        _ctx: &RequestContext,
+        _provider: String,
+        name: Option<String>,
+    ) -> Result<GoogleFolderReply> {
+        let _guard = self.enter("google.ensure_folder").await?;
+        let name = name.unwrap_or_else(|| "this-pc".into());
+        Ok(GoogleFolderReply {
+            provider_id: Uuid::nil(),
+            folder_id: "1MockFolderId".into(),
+            folder_path: format!("Superbackup/{name}"),
+            created: true,
+            repository_present: false,
+        })
+    }
+
     async fn list_snapshots(
         &self,
         _ctx: &RequestContext,

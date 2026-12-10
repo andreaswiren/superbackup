@@ -483,10 +483,10 @@ impl App {
     }
 }
 
-/// The four destination kinds, with the trade-off line each one owes the user
+/// The destination kinds, with the trade-off line each one owes the user
 /// at the point of choice. The mirror's line is the one that matters most:
 /// nobody may believe a mirror is encrypted.
-pub const KIND_CHOICES: [(&str, &str); 4] = [
+pub const KIND_CHOICES: [(&str, &str); 5] = [
     (
         copy::kind::LOCAL_REPOSITORY,
         "Fastest. Same building, so it does not survive a fire or a theft.",
@@ -497,6 +497,9 @@ pub const KIND_CHOICES: [(&str, &str); 4] = [
     ),
     (copy::kind::S3, "Offsite and independent. Costs money and needs an account."),
     (copy::kind::MIRROR, "A plain readable copy. No history, no deduplication, no encryption."),
+    // Last, so the four that were here keep their positions: other screens
+    // know the mirror as index 3.
+    (crate::gui::copy_gdrive::KIND_PILL, crate::gui::copy_gdrive::KIND_TRADE_OFF),
 ];
 
 pub fn kind_icon(index: usize) -> Icon {
@@ -504,7 +507,8 @@ pub fn kind_icon(index: usize) -> Icon {
         0 => Icon::HardDrive,
         1 => Icon::Cloud,
         2 => Icon::Database,
-        _ => Icon::FolderSync,
+        3 => Icon::FolderSync,
+        _ => Icon::Cloud,
     }
 }
 
@@ -522,7 +526,14 @@ pub fn kind_for_index(
             prefix: String::new(),
             credential_override: None,
         },
-        _ => DestinationKind::LocalMirror { path },
+        3 => DestinationKind::LocalMirror { path },
+        // No account and no folder yet: the editor shows the route chooser
+        // until one of the two routes has been taken.
+        _ => DestinationKind::GoogleDrive {
+            provider_id: Uuid::nil(),
+            folder_id: String::new(),
+            folder_path: String::new(),
+        },
     }
 }
 
@@ -532,5 +543,6 @@ pub fn index_for_kind(kind: &DestinationKind) -> usize {
         DestinationKind::OneDrive { .. } => 1,
         DestinationKind::S3 { .. } => 2,
         DestinationKind::LocalMirror { .. } => 3,
+        DestinationKind::GoogleDrive { .. } => 4,
     }
 }

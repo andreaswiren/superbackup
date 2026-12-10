@@ -147,6 +147,14 @@ pub enum Intent {
     DeleteDestination(String),
     SaveProvider(String),
     DeleteProvider(String),
+    /// A Google sign-in being started, asked after, or cancelled. One intent
+    /// for all three: they answer with the same reply, and the reply carries
+    /// the session it is about.
+    GoogleSignIn,
+    /// This machine's folder being found or made in a Google account's Drive.
+    GoogleFolder(uuid::Uuid),
+    /// "Does this Google sign-in still work?", asked of one account.
+    GoogleAccountTest(uuid::Uuid),
     SecretRefs,
     /// Anything whose reply the interface does not need to route.
     Fire,

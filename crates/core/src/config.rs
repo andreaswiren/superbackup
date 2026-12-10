@@ -214,15 +214,45 @@ fn check_unique_names<'a>(
 fn validate_providers(config: &Config, report: &mut ValidationReport) {
     check_unique_names("providers", config.providers.iter().map(|p| (&p.id, &p.name)), report);
     for provider in &config.providers {
-        let ProviderKind::S3 { endpoint, .. } = &provider.kind;
-        let location = format!("providers[{}].endpoint", provider.name);
-        if endpoint.trim().is_empty() {
-            report.error(location, "an S3 provider needs an endpoint");
-        } else if endpoint.starts_with("http://") {
-            report.warn(
-                location,
-                "this endpoint is plain HTTP; credentials and backup data will cross the network unencrypted",
-            );
+        match &provider.kind {
+            ProviderKind::S3 { endpoint, .. } => {
+                let location = format!("providers[{}].endpoint", provider.name);
+                if endpoint.trim().is_empty() {
+                    report.error(location, "an S3 provider needs an endpoint");
+                } else if endpoint.starts_with("http://") {
+                    report.warn(
+                        location,
+                        "this endpoint is plain HTTP; credentials and backup data will cross the network unencrypted",
+                    );
+                }
+            }
+            ProviderKind::GoogleDrive { client_id, account_email, sign_in_expires_at, .. } => {
+                let name = &provider.name;
+                if let Err(problem) = crate::google::check_client_id(client_id) {
+                    report.error(format!("providers[{name}].client_id"), problem.message());
+                }
+                // A provider is saved the moment its client is known, which is
+                // before anybody has approved anything in a browser. A warning,
+                // because that is a state to finish rather than a broken file.
+                if account_email.as_deref().is_none_or(|e| e.trim().is_empty()) {
+                    report.warn(
+                        format!("providers[{name}]"),
+                        "this Google account has not been signed in to yet, so nothing can be \
+                         backed up to it",
+                    );
+                }
+                if let Some(expires) = sign_in_expires_at {
+                    report.warn(
+                        format!("providers[{name}].sign_in_expires_at"),
+                        format!(
+                            "Google gave this sign-in an expiry ({}); backups to Drive stop \
+                             then. This is what a Google Cloud app still in \"Testing\" does: \
+                             publish the app, then sign in again",
+                            expires.format("%Y-%m-%d")
+                        ),
+                    );
+                }
+            }
         }
         if config.destinations_using(&provider.id).is_empty() {
             report
@@ -241,12 +271,60 @@ fn validate_destinations(config: &Config, report: &mut ValidationReport) {
     for destination in &config.destinations {
         let name = &destination.name;
         match &destination.kind {
-            DestinationKind::S3 { provider_id, bucket, prefix, .. } => {
-                if config.provider(provider_id).is_none() {
+            DestinationKind::GoogleDrive { provider_id, folder_id, .. } => {
+                match config.provider(provider_id) {
+                    // Reported, never panicked on: a provider can be deleted
+                    // by hand from the file, or by an older build that did
+                    // not know what a destination of this kind points at.
+                    None => report.error(
+                        format!("destinations[{name}].provider_id"),
+                        format!(
+                            "the Google account this destination signs in with is gone (no \
+                             provider with id {provider_id}); choose or set up a Google \
+                             account for it again"
+                        ),
+                    ),
+                    Some(provider) if !provider.kind.is_google() => report.error(
+                        format!("destinations[{name}].provider_id"),
+                        format!(
+                            "{:?} is not a Google account, so a Google Drive destination \
+                             cannot sign in with it",
+                            provider.name
+                        ),
+                    ),
+                    Some(_) => {}
+                }
+                if folder_id.trim().is_empty() {
                     report.error(
+                        format!("destinations[{name}].folder_id"),
+                        "no Drive folder has been created for this destination yet",
+                    );
+                } else if !folder_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                {
+                    report.error(
+                        format!("destinations[{name}].folder_id"),
+                        "this is not a Google Drive folder id; it is the id superbackup \
+                         recorded when it created the folder, not a name or a link",
+                    );
+                }
+            }
+            DestinationKind::S3 { provider_id, bucket, prefix, .. } => {
+                match config.provider(provider_id) {
+                    None => report.error(
                         format!("destinations[{name}].provider_id"),
                         format!("no provider with id {provider_id}"),
-                    );
+                    ),
+                    Some(provider) if provider.kind.is_google() => report.error(
+                        format!("destinations[{name}].provider_id"),
+                        format!(
+                            "{:?} is a Google account, not an S3 provider, so a bucket \
+                             destination cannot use it",
+                            provider.name
+                        ),
+                    ),
+                    Some(_) => {}
                 }
                 if bucket.trim().is_empty() {
                     report.error(format!("destinations[{name}].bucket"), "bucket cannot be empty");
@@ -433,6 +511,29 @@ fn validate_replication(config: &Config, report: &mut ValidationReport) {
                          kopia reads the source through its stored connection profile and the \
                          destination through this destination's credentials, so both sets have \
                          to stay valid",
+                        source.name
+                    ),
+                );
+            }
+        }
+
+        // Drive → Drive across two Google accounts is the one pairing that
+        // cannot be made to work. kopia reads a Google sign-in from a single
+        // environment variable, and in a `sync-to` both ends are Google: the
+        // repository being read and the one being written would have to be
+        // two different accounts through one variable. Refused here, with the
+        // reason, rather than left to fail as an unexplained 404 on whichever
+        // folder the wrong account cannot see.
+        if let (DestinationKind::GoogleDrive { .. }, DestinationKind::GoogleDrive { .. }) =
+            (&source.kind, &destination.kind)
+        {
+            if source.kind.provider_id() != destination.kind.provider_id() {
+                report.error(
+                    &location,
+                    format!(
+                        "{name:?} and {:?} are in two different Google accounts, and kopia \
+                         can only be signed in to one of them while it copies. Put both in \
+                         the same Google account, or copy by way of a folder or a bucket.",
                         source.name
                     ),
                 );

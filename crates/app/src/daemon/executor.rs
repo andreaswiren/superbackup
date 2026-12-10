@@ -213,7 +213,13 @@ pub fn map_kopia_error(error: KopiaError) -> ExecutorError {
             | KopiaFailure::StorageAuth
             | KopiaFailure::BucketNotFound
             | KopiaFailure::PermissionDenied
-            | KopiaFailure::DiskFull => Retryable::Permanent,
+            | KopiaFailure::DiskFull
+            // Nothing about a Google sign-in mends itself between attempts:
+            // each of these waits for a person at a browser or a console.
+            | KopiaFailure::GoogleSignInExpired
+            | KopiaFailure::GoogleClientRejected
+            | KopiaFailure::GoogleApiDisabled
+            | KopiaFailure::GoogleFolderNotFound => Retryable::Permanent,
             _ => Retryable::Unknown,
         }
     };
@@ -713,7 +719,7 @@ pub fn build_driver_with(
 
     let provider =
         destination.kind.provider_id().and_then(|id| store.config().provider(id)).cloned();
-    if matches!(destination.kind, DestinationKind::S3 { .. }) && provider.is_none() {
+    if destination.kind.provider_id().is_some() && provider.is_none() {
         return Err(Error::Config(format!(
             "\"{}\" points at a storage provider that is no longer in the configuration",
             destination.name
@@ -736,9 +742,47 @@ pub fn build_driver_with(
             secrets.session_token = store.secret(token_ref)?;
         }
     }
+    if let Some(google) = google_credentials(store, destination, provider.as_ref())? {
+        secrets = secrets.with_google(google);
+    }
 
     KopiaDriver::new(binary, paths, destination, provider.as_ref(), secrets)
         .map_err(|e| Error::Kopia { status: e.status.unwrap_or(-1), stderr: e.message })
+}
+
+/// The Google sign-in a Drive destination runs kopia with, out of the vault.
+///
+/// `None` for every other kind of destination — and also for a Google account
+/// that has a client but no sign-in yet, or whose vault entries are gone. That
+/// second `None` is deliberate: the driver turns "a Drive destination with no
+/// credentials" into a sentence that says to sign in again, which is the
+/// remedy, where a bare "the vault has no entry for google.refresh-token:…"
+/// would read like corruption.
+///
+/// The values go from the vault into a [`GoogleCredentials`] and from there
+/// into a private file only kopia reads (see [`superbackup_core::google::adc`]).
+/// They are never formatted, logged or put on a command line.
+fn google_credentials(
+    store: &Store,
+    destination: &Destination,
+    provider: Option<&superbackup_core::model::StorageProvider>,
+) -> Result<Option<superbackup_core::google::GoogleCredentials>> {
+    if !matches!(destination.kind, DestinationKind::GoogleDrive { .. }) {
+        return Ok(None);
+    }
+    let Some(account) = provider.and_then(|p| p.google()) else {
+        return Ok(None);
+    };
+    let (Some(client_secret), Some(refresh_token)) =
+        (store.secret(account.client_secret_ref)?, store.secret(account.refresh_token_ref)?)
+    else {
+        return Ok(None);
+    };
+    Ok(Some(superbackup_core::google::GoogleCredentials {
+        client_id: account.client_id.to_string(),
+        client_secret,
+        refresh_token,
+    }))
 }
 
 /// Describe a destination as a `sync-to` target, resolving only the secrets it
@@ -763,7 +807,7 @@ pub fn build_sync_target(store: &Store, destination: &Destination) -> Result<Syn
 
     let provider =
         destination.kind.provider_id().and_then(|id| store.config().provider(id)).cloned();
-    if matches!(destination.kind, DestinationKind::S3 { .. }) && provider.is_none() {
+    if destination.kind.provider_id().is_some() && provider.is_none() {
         return Err(Error::Config(format!(
             "\"{}\" points at a storage provider that is no longer in the configuration",
             destination.name
@@ -778,6 +822,9 @@ pub fn build_sync_target(store: &Store, destination: &Destination) -> Result<Syn
         if let Some(token_ref) = &credentials.session_token_ref {
             secrets.session_token = store.secret(token_ref)?;
         }
+    }
+    if let Some(google) = google_credentials(store, destination, provider.as_ref())? {
+        secrets = secrets.with_google(google);
     }
 
     SyncTarget::new(destination, provider.as_ref(), secrets)

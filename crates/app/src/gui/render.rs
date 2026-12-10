@@ -27,7 +27,9 @@ use super::daemon::MockDaemon;
 use super::fixtures;
 use super::icons::Icon;
 use super::nav::{Route, SettingsSection};
+use super::screens::google_setup;
 use super::theme;
+use superbackup_core::google::SetupStep;
 
 /// A bucket listing for the gallery.
 ///
@@ -778,7 +780,225 @@ pub fn gallery() -> Vec<Shot> {
                 app.terminal.demo_menu();
             },
         },
+        // -- Google Drive: the chooser, every step of the setup, and what
+        //    is left on screen afterwards ---------------------------------
+        Shot {
+            name: "60-gdrive-chooser",
+            size: [1100.0, 1150.0],
+            dark: true,
+            setup: |app| app.go(Route::NewDestination),
+            // After the editor has made its draft, or the load resets it.
+            refine: Some(|app| google_kind(app, None)),
+        },
+        Shot {
+            name: "60b-gdrive-chooser-saved-connection",
+            size: [1100.0, 1250.0],
+            dark: false,
+            setup: |app| {
+                fixtures::add_google(&mut app.data, false);
+                app.go(Route::NewDestination);
+            },
+            refine: Some(|app| google_kind(app, None)),
+        },
+        Shot {
+            name: "61-gdrive-step1-project",
+            size: [1100.0, 820.0],
+            dark: true,
+            refine: None,
+            setup: |app| google_step(app, SetupStep::Project),
+        },
+        Shot {
+            name: "62-gdrive-step2-drive-api",
+            size: [1100.0, 820.0],
+            dark: true,
+            refine: None,
+            setup: |app| google_step(app, SetupStep::DriveApi),
+        },
+        Shot {
+            name: "63-gdrive-step3-consent",
+            size: [1100.0, 900.0],
+            dark: true,
+            refine: None,
+            setup: |app| google_step(app, SetupStep::Consent),
+        },
+        Shot {
+            name: "64-gdrive-step4-publish",
+            size: [1100.0, 900.0],
+            dark: true,
+            refine: None,
+            setup: |app| google_step(app, SetupStep::Publish),
+        },
+        Shot {
+            name: "64b-gdrive-step4-publish-light",
+            size: [1100.0, 900.0],
+            dark: false,
+            refine: None,
+            setup: |app| google_step(app, SetupStep::Publish),
+        },
+        Shot {
+            name: "65-gdrive-step5-client",
+            size: [1100.0, 900.0],
+            dark: true,
+            refine: None,
+            setup: |app| google_step(app, SetupStep::Client),
+        },
+        Shot {
+            name: "66-gdrive-step6-paste",
+            size: [1100.0, 820.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                google_step(app, SetupStep::Paste);
+                let state = &mut app.screens.google_setup;
+                state.client_id = SAMPLE_CLIENT_ID.into();
+                state.client_secret = "GOCSPX-ExampleOnlyNotReal_0123456789".into();
+                state.name = "Google Drive (personal)".into();
+            },
+        },
+        Shot {
+            name: "66b-gdrive-step6-secret-in-the-wrong-box",
+            size: [1100.0, 820.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                google_step(app, SetupStep::Paste);
+                // The commonest slip: the secret pasted where the ID goes.
+                app.screens.google_setup.client_id = "GOCSPX-ExampleOnlyNotReal_0123456789".into();
+            },
+        },
+        Shot {
+            name: "67-gdrive-step7-sign-in",
+            size: [1100.0, 1000.0],
+            dark: true,
+            refine: None,
+            setup: |app| google_step(app, SetupStep::SignIn),
+        },
+        Shot {
+            name: "67b-gdrive-step7-waiting",
+            size: [1100.0, 1000.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                google_step(app, SetupStep::SignIn);
+                app.screens.google_setup.sign_in = google_setup::SignIn::Waiting {
+                    session: "screenshot".into(),
+                    auth_url: "http://127.0.0.1:9/o/oauth2/v2/auth".into(),
+                    gives_up_at: None,
+                };
+                // Far enough in the future that the shot never polls.
+                app.screens.google_setup.last_poll =
+                    Some(std::time::Instant::now() + std::time::Duration::from_secs(3600));
+            },
+        },
+        Shot {
+            name: "67c-gdrive-sent-back-to-step2",
+            size: [1100.0, 900.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                google_step(app, SetupStep::SignIn);
+                // What the daemon reports when the Drive API was never
+                // enabled, taken from the error type itself so the shot
+                // shows the wording a person would really get.
+                let error = superbackup_core::google::GoogleError::DriveApiDisabled {
+                    project: Some("482913057746".into()),
+                };
+                let state = &mut app.screens.google_setup;
+                state.sent_back = Some((&error).into());
+                state.goto(SetupStep::DriveApi);
+            },
+        },
+        Shot {
+            name: "68-gdrive-step8-done",
+            size: [1100.0, 900.0],
+            dark: true,
+            refine: None,
+            setup: |app| google_done(app, false),
+        },
+        Shot {
+            name: "68b-gdrive-step8-done-sign-in-expires",
+            size: [1100.0, 1000.0],
+            dark: true,
+            refine: None,
+            setup: |app| google_done(app, true),
+        },
+        Shot {
+            name: "69-gdrive-destination-editor",
+            size: [1100.0, 900.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                fixtures::add_google(&mut app.data, false);
+                app.go(Route::DestinationEditor(fixtures::DEST_GOOGLE));
+            },
+        },
+        Shot {
+            name: "69b-gdrive-account",
+            size: [1100.0, 720.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                fixtures::add_google(&mut app.data, true);
+                app.go(Route::ProviderEditor(fixtures::PROVIDER_GOOGLE));
+            },
+        },
+        Shot {
+            name: "69c-gdrive-providers-list",
+            size: [1100.0, 720.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                fixtures::add_google(&mut app.data, false);
+                app.go(Route::Providers);
+            },
+        },
     ]
+}
+
+const SAMPLE_CLIENT_ID: &str = "482913057746-k3f0q9d2m7v1x8b5.apps.googleusercontent.com";
+
+/// Turn the destination being created into a Google Drive one: with no
+/// account, which is the route chooser, or with one already chosen.
+fn google_kind(app: &mut App, provider: Option<uuid::Uuid>) {
+    // No Drive app on the machine taking the screenshot may leak into it.
+    app.screens.destination_editor.gdrive = Some(Vec::new());
+    if let Some(draft) = &mut app.screens.destination_editor.draft {
+        draft.kind = superbackup_core::model::DestinationKind::GoogleDrive {
+            provider_id: provider.unwrap_or_else(uuid::Uuid::nil),
+            folder_id: String::new(),
+            folder_path: String::new(),
+        };
+    }
+}
+
+/// The setup wizard at one step, as a person who walked there would see it.
+fn google_step(app: &mut App, step: SetupStep) {
+    app.screens.google_setup = google_setup::State::fresh(true);
+    app.screens.google_setup.goto(step);
+    if step.number() >= SetupStep::SignIn.number() {
+        app.screens.google_setup.client_id = SAMPLE_CLIENT_ID.into();
+    }
+    app.go(Route::GoogleSetup);
+}
+
+/// The last step, after a sign-in the daemon reported as complete.
+fn google_done(app: &mut App, expires: bool) {
+    fixtures::add_google(&mut app.data, expires);
+    // The destination is what the wizard is about to create, not something
+    // that exists already.
+    app.data.destinations.retain(|d| d.id != fixtures::DEST_GOOGLE);
+    google_step(app, SetupStep::SignIn);
+    let state = &mut app.screens.google_setup;
+    state.provider = Some(fixtures::PROVIDER_GOOGLE);
+    state.folder =
+        google_setup::Folder::Ready(superbackup_core::ipc::protocol::GoogleFolderReply {
+            provider_id: fixtures::PROVIDER_GOOGLE,
+            folder_id: "1FolderIdExampleOnly_0123456789".into(),
+            folder_path: "Superbackup/andreas-pc-a3f9c2d1".into(),
+            created: true,
+            repository_present: false,
+        });
+    state.goto(SetupStep::Done);
 }
 
 /// A kopia probe that found a system binary and ran both commands.

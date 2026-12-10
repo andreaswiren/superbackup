@@ -827,6 +827,12 @@ pub fn destination_support(
     let user_account = account.sees_user_profile();
     match kind {
         DestinationKind::S3 { .. } => SupportLevel::Supported,
+        // Through the Drive API, with a sign-in that lives in the vault: no
+        // profile, no sync app, no session. This is the difference from a
+        // Google Drive *for Desktop* folder, which is a `LocalRepository` on a
+        // drive letter that exists only while the user is signed in to
+        // Windows, and is judged below as the mapped drive it is.
+        DestinationKind::GoogleDrive { .. } => SupportLevel::Supported,
 
         DestinationKind::OneDrive { .. } if !user_account => SupportLevel::unsupported(
             "The OneDrive folder lives inside your user profile, and the OneDrive sync app only \

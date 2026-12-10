@@ -643,6 +643,14 @@ pub struct DestinationAddArgs {
     #[arg(long, value_name = "BUCKET")]
     pub bucket: Option<String>,
 
+    /// A Kopia repository in the Drive of a Google account you have signed
+    /// in to with `provider google-sign-in`.
+    ///
+    /// Superbackup makes the folder itself, `Superbackup/<machine>`, because
+    /// its sign-in can only see folders it created.
+    #[arg(long, value_name = "PROVIDER", group = "kind")]
+    pub google_drive: Option<String>,
+
     /// Key prefix inside the bucket. Defaults to `superbackup/<machine>/`,
     /// which is what keeps several machines apart in one bucket.
     #[arg(long, value_name = "PREFIX")]
@@ -890,6 +898,15 @@ pub enum ProviderCommand {
         #[arg(value_name = "PROVIDER")]
         provider: String,
     },
+
+    /// Sign in to Google Drive with your own Google client, and keep the
+    /// sign-in as a provider that destinations can use.
+    ///
+    /// Prints an address to open in a browser, waits for you to approve the
+    /// request there, and stores the result in the vault. The client has to
+    /// be created in Google Cloud first: docs/GOOGLE_DRIVE.md walks through
+    /// it, and so does the window's "Set up Google sign-in".
+    GoogleSignIn(ProviderGoogleSignInArgs),
 }
 
 #[derive(Debug, Args)]
@@ -918,6 +935,36 @@ pub struct ProviderAddArgs {
     // the switch would mean shipping a control that does nothing. The property
     // still exists on `ProviderKind::S3` for future backends; it is simply not
     // presented as something the user can act on.
+}
+
+#[derive(Debug, Args)]
+pub struct ProviderGoogleSignInArgs {
+    /// Sign in again to a Google account superbackup already has, with the
+    /// client it was set up with. Nothing has to be typed.
+    #[arg(long, value_name = "PROVIDER", conflicts_with_all = ["client_id", "client_file"])]
+    pub provider: Option<String>,
+
+    /// The file Google's "Download JSON" button gives you for a Desktop app
+    /// client. Holds the client ID and its secret, so neither is typed.
+    #[arg(long, value_name = "PATH", conflicts_with = "client_id")]
+    pub client_file: Option<PathBuf>,
+
+    /// The client ID, ending in `.apps.googleusercontent.com`. The secret
+    /// that goes with it is asked for and never taken from the command line,
+    /// which would put it in your shell history and in the process list.
+    #[arg(long, value_name = "ID")]
+    pub client_id: Option<String>,
+
+    /// What to call the account in `provider list`. Defaults to
+    /// "Google Drive".
+    #[arg(long, short = 'n', value_name = "NAME")]
+    pub name: Option<String>,
+
+    /// Print the address and do not try to open a browser. The address
+    /// still has to be opened on this machine: Google sends its answer to
+    /// the browser's own computer.
+    #[arg(long)]
+    pub no_browser: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

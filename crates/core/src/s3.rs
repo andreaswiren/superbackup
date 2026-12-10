@@ -604,7 +604,18 @@ impl S3Endpoint {
     /// this module and kopia disagreed about TLS, "Test provider" would prove
     /// something about a connection the backup never makes.
     pub fn from_provider(provider: &StorageProvider) -> std::result::Result<S3Endpoint, S3Error> {
-        let ProviderKind::S3 { endpoint, region, tls, path_style, .. } = &provider.kind;
+        let ProviderKind::S3 { endpoint, region, tls, path_style, .. } = &provider.kind else {
+            // A Google account has no endpoint, no region and no buckets. Any
+            // caller that gets here asked an S3 question of the wrong kind of
+            // provider, and the answer is to say so rather than to sign a
+            // request to nowhere.
+            return Err(S3Error::Configuration {
+                detail: format!(
+                    "{:?} is a Google account, not an S3 provider, so it has no buckets.",
+                    provider.name
+                ),
+            });
+        };
         let (host, scheme_disables_tls) = crate::kopia::s3_endpoint_host(endpoint);
         if host.is_empty() {
             return Err(S3Error::Configuration {

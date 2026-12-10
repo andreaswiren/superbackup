@@ -176,14 +176,22 @@ impl Data {
         let mut inheriting = Vec::new();
         let mut overriding = Vec::new();
         for d in &self.destinations {
-            if let DestinationKind::S3 { provider_id, credential_override, .. } = &d.kind {
-                if provider_id == provider {
+            match &d.kind {
+                DestinationKind::S3 { provider_id, credential_override, .. }
+                    if provider_id == provider =>
+                {
                     if credential_override.is_some() {
                         overriding.push(d);
                     } else {
                         inheriting.push(d);
                     }
                 }
+                // A Drive destination has no credentials of its own to pin:
+                // it always signs in as its account.
+                DestinationKind::GoogleDrive { provider_id, .. } if provider_id == provider => {
+                    inheriting.push(d);
+                }
+                _ => {}
             }
         }
         (inheriting, overriding)

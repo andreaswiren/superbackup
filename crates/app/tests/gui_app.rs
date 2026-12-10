@@ -1428,3 +1428,186 @@ fn a_real_shell_in_the_dock_runs_what_is_typed() {
     drop(app);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// The Google Drive setup
+// ---------------------------------------------------------------------------
+//
+// Nothing here opens a browser or reaches Google. The window is in its
+// screenshot mode, where "open this address" records the address instead, and
+// the daemon is the mock, whose sign-in address points at a closed local port.
+
+use gui::screens::google_setup;
+use superbackup_core::google::SetupStep;
+
+/// The right-most thing one frame draws.
+fn widest_x(app: &mut App, ctx: &egui::Context, size: egui::Vec2) -> f32 {
+    for _ in 0..2 {
+        frame(app, ctx, size);
+    }
+    let output = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        },
+        |ctx| app.frame(ctx),
+    );
+    ctx.tessellate(output.shapes, 1.0)
+        .iter()
+        .filter_map(|p| match &p.primitive {
+            egui::epaint::Primitive::Mesh(mesh) => {
+                Some(mesh.vertices.iter().map(|v| v.pos.x).fold(0.0f32, f32::max))
+            }
+            _ => None,
+        })
+        .fold(0.0f32, f32::max)
+}
+
+/// Every step, at both supported window sizes, at its fullest: with the
+/// refusal card a failed sign-in adds above it.
+///
+/// The route-level check above only ever sees step 1. The first version of
+/// this screen passed it and still put the Continue button of every step
+/// outside a default-sized window, because the instructions were laid out to
+/// a fixed width beside a rail that had already taken a third of the room.
+#[test]
+fn no_step_of_the_google_setup_draws_outside_the_window() {
+    for size in [egui::vec2(1100.0, 720.0), egui::vec2(900.0, 600.0)] {
+        let (mut app, ctx, _handler) = seeded_app();
+        fixtures::add_google(&mut app.data, true);
+        for step in SetupStep::ALL {
+            for waiting in [false, true] {
+                app.screens.google_setup = google_setup::State::fresh(true);
+                let state = &mut app.screens.google_setup;
+                state.client_id =
+                    "482913057746-k3f0q9d2m7v1x8b5.apps.googleusercontent.com".to_string();
+                let error = superbackup_core::google::GoogleError::DriveApiDisabled {
+                    project: Some("482913057746".into()),
+                };
+                let mut failure: superbackup_core::ipc::protocol::GoogleSignInFailure =
+                    (&error).into();
+                failure.fix_step = Some(step);
+                state.sent_back = Some(failure);
+                if step == SetupStep::Done {
+                    state.provider = Some(fixtures::PROVIDER_GOOGLE);
+                    state.folder = google_setup::Folder::Ready(
+                        superbackup_core::ipc::protocol::GoogleFolderReply {
+                            provider_id: fixtures::PROVIDER_GOOGLE,
+                            folder_id: "1FolderIdExampleOnly_0123456789".into(),
+                            folder_path: "Superbackup/andreas-pc-a3f9c2d1".into(),
+                            created: true,
+                            repository_present: true,
+                        },
+                    );
+                }
+                if waiting {
+                    state.sign_in = google_setup::SignIn::Waiting {
+                        session: "test".into(),
+                        auth_url: "http://127.0.0.1:9/o/oauth2/v2/auth".into(),
+                        gives_up_at: None,
+                    };
+                    // Never due, so the frame asks the daemon nothing.
+                    state.last_poll =
+                        Some(std::time::Instant::now() + std::time::Duration::from_secs(3600));
+                }
+                state.goto(step);
+                app.go(gui::nav::Route::GoogleSetup);
+                let widest = widest_x(&mut app, &ctx, size);
+                assert!(
+                    widest <= size.x + 1.0,
+                    "{step:?} (waiting: {waiting}) at {size:?} laid out to x={widest:.0}, past \
+                     the window edge"
+                );
+            }
+        }
+        assert!(
+            app.screens.google_setup.opened.is_empty(),
+            "drawing the setup must not open anything"
+        );
+    }
+}
+
+/// The route chooser and the pages a finished setup leaves behind.
+#[test]
+fn the_google_drive_pages_fit_the_window_with_and_without_a_saved_account() {
+    for size in [egui::vec2(1100.0, 720.0), egui::vec2(900.0, 600.0)] {
+        for saved in [false, true] {
+            let (mut app, ctx, _handler) = seeded_app();
+            if saved {
+                fixtures::add_google(&mut app.data, true);
+            }
+            app.go(gui::nav::Route::NewDestination);
+            frame(&mut app, &ctx, size);
+            app.screens.destination_editor.gdrive = Some(Vec::new());
+            if let Some(draft) = &mut app.screens.destination_editor.draft {
+                draft.kind = superbackup_core::model::DestinationKind::GoogleDrive {
+                    provider_id: uuid::Uuid::nil(),
+                    folder_id: String::new(),
+                    folder_path: String::new(),
+                };
+            }
+            let widest = widest_x(&mut app, &ctx, size);
+            assert!(widest <= size.x + 1.0, "chooser (saved: {saved}) at {size:?}: x={widest:.0}");
+            if saved {
+                for route in [
+                    gui::nav::Route::DestinationEditor(fixtures::DEST_GOOGLE),
+                    gui::nav::Route::ProviderEditor(fixtures::PROVIDER_GOOGLE),
+                    gui::nav::Route::Providers,
+                    gui::nav::Route::Destinations,
+                ] {
+                    app.go(route.clone());
+                    let widest = widest_x(&mut app, &ctx, size);
+                    assert!(widest <= size.x + 1.0, "{route:?} at {size:?}: x={widest:.0}");
+                }
+            }
+        }
+    }
+}
+
+/// Pressing "Sign in with Google" asks the daemon, and what comes back is
+/// acted on: the address is opened (here, recorded), the secret is forgotten
+/// by the window, and when the daemon later says the sign-in ended the
+/// waiting stops.
+#[test]
+fn starting_a_google_sign_in_opens_the_daemons_address_and_forgets_the_secret() {
+    let (mut app, ctx, handler) = seeded_app();
+    let size = egui::vec2(1100.0, 720.0);
+    app.screens.google_setup = google_setup::State::fresh(true);
+    let state = &mut app.screens.google_setup;
+    state.client_id = "482913057746-k3f0q9d2m7v1x8b5.apps.googleusercontent.com".to_string();
+    state.client_secret = "GOCSPX-ExampleOnlyNotReal_0123456789".to_string();
+    state.name = "Google Drive".to_string();
+    state.goto(SetupStep::SignIn);
+    app.go(gui::nav::Route::GoogleSetup);
+    app.start_google_sign_in();
+    assert!(app.screens.busy(), "a sign-in in progress is something the window is waiting on");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline && app.screens.google_setup.opened.is_empty() {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        frame(&mut app, &ctx, size);
+    }
+    assert_eq!(handler.calls("google.sign_in_start"), 1);
+    assert_eq!(
+        app.screens.google_setup.opened,
+        vec!["http://127.0.0.1:9/o/oauth2/v2/auth?state=mock".to_string()],
+        "the address the daemon gave is the one address that is opened"
+    );
+    assert!(
+        app.screens.google_setup.client_secret.is_empty(),
+        "the window kept the client secret after the daemon had it"
+    );
+
+    // The mock ends every sign-in as cancelled the first time it is asked.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline
+        && app.screens.google_setup.sign_in != google_setup::SignIn::Cancelled
+    {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        frame(&mut app, &ctx, size);
+    }
+    assert_eq!(app.screens.google_setup.sign_in, google_setup::SignIn::Cancelled);
+    assert!(handler.calls("google.sign_in_status") >= 1);
+    assert!(!app.screens.busy());
+    assert_eq!(app.screens.google_setup.opened.len(), 1, "nothing was opened a second time");
+}

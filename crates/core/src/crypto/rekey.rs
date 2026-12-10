@@ -138,6 +138,13 @@ fn describe_location(kind: &DestinationKind) -> String {
         | DestinationKind::OneDrive { path, .. }
         | DestinationKind::LocalMirror { path } => path.display().to_string(),
         DestinationKind::S3 { bucket, prefix, .. } => format!("{bucket}/{prefix}"),
+        DestinationKind::GoogleDrive { folder_id, folder_path, .. } => {
+            if folder_path.trim().is_empty() {
+                format!("Google Drive folder {folder_id}")
+            } else {
+                format!("Google Drive/{folder_path}")
+            }
+        }
     }
 }
 

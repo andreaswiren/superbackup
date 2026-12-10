@@ -309,7 +309,7 @@ impl Icon {
         use superbackup_core::model::DestinationKind as K;
         match kind {
             K::LocalRepository { .. } => Icon::HardDrive,
-            K::OneDrive { .. } => Icon::Cloud,
+            K::OneDrive { .. } | K::GoogleDrive { .. } => Icon::Cloud,
             K::S3 { .. } => Icon::Database,
             K::LocalMirror { .. } => Icon::FolderSync,
         }

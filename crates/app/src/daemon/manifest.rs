@@ -92,7 +92,12 @@ pub fn write_now(
         DestinationKind::LocalRepository { path }
         | DestinationKind::OneDrive { path, .. }
         | DestinationKind::LocalMirror { path } => path.clone(),
-        DestinationKind::S3 { .. } => return ManifestOutcome::Unsupported,
+        // Neither is a folder this process can write a plain file into: a
+        // bucket takes objects, and a Drive folder is reached through an API
+        // by kopia alone.
+        DestinationKind::S3 { .. } | DestinationKind::GoogleDrive { .. } => {
+            return ManifestOutcome::Unsupported
+        }
     };
     match identity::write_manifest(&root, identity) {
         Ok(_) => ManifestOutcome::Written(

@@ -177,6 +177,9 @@ pub enum Route {
     DestinationEditor(Uuid),
     /// A destination being created, not yet saved.
     NewDestination,
+    /// The Google sign-in setup: eight steps, pushed over a destination that
+    /// is being created or an account being signed in to again.
+    GoogleSetup,
     Providers,
     ProviderEditor(Uuid),
     NewProvider,
@@ -208,9 +211,10 @@ impl Route {
             Route::Jobs | Route::JobDetail(_) | Route::JobEditor(_) | Route::Preview(_) => {
                 Section::Jobs
             }
-            Route::Destinations | Route::DestinationEditor(_) | Route::NewDestination => {
-                Section::Destinations
-            }
+            Route::Destinations
+            | Route::DestinationEditor(_)
+            | Route::NewDestination
+            | Route::GoogleSetup => Section::Destinations,
             Route::Providers | Route::ProviderEditor(_) | Route::NewProvider => Section::Providers,
             Route::Git => Section::Git,
             Route::Credentials => Section::Credentials,
@@ -229,6 +233,7 @@ impl Route {
                 | Route::JobEditor(_)
                 | Route::DestinationEditor(_)
                 | Route::NewDestination
+                | Route::GoogleSetup
                 | Route::ProviderEditor(_)
                 | Route::NewProvider
                 | Route::RunDetail(_)
@@ -264,6 +269,7 @@ impl Route {
             Route::DestinationEditor(super::fixtures::DEST_ONEDRIVE),
             Route::DestinationEditor(Uuid::nil()),
             Route::NewDestination,
+            Route::GoogleSetup,
             Route::Providers,
             Route::ProviderEditor(super::fixtures::PROVIDER_STORJ),
             Route::ProviderEditor(Uuid::nil()),

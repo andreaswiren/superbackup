@@ -80,6 +80,22 @@ it cannot be turned into a way to pass one.
 Superbackup will not run `ssh-add` on a protected key non-interactively, and
 that refusal is not a limitation to be worked around later.
 
+**The one secret that is written to disk in the clear: a Google sign-in, while
+Kopia is using it.** Kopia's Google Drive backend cannot be handed a sign-in
+through its environment or stdin; it finds one through Google's Application
+Default Credentials, which is a *file* named by
+`GOOGLE_APPLICATION_CREDENTIALS`. For a Drive destination superbackup
+therefore writes the client ID, client secret and refresh token to a file in
+its data directory — created `0600` on Unix, never created wide and narrowed
+afterwards; under the user-scoped ACL the directory inherits on Windows —
+keeps it for the life of the Kopia driver, and deletes it when the driver is
+dropped. A daemon that is killed runs no destructors, so the directory is
+swept at every start, before any driver exists. Only the file's *path* is in
+the child's environment. `--embed-credentials`, which would have Kopia store
+the credentials permanently in its own config file, is never used. What the
+file exposes if read is bounded by the `drive.file` scope: the files this
+client created in that Drive, and nothing else in the account.
+
 **Residual risk.** A local administrator or root can read another process's
 memory. Nothing in userspace prevents this and we do not pretend otherwise.
 

@@ -59,6 +59,15 @@ use uuid::Uuid;
 /// is a plain `#[serde(default)]` addition and the version stays at 2. The
 /// test is always "would an older build act wrongly?", and for a link nobody
 /// connects to the answer is no.
+///
+/// [`ProviderKind::GoogleDrive`] and [`DestinationKind::GoogleDrive`] did not
+/// earn one either, by the same test. They are new *variants* rather than new
+/// fields, so an older build cannot drop them and carry on: it fails to parse
+/// the document at all, which is a refusal — the safe behaviour — reached
+/// without a bump. Bumping would have bought a tidier sentence for that
+/// refusal at the price of locking every older build out of every
+/// configuration this one saves, including the ones with no Google Drive in
+/// them.
 pub const CONFIG_SCHEMA_VERSION: u32 = 2;
 
 /// How many `replicate_from` hops a chain may have.
@@ -787,7 +796,113 @@ impl StorageProvider {
     pub fn secret_refs(&self) -> Vec<&SecretRef> {
         match &self.kind {
             ProviderKind::S3 { credentials, .. } => credentials.refs(),
+            ProviderKind::GoogleDrive { client_secret_ref, refresh_token_ref, .. } => {
+                vec![client_secret_ref, refresh_token_ref]
+            }
         }
+    }
+
+    /// The S3 connection settings, when this is an S3 provider.
+    ///
+    /// Every S3 code path used to bind `let ProviderKind::S3 { .. } = &kind`
+    /// irrefutably, which was sound while the enum had one variant and stopped
+    /// compiling the day it had two. This is what those sites ask instead, so
+    /// "this is a Google account, not a bucket host" is a case each of them
+    /// answers on purpose rather than one the compiler had to point out.
+    pub fn s3(&self) -> Option<S3Settings<'_>> {
+        match &self.kind {
+            ProviderKind::S3 {
+                endpoint,
+                region,
+                credentials,
+                tls,
+                path_style,
+                flavour,
+                admin_url,
+            } => Some(S3Settings {
+                endpoint,
+                region,
+                credentials,
+                tls: *tls,
+                path_style: *path_style,
+                flavour: *flavour,
+                admin_url: admin_url.as_deref(),
+            }),
+            ProviderKind::GoogleDrive { .. } => None,
+        }
+    }
+
+    /// The Google sign-in this provider holds, when it is one.
+    pub fn google(&self) -> Option<GoogleAccount<'_>> {
+        match &self.kind {
+            ProviderKind::GoogleDrive {
+                client_id,
+                client_secret_ref,
+                refresh_token_ref,
+                account_email,
+                account_name,
+                signed_in_at,
+                sign_in_expires_at,
+            } => Some(GoogleAccount {
+                client_id,
+                client_secret_ref,
+                refresh_token_ref,
+                account_email: account_email.as_deref(),
+                account_name: account_name.as_deref(),
+                signed_in_at: *signed_in_at,
+                sign_in_expires_at: *sign_in_expires_at,
+            }),
+            ProviderKind::S3 { .. } => None,
+        }
+    }
+
+    /// One line saying where this provider's storage is, for lists and pickers:
+    /// the endpoint for S3, the signed-in address for Google.
+    pub fn location_summary(&self) -> String {
+        match &self.kind {
+            ProviderKind::S3 { endpoint, .. } => endpoint.clone(),
+            ProviderKind::GoogleDrive { account_email, .. } => match account_email {
+                Some(email) if !email.trim().is_empty() => format!("Google Drive · {email}"),
+                _ => "Google Drive · not signed in".to_string(),
+            },
+        }
+    }
+}
+
+/// A borrowed view of [`ProviderKind::S3`]. See [`StorageProvider::s3`].
+#[derive(Debug, Clone, Copy)]
+pub struct S3Settings<'a> {
+    pub endpoint: &'a str,
+    pub region: &'a str,
+    pub credentials: &'a S3Credentials,
+    pub tls: bool,
+    pub path_style: bool,
+    pub flavour: S3Flavour,
+    pub admin_url: Option<&'a str>,
+}
+
+/// A borrowed view of [`ProviderKind::GoogleDrive`]. See
+/// [`StorageProvider::google`].
+#[derive(Debug, Clone, Copy)]
+pub struct GoogleAccount<'a> {
+    pub client_id: &'a str,
+    pub client_secret_ref: &'a SecretRef,
+    pub refresh_token_ref: &'a SecretRef,
+    pub account_email: Option<&'a str>,
+    pub account_name: Option<&'a str>,
+    pub signed_in_at: Option<DateTime<Utc>>,
+    pub sign_in_expires_at: Option<DateTime<Utc>>,
+}
+
+impl GoogleAccount<'_> {
+    /// Has a sign-in been completed and stored?
+    ///
+    /// A provider exists from the moment its client ID is saved, which is
+    /// before anybody has approved anything in a browser. The e-mail address
+    /// is read back from Google at the end of a successful sign-in and at no
+    /// other time, so its presence is the record that one happened.
+    pub fn is_signed_in(&self) -> bool {
+        self.account_email.is_some_and(|e| !e.trim().is_empty())
     }
 }
 
@@ -848,6 +963,85 @@ pub enum ProviderKind {
         #[serde(default)]
         admin_url: Option<String>,
     },
+    /// A Google account, signed in to through the user's **own** OAuth client.
+    ///
+    /// # Why a provider, and not fields on the destination
+    ///
+    /// Because it is the same kind of thing an S3 provider is: an account and
+    /// the credentials for it, set up once and then pointed at by any number
+    /// of destinations. Setting up a Google OAuth client is ten minutes in a
+    /// cloud console; a second Drive destination — another machine's folder, a
+    /// copy-to target — must cost a click, not those ten minutes again. And
+    /// when Google revokes a sign-in, there is one thing to sign in to again
+    /// rather than one per destination.
+    ///
+    /// # What is here and what is not
+    ///
+    /// The client ID is not a secret — it appears in the address bar of every
+    /// sign-in — so it is stored in the clear, like an S3 endpoint. The client
+    /// secret and the refresh token are vault handles and nothing else. Google
+    /// documents a desktop client's secret as not confidential, but it is half
+    /// of what turns a stolen refresh token into access, and "not
+    /// confidential" is not "publish it".
+    ///
+    /// There is no access token here at all. One lasts an hour; superbackup
+    /// asks for a fresh one when it needs one and keeps it in memory.
+    ///
+    /// See [`crate::google`] for the sign-in itself and for how kopia is given
+    /// these credentials.
+    GoogleDrive {
+        /// `<project number>-<random>.apps.googleusercontent.com`.
+        client_id: String,
+        client_secret_ref: SecretRef,
+        refresh_token_ref: SecretRef,
+        /// The address Google reported for the account that approved the
+        /// sign-in. Display only: nothing authenticates with it. `None` until
+        /// a sign-in has completed.
+        #[serde(default)]
+        account_email: Option<String>,
+        #[serde(default)]
+        account_name: Option<String>,
+        #[serde(default)]
+        signed_in_at: Option<DateTime<Utc>>,
+        /// When Google said this sign-in stops working, if it said so.
+        ///
+        /// Google's token response carries `refresh_token_expires_in` when the
+        /// refresh token has a finite life. In practice that is an OAuth
+        /// consent screen still in "Testing", which gives every sign-in seven
+        /// days — after which backups to Drive stop, with nothing on Google's
+        /// side to say so. Recording the date is what lets the interface say
+        /// it a week early instead.
+        ///
+        /// `None` means Google set no expiry, which is the state to be in.
+        #[serde(default)]
+        sign_in_expires_at: Option<DateTime<Utc>>,
+    },
+}
+
+impl ProviderKind {
+    /// A short name for the kind, for lists that mix them.
+    pub fn title(&self) -> &'static str {
+        match self {
+            ProviderKind::S3 { flavour, .. } => flavour.title(),
+            ProviderKind::GoogleDrive { .. } => "Google Drive",
+        }
+    }
+
+    pub fn is_google(&self) -> bool {
+        matches!(self, ProviderKind::GoogleDrive { .. })
+    }
+
+    /// The vault handles a Google provider with this id owns.
+    ///
+    /// Minted by the daemon, never by a client, for the reason
+    /// [`S3Credentials::for_provider`] exists: a handle names the provider
+    /// that owns it, so it can only be made once the id is known.
+    pub fn google_secret_refs(provider_id: &Uuid) -> (SecretRef, SecretRef) {
+        (
+            SecretRef(format!("google.client-secret:{provider_id}")),
+            SecretRef(format!("google.refresh-token:{provider_id}")),
+        )
+    }
 }
 
 fn default_true() -> bool {
@@ -1114,6 +1308,35 @@ pub enum DestinationKind {
         #[serde(default)]
         credential_override: Option<S3Credentials>,
     },
+    /// Kopia repository in a Google Drive folder, written through the Drive
+    /// API as the user signed in to a [`ProviderKind::GoogleDrive`].
+    ///
+    /// Not to be confused with a `LocalRepository` whose path happens to be
+    /// inside a Google Drive for Desktop mount (see
+    /// [`crate::platform::gdrive`]): that one writes ordinary files and leaves
+    /// the uploading to Google's own app. This one needs no app, and a backup
+    /// is finished when kopia says it is, not when a sync client gets round to
+    /// it.
+    GoogleDrive {
+        /// The provider holding the sign-in.
+        provider_id: Uuid,
+        /// Drive's id for the folder the repository lives in.
+        ///
+        /// An id, not a path, because that is what both Drive and kopia's
+        /// `--folder-id` address by — a Drive folder can be renamed or moved
+        /// without its id changing, and two folders may share one name.
+        ///
+        /// The folder is always one superbackup **created itself**, with the
+        /// same OAuth client. The scope kopia asks for is `drive.file`, under
+        /// which a client can see only what it made; a folder the user picked
+        /// out of their existing Drive would be invisible to it.
+        folder_id: String,
+        /// Where that folder is, as a person would say it:
+        /// `Superbackup/awpc34-3d27b710`. Display only, recorded when the
+        /// folder was created and never used to find it again.
+        #[serde(default)]
+        folder_path: String,
+    },
     /// Straight file mirror — no repository, no encryption, no dedup. This is
     /// the "I want a plain readable copy" mode.
     LocalMirror { path: PathBuf },
@@ -1131,6 +1354,7 @@ impl DestinationKind {
             DestinationKind::LocalRepository { .. } => "Repository in a local folder",
             DestinationKind::OneDrive { .. } => "Repository in OneDrive",
             DestinationKind::S3 { .. } => "Repository in an S3 bucket",
+            DestinationKind::GoogleDrive { .. } => "Repository in Google Drive",
             // The one destination that deliberately is not a repository.
             DestinationKind::LocalMirror { .. } => "Folder mirror (no repository)",
         }
@@ -1145,14 +1369,20 @@ impl DestinationKind {
             DestinationKind::LocalRepository { path }
             | DestinationKind::OneDrive { path, .. }
             | DestinationKind::LocalMirror { path } => Some(path),
-            DestinationKind::S3 { .. } => None,
+            DestinationKind::S3 { .. } | DestinationKind::GoogleDrive { .. } => None,
         }
     }
     pub fn provider_id(&self) -> Option<&Uuid> {
         match self {
-            DestinationKind::S3 { provider_id, .. } => Some(provider_id),
+            DestinationKind::S3 { provider_id, .. }
+            | DestinationKind::GoogleDrive { provider_id, .. } => Some(provider_id),
             _ => None,
         }
+    }
+    /// True for a destination reached over the network with stored
+    /// credentials, rather than through a folder on this machine.
+    pub fn is_remote(&self) -> bool {
+        matches!(self, DestinationKind::S3 { .. } | DestinationKind::GoogleDrive { .. })
     }
     /// The credentials to use for this destination, given its provider.
     pub fn effective_credentials<'a>(
@@ -1163,7 +1393,10 @@ impl DestinationKind {
             DestinationKind::S3 { credential_override: Some(c), .. } => Some(c),
             DestinationKind::S3 { .. } => match provider.map(|p| &p.kind) {
                 Some(ProviderKind::S3 { credentials, .. }) => Some(credentials),
-                None => None,
+                // An S3 destination pointed at a Google account has no key
+                // pair to inherit. The validator reports the mismatch; this
+                // must simply not invent credentials for it.
+                Some(ProviderKind::GoogleDrive { .. }) | None => None,
             },
             _ => None,
         }
@@ -1188,6 +1421,40 @@ pub fn normalise_prefix(input: &str) -> String {
 /// The default prefix for a new S3 destination on this machine.
 pub fn default_s3_prefix(machine_slug: &str) -> String {
     format!("superbackup/{machine_slug}/")
+}
+
+/// The folder at the top of a Drive that every superbackup folder sits in.
+pub const GOOGLE_DRIVE_ROOT_FOLDER: &str = "Superbackup";
+
+/// The default Drive folder for this machine, as the two names to create:
+/// `Superbackup` and, inside it, the machine's own folder.
+///
+/// The same per-machine name the OneDrive and S3 destinations use
+/// ([`MachineIdentity::slug`]), so one person's three destinations for one PC
+/// are recognisably the same PC wherever they look.
+pub fn default_google_drive_folder(machine_slug: &str) -> [String; 2] {
+    [GOOGLE_DRIVE_ROOT_FOLDER.to_string(), sanitise_drive_folder_name(machine_slug)]
+}
+
+/// Make a name safe to use as one Drive folder.
+///
+/// Drive itself accepts almost anything, including `/`, which is exactly the
+/// problem: `folder_path` is shown as `Superbackup/<name>`, and a name with a
+/// slash in it would read as a folder that does not exist. Control characters
+/// go for the same reason they go everywhere. An empty result falls back to
+/// `this-pc` rather than creating a folder with no name.
+pub fn sanitise_drive_folder_name(input: &str) -> String {
+    let cleaned: String = input
+        .trim()
+        .chars()
+        .map(|c| if c == '/' || c == '\\' || c.is_control() { '-' } else { c })
+        .collect();
+    let cleaned = cleaned.trim_matches(|c: char| c == '.' || c.is_whitespace()).to_string();
+    if cleaned.is_empty() {
+        "this-pc".to_string()
+    } else {
+        cleaned.chars().take(120).collect()
+    }
 }
 
 // ---------------------------------------------------------------------------

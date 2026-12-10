@@ -202,6 +202,14 @@ impl Paths {
         self.cache_dir.join("kopia")
     }
 
+    /// Where the Google credentials files kopia reads are written, and from
+    /// where they are removed again. See [`crate::google::adc`]: a file here
+    /// exists only while a kopia process needs it, and anything found here at
+    /// start-up is a leftover.
+    pub fn google_credentials_dir(&self) -> PathBuf {
+        self.data_dir.join("google-adc")
+    }
+
     /// A bundled or downloaded kopia binary, when the user has no system one.
     pub fn bundled_kopia(&self) -> PathBuf {
         let exe = if cfg!(windows) { "kopia.exe" } else { "kopia" };

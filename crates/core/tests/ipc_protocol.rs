@@ -269,6 +269,16 @@ fn sample_requests() -> Vec<Request> {
             secret_access_key: secret("s3cr3t"),
             session_token: None,
         },
+        // google drive
+        Request::GoogleSignInStart {
+            provider: None,
+            client_id: Some("482913057746-example.apps.googleusercontent.com".into()),
+            client_secret: Some(secret("GOCSPX-ExampleOnlyNotReal_0123456789")),
+            name: Some("Google Drive (personal)".into()),
+        },
+        Request::GoogleSignInStatus { session: "abc".into() },
+        Request::GoogleSignInCancel { session: "abc".into() },
+        Request::GoogleEnsureFolder { provider: "google".into(), name: None },
         // snapshots
         Request::SnapshotList { destination: "drive".into(), job: None, limit: 50 },
         Request::SnapshotBrowse {

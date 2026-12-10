@@ -341,13 +341,13 @@ empty.sources.primary         = "Add folder…"
 empty.destinations.title      = "No destinations yet"
 empty.destinations.body       = "A destination is a place backups are written to: a local disk, a folder you already sync, or object storage."
 empty.destinations.primary    = "Add a destination"
-empty.destinations.secondary  = "Learn about the four kinds"
+empty.destinations.secondary  = "Learn about the kinds"
 
 empty.destinations.injob.title = "This job has nowhere to go"
 empty.destinations.injob.body = "Add a destination first, then choose it here."
 
 empty.providers.title         = "No storage providers yet"
-empty.providers.body          = "A provider holds the endpoint and keys for an object-storage account. Define it once and reuse it for every bucket. Local disks and OneDrive folders do not need one."
+empty.providers.body          = "A provider holds what it takes to reach an account: the endpoint and keys of an object-storage account, or a Google sign-in. Define it once and reuse it for every destination. Local disks and synced folders do not need one."
 empty.providers.primary       = "Add a storage provider"
 
 empty.activity.title          = "Nothing has run yet"

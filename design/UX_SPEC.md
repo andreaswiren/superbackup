@@ -1318,6 +1318,75 @@ never offer bulk object deletion from this UI; the copy explains that objects
 must be removed from the bucket, and offers `Copy the prefix` so the user can do
 it with their provider's tools.
 
+### 8.7 Google Drive `T-6`, and the sign-in setup `G-1` – `G-8`
+
+Every string in this section lives in `crates/app/src/gui/copy_gdrive.rs`, and
+the long form of the setup is `docs/GOOGLE_DRIVE.md`. Screenshots `40` – `49c`.
+
+**Kind.** `Google Drive` is the fifth destination kind. It is one kind with two
+routes, because the person's question is "how do I back up to Google Drive",
+not "which transport".
+
+**Route chooser `T-6`.** Shown in the destination editor in place of the rest of
+the form until a route is taken — replication, retention and encryption are
+settings for something that has not been decided yet. Top to bottom:
+
+1. One card per saved Google connection, first: `Use <connection name>`, with
+   the account's address. Choosing it skips the setup entirely.
+2. `Sign in with Google` — three things it gives, one thing it costs
+   (`Needs a one-time setup in Google Cloud: 8 short steps, about 10 minutes,
+   free`), primary button `Set it up` (`Set up another account` when one is
+   saved).
+3. `Use the Google Drive app on this PC` — the Drive for Desktop folders found,
+   each with `Use this folder`; choosing one turns the destination into a
+   repository in a local folder at that path, exactly as before. When none is
+   found the card says so and says what to do.
+4. `Why does signing in need a setup?` — two sentences.
+
+**The setup `G-1` – `G-8`.** A sub-screen of Destinations, not a modal: it is
+ten minutes long, the person leaves the window for a browser at every step, and
+a modal that is lost to a stray Escape loses all of it.
+
+- **Rail** (236px; numbered discs only below 720px of content width). Each step
+  is done (green check), current (accent disc, selected row) or upcoming
+  (muted). A step that has been reached is clickable; one that has not is not.
+  Below: `You do this once per Google account…`, `Open the full guide`,
+  `Cancel setup`.
+- **Step body**, one screen per step, to a measure of at most 620px:
+  `Step N of 8`, title, one sentence of why, then for the five steps that happen
+  in Google's console (`G-1` – `G-5`): `Open this page in your browser` with the
+  address in full beneath it and a copy button; two to four numbered
+  instructions in which Google's own labels are drawn stronger; a click-to-copy
+  chip for anything to be typed into Google's page; a box titled
+  `What the page should show when you are done`; and at most one note.
+- **`G-4` Publish** alone carries a warning card *above* its instructions:
+  Testing means Google cancels the sign-in after 7 days.
+- **`G-6` Paste.** Client ID (validated as typed; a `GOCSPX-` value is named as
+  the secret in the wrong box), client secret (masked), connection name (must
+  be free), `Import Google's JSON file instead`. `Continue` is disabled until
+  all three are acceptable.
+- **`G-7` Sign in.** `Sign in with Google` opens the system browser. Waiting
+  state: spinner, `Cancel`, `Open the page again`, `Copy the sign-in address`.
+  Below, the three pages Google shows in order, and a card of the refusals that
+  appear only in the browser, each with a button to the step that fixes it.
+  A refusal the daemon *can* read moves to that step by itself and shows there
+  as a danger banner with `Dismiss`, and a link to the exact page when Google
+  named one.
+- **`G-8` Done.** Account, folder (`My Drive › Superbackup › <machine>`), access
+  (`Only files superbackup creates`), saved-as name; four checks; the Kopia
+  note. If Google put an expiry on the sign-in the fourth check is a failure
+  with the date and `Back to step 4`. Primary button `Next: encryption` returns
+  to the destination editor with the account and folder filled in.
+- **Footer.** `Back` left; time left and `Continue` right. `G-7` has no
+  `Continue`: the browser is the way forward.
+
+**Afterwards.** The destination editor shows `Signed in as`, the folder, and
+`Sign in again` (plus `Use a different account` while the destination is
+still being created). The account appears under Storage
+providers with its own page (`P-2` does not apply: nothing about it is typed)
+offering `Check the sign-in`, `Sign in again` and `Manage in your Google
+account`. Signing in again starts the setup at `G-7`.
+
 ---
 
 ## 9. Storage providers

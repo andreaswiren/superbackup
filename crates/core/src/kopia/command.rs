@@ -412,6 +412,25 @@ impl KopiaCommand {
         self
     }
 
+    /// Set a non-secret variable, discarding anything already set under `name`.
+    ///
+    /// For the same command and the same reason as
+    /// [`KopiaCommand::replace_secret_env`]: in a `sync-to` whose target is a
+    /// Google Drive folder, the *path* to the Google credentials file has to
+    /// become the target's, and one name must not be staged twice.
+    pub fn replace_env(&mut self, name: impl Into<String>, value: impl AsRef<OsStr>) -> &mut Self {
+        let name = name.into();
+        self.env.retain(|(k, _)| k != &name);
+        self.env.push((name, value.as_ref().to_os_string()));
+        self
+    }
+
+    /// The value staged for a non-secret variable, if any. For tests and for
+    /// the driver's own cross-checks; a secret has no such getter.
+    pub fn env_value(&self, name: &str) -> Option<&OsStr> {
+        self.env.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.as_os_str())
+    }
+
     /// A secret environment variable. This is the *only* way a secret may
     /// reach kopia.
     pub fn secret_env(&mut self, name: impl Into<String>, value: &Secret) -> &mut Self {

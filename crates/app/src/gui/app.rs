@@ -233,6 +233,8 @@ impl App {
         self.opened = true;
         self.data.loading = false;
         self.data.link_up = true;
+        // A screenshot or a render test must never start a browser.
+        self.screens.google_setup.dry_browser = true;
     }
 
     pub fn begin_onboarding(&mut self) {
@@ -382,6 +384,16 @@ impl App {
 
     fn on_reply(&mut self, intent: Intent, reply: &Reply) {
         match (&intent, reply) {
+            // Routed by the reply alone, whatever intent it came back under.
+            // A change that needed the passphrase confirmed first is sent
+            // again as a plain `Fire` once it has been, and an answer that
+            // arrived that way must still reach the setup that is waiting
+            // for it — or the browser never opens.
+            (_, Reply::GoogleSignIn(reply)) => self.google_sign_in_reply(reply),
+            (_, Reply::GoogleFolder(reply)) => self.google_folder_reply(reply),
+            (Intent::GoogleAccountTest(id), Reply::Probe(reply)) => {
+                self.google_account_tested(*id, reply)
+            }
             (Intent::Unlock, Reply::Unlocked(r)) if r.unlocked => {
                 self.toasts.success(copy::vault::UNLOCKED_TOAST);
                 self.modal = None;
@@ -930,6 +942,10 @@ impl App {
         sent: &Request,
     ) {
         use superbackup_core::error::ErrorCode as E;
+        // Before anything else, and for every code: a Google request that was
+        // refused must stop its spinner, including the refusals the arms
+        // below deliberately say nothing about.
+        self.google_request_failed(&intent, &payload);
         match payload.code {
             // The banner and the disabled controls already say this.
             E::Locked | E::DaemonUnreachable | E::Ipc | E::KopiaMissing => {}
@@ -1034,6 +1050,8 @@ impl App {
                     }
                     self.toasts.warning(payload.message);
                 }
+                // Shown in place by the Google setup, which was told above.
+                Intent::GoogleSignIn | Intent::GoogleFolder(_) | Intent::GoogleAccountTest(_) => {}
                 // Errors that belong to a screen are rendered by that screen.
                 Intent::TestProvider(id) => {
                     let name = self.data.provider_name(&id);
@@ -1219,6 +1237,11 @@ impl App {
 
     pub fn request_test_provider(&mut self, provider: Uuid) {
         if !self.guard(Action::TestProvider, Pending::TestProvider(provider)) {
+            return;
+        }
+        // A Google account has no buckets to list. Its test is the sign-in.
+        if self.data.provider(&provider).is_some_and(|p| p.kind.is_google()) {
+            self.request_google_account_test(provider);
             return;
         }
         self.screens.provider_editor.probe_started(provider);
@@ -2116,6 +2139,7 @@ impl App {
             Route::JobEditor(id) => self.data.job_name(id),
             Route::DestinationEditor(id) => self.data.destination_name(id),
             Route::NewDestination => copy::dest::NEW.to_string(),
+            Route::GoogleSetup => crate::gui::copy_gdrive::frame::TITLE.to_string(),
             Route::ProviderEditor(id) => self
                 .data
                 .provider(id)
@@ -2375,6 +2399,7 @@ impl App {
             Route::Destinations => self.show_destinations(ui),
             Route::DestinationEditor(id) => self.show_destination_editor(ui, Some(id)),
             Route::NewDestination => self.show_destination_editor(ui, None),
+            Route::GoogleSetup => self.show_google_setup(ui),
             Route::Providers => self.show_providers(ui),
             Route::ProviderEditor(id) => self.show_provider_editor(ui, Some(id)),
             Route::NewProvider => self.show_provider_editor(ui, None),

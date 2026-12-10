@@ -28,6 +28,7 @@ pub mod app;
 pub mod appearance;
 pub mod copy;
 pub mod copy_appearance;
+pub mod copy_gdrive;
 pub mod daemon;
 pub mod data;
 pub mod fixtures;

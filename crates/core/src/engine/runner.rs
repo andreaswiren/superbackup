@@ -1115,6 +1115,7 @@ pub fn destination_is_usable(destination: &Destination) -> bool {
             | DestinationKind::LocalRepository { path }
             | DestinationKind::OneDrive { path, .. } => !path.as_os_str().is_empty(),
             DestinationKind::S3 { bucket, .. } => !bucket.is_empty(),
+            DestinationKind::GoogleDrive { folder_id, .. } => !folder_id.is_empty(),
         }
 }
 

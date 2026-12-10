@@ -89,11 +89,21 @@ fn main() {
         rec.push_str("ENVNAME\t");
         rec.push_str(&k);
         rec.push('\n');
-        if k.starts_with("KOPIA_") || k.starts_with("AWS_") {
+        if k.starts_with("KOPIA_") || k.starts_with("AWS_") || k.starts_with("GOOGLE_") {
             rec.push_str("ENV\t");
             rec.push_str(&k);
             rec.push('\t');
             rec.push_str(&v);
+            rec.push('\n');
+        }
+        // What the Google credentials file held *while this process ran*,
+        // which is the only moment it is supposed to exist.
+        if k == "GOOGLE_APPLICATION_CREDENTIALS" {
+            rec.push_str("ADCFILE\t");
+            match std::fs::read_to_string(&v) {
+                Ok(text) => rec.push_str(&text.replace('\n', " ").replace('\t', " ")),
+                Err(_) => rec.push_str("<missing>"),
+            }
             rec.push('\n');
         }
     }
@@ -358,6 +368,10 @@ pub struct Invocation {
     pub args: Vec<String>,
     pub env: HashMap<String, String>,
     pub env_names: HashSet<String>,
+    /// What the file named by `GOOGLE_APPLICATION_CREDENTIALS` contained while
+    /// this process ran. `None` when the variable was not set; `<missing>`
+    /// when it named a file that was not there.
+    pub google_credentials: Option<String>,
 }
 
 impl Invocation {
@@ -406,8 +420,12 @@ impl Invocation {
 pub fn parse_record(text: &str) -> Vec<Invocation> {
     let mut out: Vec<Invocation> = Vec::new();
     for block in text.split("--- INVOCATION ---").skip(1) {
-        let mut inv =
-            Invocation { args: Vec::new(), env: HashMap::new(), env_names: HashSet::new() };
+        let mut inv = Invocation {
+            args: Vec::new(),
+            env: HashMap::new(),
+            env_names: HashSet::new(),
+            google_credentials: None,
+        };
         for line in block.lines() {
             let mut parts = line.split('\t');
             match parts.next() {
@@ -425,6 +443,9 @@ pub fn parse_record(text: &str) -> Vec<Invocation> {
                     if let (Some(k), Some(v)) = (parts.next(), parts.next()) {
                         inv.env.insert(k.to_string(), v.to_string());
                     }
+                }
+                Some("ADCFILE") => {
+                    inv.google_credentials = Some(parts.next().unwrap_or("").to_string());
                 }
                 _ => {}
             }

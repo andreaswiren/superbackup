@@ -233,6 +233,38 @@ async fn every_command_answers_or_refuses_cleanly() {
             session_token: None,
         }
     );
+    // -- google drive -----------------------------------------------------
+    // Nothing here may reach Google. The daemon's three Google addresses are
+    // moved to a closed local port first, so even a mistake in this test
+    // could only fail to connect.
+    harness
+        .runtime
+        .google
+        .set_endpoints(superbackup_core::google::Endpoints::with_base("http://127.0.0.1:9"));
+    let started = client
+        .request(Request::GoogleSignInStart {
+            provider: None,
+            client_id: Some("482913057746-example0only.apps.googleusercontent.com".into()),
+            client_secret: Some(SecretString::from_string(
+                "GOCSPX-ExampleOnlyNotReal_0123456789".into(),
+            )),
+            name: None,
+        })
+        .await;
+    let session = match &started {
+        Ok(Reply::GoogleSignIn(reply)) => reply.session.clone(),
+        _ => "unknown".to_string(),
+    };
+    check(&mut covered, "google.sign_in_start", started);
+    run!("google.sign_in_status", Request::GoogleSignInStatus { session: session.clone() });
+    // Cancelled, so no listener outlives the test.
+    run!("google.sign_in_cancel", Request::GoogleSignInCancel { session });
+    // Asked of the S3 provider: refused in words, before any network.
+    run!(
+        "google.ensure_folder",
+        Request::GoogleEnsureFolder { provider: provider_id.to_string(), name: None }
+    );
+
     run!(
         "provider.delete",
         Request::ProviderDelete { provider: provider_id.to_string(), force: true }
@@ -1217,7 +1249,9 @@ async fn a_wrong_secret_key_is_a_credential_failure_not_a_missing_repository() {
         panic!("expected a provider reply")
     };
     let provider_id = created.provider.id;
-    let ProviderKind::S3 { credentials, .. } = &created.provider.kind;
+    let ProviderKind::S3 { credentials, .. } = &created.provider.kind else {
+        panic!("an S3 provider went in, so an S3 provider comes back")
+    };
     let credentials = credentials.clone();
     for (handle, value) in [
         (credentials.access_key_ref.clone(), "AKIDEXAMPLE"),

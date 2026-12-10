@@ -12,8 +12,7 @@
 use std::path::Path;
 
 use superbackup_core::model::{
-    Destination, DestinationKind, Job, ProviderKind, RetentionPolicy, S3Flavour, Schedule,
-    StorageProvider,
+    Destination, DestinationKind, Job, RetentionPolicy, S3Flavour, Schedule, StorageProvider,
 };
 use uuid::Uuid;
 
@@ -471,6 +470,16 @@ pub fn validate_destination(
     }
 
     match &destination.kind {
+        // Neither is something the person types: the account comes from a
+        // sign-in and the folder from the daemon. So the messages say what to
+        // press, not what to correct.
+        DestinationKind::GoogleDrive { provider_id, folder_id, .. } => {
+            if provider_id.is_nil() {
+                report.push(Field::Provider, crate::gui::copy_gdrive::valid::NO_ACCOUNT);
+            } else if folder_id.trim().is_empty() {
+                report.push(Field::Provider, crate::gui::copy_gdrive::valid::NO_FOLDER);
+            }
+        }
         DestinationKind::LocalRepository { path }
         | DestinationKind::OneDrive { path, .. }
         | DestinationKind::LocalMirror { path } => {
@@ -612,7 +621,12 @@ pub fn validate_provider(
         report.push(Field::Name, copy::valid_provider_name_dup(name));
     }
 
-    let ProviderKind::S3 { endpoint, region, tls, flavour, .. } = &provider.kind;
+    // A Google account has a name and nothing else a person types; the rest
+    // of this is about an S3 endpoint.
+    let Some(s3) = provider.s3() else {
+        return report;
+    };
+    let (endpoint, region, tls, flavour) = (s3.endpoint, s3.region, &s3.tls, &s3.flavour);
     match parse_endpoint(endpoint) {
         Err(message) => report.push(Field::Endpoint, message),
         Ok(parsed) => {
@@ -628,8 +642,7 @@ pub fn validate_provider(
     // is a scheme a click would *execute* — `javascript:`, `file:` — so an
     // empty value, a typo and a dead host are all deliberately fine. An
     // optional field that can block a save is not optional.
-    let ProviderKind::S3 { admin_url, .. } = &provider.kind;
-    if let Some(url) = admin_url {
+    if let Some(url) = s3.admin_url {
         if let Err(message) = superbackup_core::model::validate_admin_url(url) {
             report.push(Field::AdminUrl, message);
         }
