@@ -490,7 +490,18 @@ async fn one_container_is_stopped_started_and_restarted_by_its_id() {
 
     // Each one that did something is in the activity log, by name; the one
     // that did nothing is not.
-    let events = std::fs::read_to_string(harness.paths.event_log()).unwrap_or_default();
+    //
+    // The log is written by a task of its own, fed through a channel, so a
+    // line is on disk a moment after the reply that caused it and not before.
+    // Reading the file straight away passed here and failed on a slower
+    // machine with the last line still on its way. The file is waited for;
+    // what it must end up saying is unchanged.
+    let read = || std::fs::read_to_string(harness.paths.event_log()).unwrap_or_default();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while read().matches("containers.stopped").count() < 2 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let events = read();
     assert_eq!(events.matches("containers.stopped").count(), 2, "{events}");
     assert_eq!(events.matches("containers.started").count(), 1);
     assert_eq!(events.matches("containers.restarted").count(), 1);
@@ -828,7 +839,9 @@ async fn a_daemon_nobody_watches_containers_through_leaves_the_engine_alone() {
         }
     }
     assert!(saw_the_stop);
-    let log = std::fs::read_to_string(harness.paths.event_log()).unwrap_or_default();
+    let read = || std::fs::read_to_string(harness.paths.event_log()).unwrap_or_default();
+    wait_for(Duration::from_secs(10), || read().contains("containers.stopped")).await;
+    let log = read();
     assert!(log.contains("containers.stopped"));
     assert!(!log.contains("containers.changed"), "it is not written to the activity log");
 
@@ -1551,7 +1564,9 @@ mod on_the_real_machine {
             }
         }
 
-        let events = std::fs::read_to_string(harness.paths.event_log()).unwrap_or_default();
+        let read = || std::fs::read_to_string(harness.paths.event_log()).unwrap_or_default();
+        wait_for(Duration::from_secs(10), || read().contains("containers.stopped")).await;
+        let events = read();
         for kind in ["containers.started", "containers.restarted", "containers.stopped"] {
             if !events.contains(kind) {
                 return Err(format!("the activity log has no {kind}"));
