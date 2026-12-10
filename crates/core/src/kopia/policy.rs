@@ -14,6 +14,11 @@ use crate::model::{ExclusionSet, RetentionPolicy, Source};
 use std::path::Path;
 use std::time::Duration;
 
+/// The splitter for sources that are large archives. Content-defined, about
+/// 128 KiB a piece: small enough to find what did not move inside a tar, and
+/// present in every kopia this application accepts.
+pub const ARCHIVE_SPLITTER: &str = "DYNAMIC-128K-BUZHASH";
+
 /// The stored policy for one source, as `policy show --json` reports it.
 ///
 /// Kopia's policy document is large, versioned and deeply nested
@@ -184,6 +189,33 @@ impl KopiaDriver {
         cmd.flag("ignore-file-errors", bool_enum(exclusions.skip_unreadable_files));
         cmd.flag("one-file-system", bool_enum(source.one_filesystem));
 
+        self.run(cmd, ctx).await?;
+        Ok(())
+    }
+
+    /// Chunk a source the way a few very large, slowly changing archives
+    /// need: a small content-defined splitter and no compression.
+    ///
+    /// For the staged folder of a containers or WSL backup, whose contents are
+    /// volume tars, image tars and distribution exports. With the repository's
+    /// default splitter a 1% change in a tar re-uploads most of it; with this
+    /// one it re-uploads about the 1% (`docs/design/CONTAINERS.md` §4.2:
+    /// 62.5% against 2.5%, measured). Compression is off because it defeats
+    /// the same deduplication and because image layers are compressed already.
+    ///
+    /// A splitter only governs objects written after it is set, so this is
+    /// applied before the first snapshot of the source and is harmless to
+    /// repeat. It is a separate `policy set` from [`Self::apply_source_policy`]
+    /// on purpose: that one is retention and exclusions, which every source
+    /// has, and this one must not be able to fail those.
+    pub async fn apply_archive_policy(&self, source: &Path, ctx: &RunContext) -> KopiaResult<()> {
+        self.require_passphrase("policy set")?;
+        let mut cmd = self.base();
+        cmd.command("policy")
+            .command("set")
+            .arg(source)
+            .flag("splitter", ARCHIVE_SPLITTER)
+            .flag("compression", "none");
         self.run(cmd, ctx).await?;
         Ok(())
     }

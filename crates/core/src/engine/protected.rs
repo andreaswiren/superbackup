@@ -62,6 +62,7 @@ pub const RESTORE_FILE: &str = "RESTORE.txt";
 #[derive(Debug)]
 pub struct Staging {
     dir: PathBuf,
+    keep: bool,
 }
 
 impl Staging {
@@ -78,16 +79,28 @@ impl Staging {
         std::fs::create_dir_all(&dir)
             .ctx(format!("creating the staging folder {}", dir.display()))?;
         crate::paths::harden_dir(&dir)?;
-        Ok(Staging { dir })
+        Ok(Staging { dir, keep: false })
     }
 
     pub fn dir(&self) -> &Path {
         &self.dir
     }
+
+    /// Leave the folder where it is when this is dropped.
+    ///
+    /// For the one setting that asks for it — "delete staging files after
+    /// every run", switched off — and for nothing else. The next run of the
+    /// same job replaces the folder; see [`Staging::create`].
+    pub fn keep(&mut self) {
+        self.keep = true;
+    }
 }
 
 impl Drop for Staging {
     fn drop(&mut self) {
+        if self.keep {
+            return;
+        }
         // Nothing useful to do with a failure here, and no caller left to
         // tell. The next run's `create` clears whatever survived.
         let _ = std::fs::remove_dir_all(&self.dir);
@@ -105,6 +118,114 @@ pub struct StagedContent {
     pub staging: Staging,
 }
 
+/// What kind of thing a staged folder holds, as far as the repository cares.
+///
+/// The repository's chunking has to suit what is written into it, and one
+/// setting does not suit both. See `docs/design/CONTAINERS.md` §4.2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SourceProfile {
+    /// Ordinary files. The repository's defaults.
+    #[default]
+    Files,
+    /// A few very large archives — volume tars, image tars, a distribution's
+    /// export — that change a little between runs. A small content-defined
+    /// splitter and no compression, so that what did not change is found
+    /// again and not uploaded twice.
+    Archives,
+}
+
+/// How a staged payload is to be recorded in the repository.
+#[derive(Debug, Clone, Default)]
+pub struct SnapshotLabel {
+    pub profile: SourceProfile,
+    /// The snapshot's description, in place of the job's name. One line; it
+    /// is shown in listings, so it never carries anything private.
+    pub description: Option<String>,
+    /// Extra tags, beside the job and run the snapshot always carries.
+    pub tags: Vec<(String, String)>,
+}
+
+/// Everything a provider is told about the run it is preparing for.
+#[derive(Debug, Clone)]
+pub struct StageRequest {
+    pub job: Arc<crate::model::Job>,
+    pub run_id: Uuid,
+    pub trigger: crate::state::Trigger,
+    /// Where the payload is going, in the order the run will write them.
+    pub destinations: Vec<Arc<crate::model::Destination>>,
+    /// The run's own token. A provider that stops things must put them back
+    /// before it returns, whatever this says.
+    pub cancel: crate::engine::CancelToken,
+    pub report: StageReport,
+}
+
+/// How a provider says what it is doing while it prepares.
+///
+/// Two channels, the two a run already has: lines for the activity log, and
+/// progress for whoever is watching the run. A provider's progress is shown
+/// against the first destination, which is the one the payload goes to next.
+#[derive(Clone)]
+pub struct StageReport {
+    log: Arc<dyn Fn(crate::state::Event) + Send + Sync>,
+    progress: Arc<dyn Fn(crate::state::Progress) + Send + Sync>,
+}
+
+impl StageReport {
+    pub fn new(
+        log: impl Fn(crate::state::Event) + Send + Sync + 'static,
+        progress: impl Fn(crate::state::Progress) + Send + Sync + 'static,
+    ) -> StageReport {
+        StageReport { log: Arc::new(log), progress: Arc::new(progress) }
+    }
+
+    /// A report nobody reads.
+    pub fn silent() -> StageReport {
+        StageReport::new(|_| {}, |_| {})
+    }
+
+    /// Add a line to the activity log.
+    pub fn log(&self, event: crate::state::Event) {
+        (self.log)(event)
+    }
+
+    /// Say how far along the preparation is.
+    pub fn progress(&self, progress: crate::state::Progress) {
+        (self.progress)(progress)
+    }
+}
+
+impl std::fmt::Debug for StageReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StageReport")
+    }
+}
+
+/// A payload, with what the run should say about it.
+#[derive(Debug)]
+pub struct StagedJob {
+    pub content: StagedContent,
+    /// Things that went wrong without stopping the backup. A run that has any
+    /// finishes "with warnings", however well the upload goes.
+    pub warnings: Vec<String>,
+    pub label: SnapshotLabel,
+}
+
+impl From<StagedContent> for StagedJob {
+    fn from(content: StagedContent) -> StagedJob {
+        StagedJob { content, warnings: Vec::new(), label: SnapshotLabel::default() }
+    }
+}
+
+/// What came of preparing a payload.
+#[derive(Debug)]
+pub enum Staged {
+    Ready(Box<StagedJob>),
+    /// There is nothing to back up this time, and that is not a fault: the
+    /// engine is not running, the distribution is in use and the job says to
+    /// leave it. The run is recorded as skipped, with this as the reason.
+    Skip(String),
+}
+
 /// Supplies the payload for a job whose content is not files on disk.
 ///
 /// A trait rather than a function because staging needs the unlocked vault and
@@ -117,6 +238,23 @@ pub trait ContentProvider: std::fmt::Debug + Send + Sync + 'static {
         content: JobContent,
         run_id: Uuid,
     ) -> crate::engine::clock::BoxFuture<'a, Result<StagedContent>>;
+
+    /// Prepare a job's payload, knowing the whole run.
+    ///
+    /// This is what the runner calls. The default is [`Self::stage`], which
+    /// is all a keys or vault payload needs; a provider that backs up
+    /// containers or distributions overrides this, because it needs the job's
+    /// own settings, a way to say what it is doing, and the run's cancel
+    /// token.
+    fn stage_job<'a>(
+        &'a self,
+        request: StageRequest,
+    ) -> crate::engine::clock::BoxFuture<'a, Result<Staged>> {
+        Box::pin(async move {
+            let staged = self.stage(request.job.content, request.run_id).await?;
+            Ok(Staged::Ready(Box::new(staged.into())))
+        })
+    }
 }
 
 /// The provider used when none was installed.

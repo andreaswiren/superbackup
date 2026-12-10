@@ -377,18 +377,103 @@ impl Runner {
         // built now, into a folder that exists only for this run and deletes
         // itself when `_staged` drops. Before the hooks, because a payload
         // that cannot be built is not a job worth starting.
+        //
+        // A containers or WSL job is the other way round. Preparing its
+        // payload is the part that stops things, so the `before` hook — "put
+        // the shop into maintenance mode" — has to have run by then, and a
+        // hook that fails with "abort" set must leave every container alone.
         let mut request = request;
         let mut early_failure: Option<(String, String)> = None;
-        let _staged = match self.stage_content(&mut request, &run).await {
-            Ok(staged) => staged,
-            Err(error) => {
-                early_failure =
-                    Some((format!("{} could not be prepared", run.job_name), error.to_string()));
-                None
+        let hooks_first = request.job.content.interrupts_services();
+        if hooks_first {
+            if let Some(outcome) =
+                self.hooks.run_before(&request.job.hooks, &context, &request.cancel).await
+            {
+                self.record_hook(&run, &outcome);
+                if !outcome.succeeded() && request.job.hooks.abort_on_before_failure {
+                    early_failure = Some((outcome.summary(), outcome.output.clone()));
+                }
             }
-        };
+        }
 
+        let mut prepared = Arc::new(Prepared::default());
+        let mut skipped: Option<String> = None;
+        let mut _staged = None;
         if early_failure.is_none() {
+            let first = plan.first().map(|p| p.destination.id);
+            match self.stage_content(&mut request, &run, first, &progress_tx).await {
+                Ok(StageOutcome::Nothing) => {}
+                Ok(StageOutcome::Ready(staging, ready)) => {
+                    _staged = Some(staging);
+                    prepared = Arc::new(ready);
+                }
+                Ok(StageOutcome::Skip(reason)) => skipped = Some(reason),
+                Err(error) => {
+                    // What a containers run could not do is the message: "the
+                    // staging folder has 3 GB free and this needs 11" is not
+                    // a detail to be found behind "could not be prepared".
+                    early_failure = Some(if hooks_first {
+                        (error.to_string(), String::new())
+                    } else {
+                        (format!("{} could not be prepared", run.job_name), error.to_string())
+                    });
+                }
+            }
+        }
+
+        if let Some(reason) = skipped {
+            // Not a failure and not a success: nothing was there to back up
+            // this time, and the job said that is acceptable. Recorded, with
+            // the reason, so "it did not run and I do not know why" is never
+            // what the history says.
+            for dest in &mut run.destinations {
+                dest.status = RunStatus::Skipped;
+                dest.finished_at = Some(self.clock.now_utc());
+            }
+            run.status = RunStatus::Skipped;
+            self.log(
+                Event::info("job.skipped", format!("{} skipped: {reason}", run.job_name))
+                    .with_job(run.job_id)
+                    .with_run(run.run_id),
+            );
+            run.skipped_because = Some(reason);
+            return self
+                .finalise(
+                    run,
+                    &request,
+                    &context,
+                    watchdog,
+                    forwarder,
+                    progress_tx,
+                    progress_done,
+                    latest,
+                )
+                .await;
+        }
+
+        if early_failure.is_some() && hooks_first && request.cancel.is_cancelled() {
+            // Stopped while it was preparing. Everything it had interrupted
+            // is running again by the time the provider returned; what is
+            // left to say is that the run was stopped, not that it broke.
+            // `finalise` turns this into a failure when the reason was the
+            // job's time limit.
+            self.mark_remaining(&mut run, 0, RunStatus::Cancelled);
+            run.status = RunStatus::Cancelled;
+            return self
+                .finalise(
+                    run,
+                    &request,
+                    &context,
+                    watchdog,
+                    forwarder,
+                    progress_tx,
+                    progress_done,
+                    latest,
+                )
+                .await;
+        }
+
+        if early_failure.is_none() && !hooks_first {
             if let Some(outcome) =
                 self.hooks.run_before(&request.job.hooks, &context, &request.cancel).await
             {
@@ -410,11 +495,9 @@ impl Runner {
             }
             run.status = RunStatus::Failed;
             if let Some(first) = run.destinations.first_mut() {
-                first.error = Some(
-                    ExecutorError::new(ErrorCode::Internal, summary)
-                        .with_detail(detail)
-                        .to_run_error(),
-                );
+                let error = ExecutorError::new(ErrorCode::Internal, summary);
+                let error = if detail.is_empty() { error } else { error.with_detail(detail) };
+                first.error = Some(error.to_run_error());
             }
             return self
                 .finalise(
@@ -455,6 +538,7 @@ impl Runner {
                     source.as_ref(),
                     &progress_tx,
                     Arc::clone(&latest),
+                    &prepared,
                 )
                 .await;
             self.apply_destination_outcome(&mut run, index, outcome);
@@ -499,13 +583,75 @@ impl Runner {
         &self,
         request: &mut RunRequest,
         run: &JobRun,
-    ) -> crate::error::Result<Option<crate::engine::protected::Staging>> {
+        first_destination: Option<Uuid>,
+        progress_tx: &tokio::sync::mpsc::UnboundedSender<ProgressUpdate>,
+    ) -> crate::error::Result<StageOutcome> {
+        use crate::engine::protected::{StageReport, StageRequest, Staged};
+
         let content = request.job.content;
         if !content.is_prepared() {
-            return Ok(None);
+            return Ok(StageOutcome::Nothing);
+        }
+        if request.dry_run && content.interrupts_services() {
+            // There is no rehearsing a stop. A dry run that stopped the
+            // containers would be worse than one that refuses, because the
+            // person asking believed nothing would happen.
+            return Err(crate::error::Error::Validation(format!(
+                "a {} backup cannot be rehearsed: preparing it is the part that stops things. \
+                 Ask for its plan instead, which says what would be stopped and for how long \
+                 without touching anything.",
+                content.label().to_lowercase()
+            )));
         }
 
-        let staged = self.content.stage(content, request.run_id).await?;
+        // What the provider says while it works goes where the rest of the
+        // run's news goes: lines into the activity log, progress to whoever
+        // is watching, against the destination the payload is headed for.
+        let events = self.events.clone();
+        let (run_id, job_id) = (request.run_id, request.job.id);
+        let progress_tx = progress_tx.clone();
+        let report = StageReport::new(
+            move |event: Event| {
+                match event.severity {
+                    Severity::Error => tracing::error!(kind = %event.kind, "{}", event.message),
+                    Severity::Warning => tracing::warn!(kind = %event.kind, "{}", event.message),
+                    _ => tracing::info!(kind = %event.kind, "{}", event.message),
+                }
+                let _ = events.send(EngineEvent::Log(Box::new(event)));
+            },
+            move |progress: Progress| {
+                if let Some(destination_id) = first_destination {
+                    let _ = progress_tx.send(ProgressUpdate {
+                        run_id,
+                        job_id,
+                        destination_id,
+                        progress,
+                        final_update: false,
+                    });
+                }
+            },
+        );
+
+        let staged = self
+            .content
+            .stage_job(StageRequest {
+                job: Arc::clone(&request.job),
+                run_id: request.run_id,
+                trigger: request.trigger,
+                destinations: request.destinations.clone(),
+                cancel: request.cancel.clone(),
+                report: report.clone(),
+            })
+            .await?;
+        // The destination's own counters start from nothing, not from where
+        // the preparation left off.
+        report.progress(Progress::default());
+        let staged = match staged {
+            Staged::Ready(staged) => *staged,
+            Staged::Skip(reason) => return Ok(StageOutcome::Skip(reason)),
+        };
+        let prepared = Prepared { label: staged.label, warnings: staged.warnings };
+        let staged = staged.content;
         self.log(
             Event::info(
                 "job.staged",
@@ -524,7 +670,7 @@ impl Runner {
         job.exclusions = crate::model::ExclusionSet::default();
         request.job = Arc::new(job);
 
-        Ok(Some(staged.staging))
+        Ok(StageOutcome::Ready(staged.staging, prepared))
     }
 
     /// Why a chained destination cannot run, or `None` when it can.
@@ -585,6 +731,7 @@ impl Runner {
         source: Option<&Arc<Destination>>,
         progress_tx: &tokio::sync::mpsc::UnboundedSender<ProgressUpdate>,
         latest: Arc<std::sync::Mutex<HashMap<Uuid, Progress>>>,
+        prepared: &Arc<Prepared>,
     ) -> DestinationOutcome {
         self.emit(EngineEvent::DestinationStarted {
             run_id: request.run_id,
@@ -617,7 +764,15 @@ impl Runner {
             );
 
             let result = self
-                .attempt_destination(request, destination, source, bandwidth, sink, attempt)
+                .attempt_destination(
+                    request,
+                    destination,
+                    source,
+                    bandwidth,
+                    sink,
+                    attempt,
+                    prepared,
+                )
                 .await;
 
             match result {
@@ -689,7 +844,9 @@ impl Runner {
         bandwidth: crate::engine::throttle::ResolvedBandwidth,
         sink: ProgressSink,
         attempt: u32,
+        prepared: &Arc<Prepared>,
     ) -> ExecutorResult<SnapshotOutcome> {
+        let prepared = Arc::clone(prepared);
         let cancel = request.cancel.clone();
         let job = Arc::clone(&request.job);
         let destination = Arc::clone(destination);
@@ -735,7 +892,7 @@ impl Runner {
                 });
             }
             if destination.kind.is_repository() {
-                let prepared = executor
+                let repository = executor
                     .prepare(PrepareRequest {
                         run_id,
                         destination: Arc::clone(&destination),
@@ -757,11 +914,32 @@ impl Runner {
                         cancel,
                         attempt,
                         dry_run,
+                        label: prepared.label.clone(),
                     })
                     .await?;
-                outcome.warnings.extend(prepared.warnings);
+                outcome.warnings.extend(repository.warnings);
+                // What went wrong while the payload was being made is a
+                // warning on every destination it then went to: the snapshot
+                // there is the one that is short of something.
+                outcome.warnings.extend(prepared.warnings.iter().cloned());
                 Ok(outcome)
             } else {
+                if job.content.needs_encrypted_destination() {
+                    // The configuration refuses this pairing; this is the
+                    // second lock on the same door. A folder mirror writes
+                    // what it is given as it is, and what it would be given
+                    // here holds environment variables or a whole disk.
+                    return Err(ExecutorError::new(
+                        ErrorCode::Config,
+                        format!(
+                            "{} is a plain folder copy, and a {} backup is never written \
+                             unencrypted",
+                            destination.name,
+                            job.content.label().to_lowercase()
+                        ),
+                    )
+                    .permanent());
+                }
                 // `delete_extraneous` stays off here, and there is no config
                 // field that can turn it on: a mirror that deletes is
                 // load-bearing enough that switching it on has to be a
@@ -920,7 +1098,12 @@ impl Runner {
             matches!(run.status, RunStatus::Succeeded | RunStatus::SucceededWithWarnings);
         let after_context =
             HookContext { status: Some(run.status.title().to_string()), ..context.clone() };
-        let hook = if succeeded {
+        let hook = if run.status == RunStatus::Skipped {
+            // Nothing happened, so neither "it worked" nor "it broke" is
+            // true, and a hook that pages somebody is the wrong answer to a
+            // distribution being in use.
+            None
+        } else if succeeded {
             request.job.hooks.after_success.as_ref().map(|c| (HookKind::AfterSuccess, c))
         } else {
             request.job.hooks.after_failure.as_ref().map(|c| (HookKind::AfterFailure, c))
@@ -1071,6 +1254,21 @@ impl Runner {
         }
         self.emit(EngineEvent::Log(Box::new(event)));
     }
+}
+
+/// What a staged payload asks of the snapshots made from it.
+#[derive(Debug, Default)]
+struct Prepared {
+    label: crate::engine::protected::SnapshotLabel,
+    warnings: Vec<String>,
+}
+
+/// What came of preparing a run's payload.
+enum StageOutcome {
+    /// A files job: nothing to prepare.
+    Nothing,
+    Ready(crate::engine::protected::Staging, Prepared),
+    Skip(String),
 }
 
 /// The three ways one destination can end.
