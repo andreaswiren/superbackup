@@ -48,6 +48,7 @@ pub mod host;
 pub mod journal;
 pub mod manifest;
 pub mod plan;
+pub mod tarsafe;
 pub mod term;
 pub mod view;
 pub mod wsl;
