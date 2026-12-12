@@ -55,3 +55,4 @@ pub mod term;
 pub mod view;
 pub mod wsl;
 pub mod wsl_backup;
+pub mod wsl_restore;
