@@ -2473,19 +2473,19 @@ impl App {
             widgets::text(ui, say::CREATING, Type::Small, t.text_muted);
         } else if let Some(reason) = &blocked {
             widgets::text(ui, reason.as_str(), Type::Small, t.text_muted);
-        } else if !can_run {
-            if !self.data.unlocked() {
-                if widgets::link(ui, say::UNLOCK_TO_RUN).clicked() {
-                    pressed.unlock = true;
-                }
-            } else {
-                widgets::text(ui, say::SERVICE_TO_RUN, Type::Small, t.text_muted);
-            }
+        } else if !can_run && widgets::link(ui, say::UNLOCK_TO_RUN).clicked() {
+            // The service is there (or the sheet would be blocked), so what
+            // is missing is the open vault.
+            pressed.unlock = true;
         }
     }
 
     /// Why this sheet's job cannot be made yet, if it cannot.
     fn sheet_blocked(&self, sheet: &Sheet) -> Option<String> {
+        // The service makes the job. Without it there is nobody to ask.
+        if !self.data.link_up {
+            return Some(say::SERVICE_GONE.to_string());
+        }
         let subject = sheet.subject();
         if !subject.askable() {
             return Some(say::NOTHING_CHOSEN.to_string());

@@ -1772,8 +1772,12 @@ the Distributions list and page, and three cards of New job call them. A
 containers sheet has two steps, a WSL sheet one. Nothing is sent that
 changes anything until `Create job` or `Create and back up now`: the first
 sends one `job.create`, the second sends `job.run` for the id in the reply
-to it, and only then. Running needs the vault open and the service there;
-making the job needs neither, and the footer says which is missing.
+to it, and only then. Running needs the vault open (`backup_can_run`)
+and making the job does not; both need the service, and without it
+`sheet_blocked` says so. A locked window is the lock screen and draws no
+sheet, so the sheet's "unlock to run it" line and the Snapshots pages' "the
+vault is locked" notice are guards that are not normally seen; tests reach
+them by calling the functions.
 
 The job a sheet makes is `Sheet::job()`: `content` is `containers` or `wsl`,
 `sources` is empty, `containers` or `wsl` is the source exactly as the sheet
@@ -1843,7 +1847,7 @@ of the window, by event id, so the daemon saying it again brings it back.
 destination of that job, with `job` set, when it is opened and on `Read
 again`; replies are merged under a generation number and a destination that
 could not be read is named with the daemon's reason. It needs the vault
-open, as Restore does, and says so when it is not. Each row is the job, when,
+open, as Restore does. Each row is the job, when,
 the size, the destination, and what the snapshot's tags say it holds
 (`superbackup-containers`, `superbackup-count`, `superbackup-distros`).
 There is no Restore button and no number beside the row in the sidebar: the

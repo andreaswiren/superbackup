@@ -630,6 +630,15 @@ fn containers_theme_strip() {
     gui::render::containers_strip().save(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
 }
 
+/// Write only the sheet that shows the grouped sidebar and a settings page
+/// in every built-in theme.
+#[test]
+#[ignore = "writes design/screenshots"]
+fn sections_theme_strip() {
+    let path = format!("../../design/screenshots/{}.png", gui::render::SECTIONS_STRIP);
+    gui::render::sections_strip().save(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+}
+
 /// Write only the icon sheets, which takes seconds where the whole gallery
 /// takes minutes.
 ///
@@ -5902,5 +5911,82 @@ mod containers_and_wsl {
             draft.destination_ids.push(fixtures::DEST_MIRROR);
         }
         assert!(!said(&painted(&mut app, &ctx)));
+    }
+    /// The service makes the job, so a sheet with no service to ask is
+    /// blocked and says so; with the vault locked the job can still be
+    /// made, and only running it is withheld.
+    #[test]
+    fn without_the_service_nothing_is_made_and_without_the_vault_nothing_is_run() {
+        let (mut app, ctx, script) = sheet_open();
+        if let Some(sheet) = &mut app.screens.backup.sheet {
+            sheet.step = 1;
+            sheet.destinations = vec![fixtures::DEST_LOCAL];
+        }
+        assert_eq!(app.backup_blocked(), None);
+
+        app.data.link_up = false;
+        assert_eq!(app.backup_blocked().as_deref(), Some(say::SERVICE_GONE));
+        let text = painted(&mut app, &ctx);
+        assert!(says(&text, say::SERVICE_GONE), "{text:?}");
+        app.backup_create(true);
+        pass(&mut app, &ctx, Duration::from_millis(200));
+        assert_eq!(script.count("job.create"), 0);
+
+        app.data.link_up = true;
+        if let Some(snapshot) = &mut app.data.snapshot {
+            snapshot.unlocked = false;
+        }
+        assert_eq!(app.backup_blocked(), None, "a locked vault does not stop a job being made");
+        assert!(!app.backup_can_run());
+        // (A locked window draws the lock screen and nothing else, so this
+        // is asked of the sheet and not read off the screen.)
+        // Asked to run as well, it makes the job and runs nothing.
+        app.backup_create(true);
+        until(&mut app, &ctx, "the job was made", |app| app.screens.backup.sheet.is_none());
+        pass(&mut app, &ctx, Duration::from_millis(300));
+        assert_eq!(script.count("job.create"), 1);
+        assert_eq!(script.count("job.run"), 0);
+    }
+
+    /// The ways in that are buttons and keys of pages, not calls: a
+    /// container's page, a distribution's page, and `B` on the
+    /// Distributions list.
+    #[test]
+    fn the_pages_and_the_distributions_list_open_the_sheet_for_what_they_show() {
+        // A container's page.
+        let (mut app, ctx, script) = containers_open();
+        let id = app
+            .engines
+            .containers
+            .iter()
+            .find(|c| c.name == "shop-db-1")
+            .map(|c| c.id.clone())
+            .expect("the mock's container");
+        app.go(Route::Container(id));
+        frame(&mut app, &ctx, WIDE);
+        click(&mut app, &ctx, say::BACK_UP);
+        assert_eq!(sheet(&app).kind, backup::Kind::Containers);
+        assert_eq!(
+            sheet(&app).containers.select,
+            vec![Selector::Container("shop-db-1".to_string())]
+        );
+        app.backup_cancel();
+
+        // `B` on the Distributions list, for the row under the cursor.
+        app.go(Route::Wsl(WslPage::Distributions));
+        until(&mut app, &ctx, "the distributions were listed", |app| app.engines.wsl.is_some());
+        key(&mut app, &ctx, Key::ArrowDown, Modifiers::NONE);
+        key(&mut app, &ctx, Key::B, Modifiers::NONE);
+        assert_eq!(sheet(&app).kind, backup::Kind::Wsl);
+        assert_eq!(sheet(&app).wsl.distro, "Ubuntu");
+        app.backup_cancel();
+
+        // A distribution's page.
+        app.go(Route::Distribution("Ubuntu".to_string()));
+        frame(&mut app, &ctx, WIDE);
+        click(&mut app, &ctx, say::BACK_UP);
+        assert_eq!(sheet(&app).kind, backup::Kind::Wsl);
+        assert_eq!(sheet(&app).wsl.distro, "Ubuntu");
+        assert_eq!(script.count("job.create"), 0, "opening a sheet makes nothing");
     }
 }

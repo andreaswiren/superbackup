@@ -1052,7 +1052,8 @@ pub mod backup {
     pub const CREATE: &str = "Create job";
     pub const CREATE_AND_RUN: &str = "Create and back up now";
     pub const UNLOCK_TO_RUN: &str = "Unlock the vault to run it";
-    pub const SERVICE_TO_RUN: &str = "The background service has to be running to run it";
+    pub const SERVICE_GONE: &str =
+        "The background service is not answering, so the job cannot be made";
 
     pub const NOTHING_CHOSEN: &str = "Nothing is chosen yet";
     pub const WAITING_FOR_PLAN: &str = "Waiting to hear what a run would do";
