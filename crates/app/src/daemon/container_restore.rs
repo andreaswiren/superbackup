@@ -1177,6 +1177,56 @@ fn left_names(things: &[&LeftThing]) -> String {
         .join(", ")
 }
 
+/// Whether `name` is a folder this file makes for a restore or for a
+/// restore's index: `restore-` or `restore-index-` and a run's 32 hex
+/// digits, and nothing else.
+fn is_restore_folder(name: &str) -> bool {
+    let id = name.strip_prefix("restore-index-").or_else(|| name.strip_prefix("restore-"));
+    id.is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Remove what restores that were killed had fetched and never got to
+/// delete. Returns how many folders went.
+///
+/// A restore's folder is removed when the restore ends. A daemon that is
+/// killed removes nothing, and what the folder holds is a backup,
+/// unencrypted: container descriptions with their environment, volumes, a
+/// distribution's whole filesystem. At start no restore of this daemon's is
+/// running, so every such folder is a dead one.
+///
+/// Only folders named exactly as this file names them are touched — the
+/// staging folder can be one a person chose, with other things in it — and
+/// something of that name that is a link is left alone, not followed.
+async fn clear_dead_staging(runtime: &Runtime) -> usize {
+    let root = restore_root(runtime).await;
+    let cleared = tokio::task::spawn_blocking(move || {
+        let Ok(entries) = std::fs::read_dir(&root) else { return 0 };
+        let mut removed = 0;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if !name.to_str().is_some_and(is_restore_folder) {
+                continue;
+            }
+            // Of the entry itself: a link or a junction says so here.
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_symlink() || !kind.is_dir() {
+                continue;
+            }
+            match std::fs::remove_dir_all(entry.path()) {
+                Ok(()) => removed += 1,
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    folder = %entry.path().display(),
+                    "a dead restore's staging folder could not be removed"
+                ),
+            }
+        }
+        removed
+    })
+    .await;
+    cleared.unwrap_or(0)
+}
+
 /// Say, once, what restores that were killed left behind. Called when the
 /// daemon starts. Removes nothing from any engine: that is `doctor --fix`,
 /// which a person runs.
@@ -1185,6 +1235,18 @@ fn left_names(things: &[&LeftThing]) -> String {
 /// import left, and nothing is ever unregistered by this application on its
 /// own; so it is said, with how to remove it, and forgotten.
 pub async fn report_left(runtime: &Arc<Runtime>) {
+    let cleared = clear_dead_staging(runtime).await;
+    if cleared > 0 {
+        runtime.record_event(Event::info(
+            "restore.staging_cleared",
+            format!(
+                "Removed what {} had fetched into the staging folder: {} unencrypted, left \
+                 there when superbackup stopped without finishing.",
+                if cleared == 1 { "a restore" } else { "restores" },
+                if cleared == 1 { "a backup's files" } else { "backups' files" },
+            ),
+        ));
+    }
     let journal = journal_of(runtime);
     if !journal.path().exists() {
         return;

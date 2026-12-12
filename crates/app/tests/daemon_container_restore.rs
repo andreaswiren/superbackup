@@ -822,6 +822,67 @@ async fn a_snapshot_that_is_not_a_containers_backup_is_refused_before_anything_i
 // What a killed restore left
 // ---------------------------------------------------------------------------
 
+/// A restore that was killed leaves what it had fetched: a backup,
+/// unencrypted. The next start removes it — and only folders with exactly
+/// the names a restore gives them, in a staging folder that may be one a
+/// person chose and keeps other things in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_killed_restore_had_fetched_is_removed_at_the_next_start() {
+    let dead = format!("restore-{}", Uuid::new_v4().simple());
+    let dead_index = format!("restore-index-{}", Uuid::new_v4().simple());
+    let kept = [
+        "restore-notes".to_string(),
+        "restore-0123".to_string(),
+        "restored-photos".to_string(),
+        "restore-index-notes".to_string(),
+        format!("restore-{}", "z".repeat(32)),
+        format!("my-restore-{}", Uuid::new_v4().simple()),
+    ];
+    let a_file = format!("restore-{}", Uuid::new_v4().simple());
+    #[cfg(unix)]
+    const LINKED: &str = "restore-0123456789abcdef0123456789abcdef";
+    let (dead_in, index_in, file_in, kept_in) =
+        (dead.clone(), dead_index.clone(), a_file.clone(), kept.clone());
+    let harness = Harness::start("ct-dead-staging", move |_, home| {
+        let staging = Paths::rooted_at(home, false).data_dir.join("staging");
+        let inside = staging.join(&dead_in).join("containers").join("shop-db-1-0a1b2c3d");
+        std::fs::create_dir_all(&inside).expect("a dead restore's folder");
+        std::fs::write(inside.join("inspect.json"), format!("{{\"Env\":[\"P={ENGINE_SECRET}\"]}}"))
+            .expect("what it had fetched");
+        std::fs::create_dir_all(staging.join(&index_in)).expect("a dead plan's folder");
+        std::fs::write(staging.join(&index_in).join("manifest.json"), "{}").expect("its index");
+        for name in &kept_in {
+            std::fs::create_dir_all(staging.join(name)).expect("somebody else's folder");
+            std::fs::write(staging.join(name).join("mine.txt"), "mine").expect("their file");
+        }
+        // The right name, and not a folder: not this application's to judge.
+        std::fs::write(staging.join(&file_in), "a file").expect("a file of that name");
+        // The right name, and a link to somebody's folder: left, not followed.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(staging.join(&kept_in[0]), staging.join(LINKED))
+            .expect("a link of that name");
+    })
+    .await;
+
+    let staging = harness.paths.data_dir.join("staging");
+    #[cfg(unix)]
+    assert!(staging.join(LINKED).join("mine.txt").is_file(), "a link was followed or removed");
+    assert!(!staging.join(&dead).exists(), "a dead restore's files are still on the disk");
+    assert!(!staging.join(&dead_index).exists(), "a dead plan's index is still on the disk");
+    for name in &kept {
+        assert!(staging.join(name).join("mine.txt").is_file(), "{name} was not a restore's");
+    }
+    assert!(staging.join(&a_file).is_file());
+    let said = harness
+        .runtime
+        .recent_events()
+        .into_iter()
+        .find(|e| e.kind == "restore.staging_cleared")
+        .expect("it is said that something was removed");
+    assert!(said.message.contains("unencrypted"), "{}", said.message);
+    no_secret("the event", &said.message);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_a_killed_restore_made_is_said_at_start_and_removed_only_when_it_is_its_own() {
     let engine = FakeDocker::start().await;
