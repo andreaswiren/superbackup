@@ -199,9 +199,8 @@ Nothing yet.
 
 - **Containers and a WSL distribution can be backed up.** A job can now be
   "these containers" or "this WSL distribution" instead of folders. It is
-  made and run from the command line in this version; the window does not
-  yet have a page for making one. A job made here is listed there, and its
-  editor keeps what the job selects exactly as it is.
+  made, changed and run from the window (the entry after this one) or from
+  the command line, and a job made in one is the same job in the other.
 
   ```
   superbackup job add --name shop --compose-project shop -d nas
@@ -280,14 +279,59 @@ Nothing yet.
   service — `superbackup config show` lists them under `containers.` — and a
   new job starts from them.
 
+- **Containers and distributions are backed up from the window.** `Back up…`
+  is on a container's row and page, on the bar that appears when several are
+  ticked (`B` on the keyboard), on a Compose project's row, and on a
+  distribution's row and page; New job's Docker containers, Docker volumes
+  and WSL distribution cards open the same sheet.
+
+  The sheet has what the job covers on one side and, on the other, **what a
+  run would do**, asked of the background service for exactly what is ticked
+  and asked again when that changes: which containers would be stopped and
+  in what order, for how long things would be down, how much room the copy
+  needs on this PC and how much is free, and what it warns about. When a run
+  would refuse to start (too little room, say) the sheet says so in the
+  service's words and the job cannot be created until that changes. A second
+  step asks for a name, where it goes and when. A plain folder copy is
+  listed there and cannot be ticked, with the reason beside it. Nothing
+  happens until `Create job` or `Create and back up now`. `Esc` cancels,
+  `Enter` is the main button, `Ctrl+Enter` is the main button from anywhere,
+  and `Alt+1`…`Alt+3` pick an option.
+
+  **The job editor edits these jobs.** Sources shows which containers or
+  projects, whether volumes and images are kept, how a container is held
+  still, the stop timeout — or, for a distribution, what a scheduled run
+  does when it is in use, how long it waits, and whether it is started
+  again — with what a run would do beside it. Choices made per container
+  from the command line are not shown and are kept.
+
+  **Jobs says what each job backs up**, with an icon for the kind, and has a
+  pill for each kind of job you have once there is more than one.
+
+  **A running containers or WSL job says which step it is at** — recording,
+  saving images, stopping, copying, starting again, sending — and names what
+  is down for it at that moment. If a backup stopped something and could not
+  start it again, a red banner says so on every screen, with the reason,
+  until it is started again or you dismiss it.
+
+  **Containers › Snapshots and WSL › Snapshots** list what these jobs have
+  stored: when, which job, where, how large, and which containers or which
+  distribution each holds. The vault has to be unlocked, because the list is
+  read from the destinations. There is no Restore button; see the note on
+  restoring below.
+
+  Left out, because the background service has nothing behind them: choices
+  per container in the window, adding to an existing job, a folder job
+  filled in from a container's host folders, measured copy speeds, and
+  backing up chosen folders inside a distribution.
+
 - **Starting a job begins with one question.** `New job`, `Ctrl+N` and every
   other way of starting one open a page that asks what you want to back up:
   folders, or a dev workspace with what can be rebuilt already left out —
   and, when a Docker engine or WSL is found on the PC, containers, volumes
-  and distributions, each card saying what was found. Those three cannot be
-  made into a job yet: `Continue` on one opens the section that lists what is
-  there, and the page says so beforehand. `Alt+1`…`Alt+5` pick a card, `Enter`
-  continues, `Esc` cancels.
+  and distributions, each card saying what was found. `Continue` on one of
+  those three opens the sheet that makes the job, and the page says so
+  beforehand. `Alt+1`…`Alt+5` pick a card, `Enter` continues, `Esc` cancels.
 
 - **Adding a destination begins with one question too.** "Where should
   backups go?" lists the kinds in rows — a folder or drive, OneDrive, Google
@@ -335,9 +379,6 @@ Nothing yet.
 - The version number left the status strip, which had run out of room: it
   is on Settings → Updates, and in the tooltip of the background service's
   status.
-- **The Containers and WSL groups have no Snapshots row.** The window has no
-  page yet that lists what a containers or WSL job has stored, so the row
-  could only ever open an empty one. `superbackup snapshots` lists them.
 - **Settings → Containers & WSL changes what a backup uses.** How a
   container is held still while it is copied, whether known databases are
   always stopped, the stop timeout, how images are kept, what a scheduled
@@ -404,6 +445,9 @@ Nothing yet.
   still be running when the job next started. The whole tree is stopped now,
   on Windows, Linux and macOS. A hook that finishes by itself still leaves
   running whatever it meant to leave running.
+
+- **A job's own page was headed "Jobs" twice.** The line at the top read
+  "Jobs › Jobs"; it now ends in the job's name.
 
 ### Notes
 

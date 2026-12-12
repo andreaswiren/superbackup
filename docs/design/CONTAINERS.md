@@ -1743,6 +1743,138 @@ says something true.
 - The Snapshots pages need only a row in `LISTED` once there is something to
   list.
 
+### 8.12 Backing up from the window, as built
+
+Making a containers or WSL job in the window, editing one, watching one run,
+and listing what they stored. No request and no field was added for it: the
+window uses `containers.backup_plan`, `wsl.backup_plan`, `job.create`,
+`job.update`, `job.run` and `snapshot.list` as 8.9 and 8.10 left them. Where
+8.11 says "No Snapshots rows" and that `Back up…` is "a `Do` variant away",
+this section is what happened next; 8.11 is otherwise still how the lists
+work.
+
+**Where things are.**
+
+| File | Holds |
+|---|---|
+| `gui/screens/backup.rs` | The sheet (`Sheet`), the question about a run (`Planner`, `Subject`, `Answer`), the editors a sheet and the job editor share (`edit_which`, `edit_kept`, `edit_own_volumes`, `edit_while`, `edit_stopping`, `wsl_what`, `edit_wsl_when`, `plan_panel`), what a run's events say (`story`, `stranded`), and the Snapshots pages |
+| `gui/screens/job_editor.rs` | `job_covers`: the Sources section of a containers or WSL job, built from those editors |
+| `gui/screens/jobs.rs` | The `Backs up` column and the pills by kind |
+| `gui/screens/dashboard.rs` | `run_panel`: the step and what is down, for a run of these two kinds |
+| `gui/copy_sections.rs` | `mod backup`: every string of the above |
+
+**The sheet.** One `Sheet` in `Screens::backup`, drawn as a wide modal over
+whatever screen opened it. `App::back_up_containers(names)`,
+`back_up_project(name)`, `back_up_volumes(names)` and
+`back_up_distribution(name)` open it; the Containers list (the selection
+bar, the row's button, `B`), the container page, a Compose project's row,
+the Distributions list and page, and three cards of New job call them. A
+containers sheet has two steps, a WSL sheet one. Nothing is sent that
+changes anything until `Create job` or `Create and back up now`: the first
+sends one `job.create`, the second sends `job.run` for the id in the reply
+to it, and only then. Running needs the vault open and the service there;
+making the job needs neither, and the footer says which is missing.
+
+The job a sheet makes is `Sheet::job()`: `content` is `containers` or `wsl`,
+`sources` is empty, `containers` or `wsl` is the source exactly as the sheet
+shows it, and the rest is what a new folder job starts with. A container is
+selected by name, a project as `ComposeProject`, never by id.
+
+**What a run would do.** `Planner` holds one question and one answer. It
+asks when the thing on screen (`Subject`: the whole `ContainerSource` or
+`WslSource`) differs from what it last asked about, 400 ms after the last
+change (`DEBOUNCE`), and never otherwise: a sheet that is open and untouched
+sends nothing and schedules no repaint, and a test holds it to that. An
+answer to a question that has since been replaced is dropped by its sequence
+number. While a question is out, the old answer is not shown beside the new
+choice.
+
+The window computes none of it. Downtime, the staging room needed and free,
+the order containers are stopped in, the warnings and the `refusal` are the
+daemon's, drawn as it sent them; the WSL plan's `scheduled` and `by_hand`
+are its sentences, whole. A `refusal` is drawn in a box of its own and
+blocks both Create buttons, with the reason beside them. A plan that could
+not be had at all (the engine went away) does not block: a run plans again
+before it stops anything.
+
+**A plain-folder destination** is listed in step 2 with its tick box
+disabled and the reason on a line under it. `backup::destination_refused`
+is the one test, and `sheet_blocked` applies it again to what is ticked, so
+a destination that became unfit while the sheet was open is not sent to be
+refused. In the job editor a containers or WSL job can still be given a
+plain copy on the Destinations page; the page then says, in a danger
+banner, that a run would stop before touching anything, which is what the
+daemon does (`container_backup.rs`, `plain_refusal`).
+
+**The job editor.** The Sources section of these two kinds is `job_covers`:
+the same editors as the sheet, on `draft.containers` / `draft.wsl`, with the
+plan beside them from a second `Planner` (`Screens::backup.editor`) that
+`backup_tick` feeds while the editor is the current screen. Saving is the
+editor's ordinary `job.update` of the whole draft, so what the page does not
+draw rides along untouched: `overrides`, `grouping`, `include_compose_files`
+and the engine. When a job has `overrides`, the page says how many
+containers have settings of their own and that they are kept. When the
+engine in use is not the job's, or does not answer, the pickers are not
+drawn from another engine's list: the page says so and shows the selection
+as saved.
+
+**A run.** `backup::story(events, run)` reads the events of one run: the
+newest `job.phase` gives the step (`copy_sections::backup::phase` has words
+for the eight the daemon sends, and an unknown one is given none);
+`*.stopped_for_backup` and `*.paused_for_backup`, less `*.resumed` of the
+same `name`, are what is down. `run_panel` shows `Step: …`, the daemon's own
+`current_path` line under it, the bytes copied to this PC's disk while that
+is what is being counted, and an amber banner naming what is down. The
+window has no signal that the upload has begun: it takes it to have begun
+when a destination of the run reports files or bytes, and says "Sending it
+to the destinations" from then.
+
+**Left stopped.** `backup::stranded(events)` is every `*.left_stopped` not
+answered by a later `*.resumed` of the same name. `App::banners` draws it
+first, on every screen, as a danger banner with the daemon's sentence, a
+button to the list, and `Dismiss`. It also goes when the window itself
+starts that container. It does not go when the container is started some
+other way: the daemon says `containers.started` without a `name` field, and
+says nothing about a start it did not make. Dismissal is kept for the life
+of the window, by event id, so the daemon saying it again brings it back.
+
+**Snapshots.** Both rows are in `LISTED` again. The page sends one
+`snapshot.list` for each job of its kind and each enabled repository
+destination of that job, with `job` set, when it is opened and on `Read
+again`; replies are merged under a generation number and a destination that
+could not be read is named with the daemon's reason. It needs the vault
+open, as Restore does, and says so when it is not. Each row is the job, when,
+the size, the destination, and what the snapshot's tags say it holds
+(`superbackup-containers`, `superbackup-count`, `superbackup-distros`).
+There is no Restore button and no number beside the row in the sidebar: the
+count is not known until the destinations have been read, and a zero there
+would be a claim.
+
+**What is deliberately not there.**
+
+- Per-container choices (`ContainerOverride`): images per container, a
+  database's own consistency, skipped volumes. They are kept when present
+  and can be set from the command line.
+- "Add these to an existing job", a prefilled folder job for a container's
+  host folders, measured copy rates, per-destination upload time, the
+  `Database` sheet, and "chosen folders inside a distribution": the daemon
+  has none of them.
+- Any promise of restore. The words used are that each snapshot carries a
+  `RESTORE.txt` with the commands that put it back by hand.
+
+**What the window would use if the daemon had it.**
+
+- `name` on the `containers.started` / `containers.restarted` events, or a
+  `containers.resumed` when something that was left stopped is seen
+  running: the left-stopped banner could then clear itself.
+- A phase, or a flag on `Progress`, for "the upload has begun" in a
+  prepared run, in place of the inference above.
+- A count of snapshots per job that does not need the destination read, for
+  the sidebar.
+- The destinations in a `backup_plan` asked with `source`, so that a plain
+  copy ticked in the editor shows as the plan's `refusal` and not only as
+  the page's own banner.
+
 ---
 
 ## 9. Answers to the design's assumptions
