@@ -77,8 +77,13 @@ in S3. It knows what a build cache is and skips it.
   distribution whole. A backup that copies a volume stops what writes to it,
   starts it again before anything is uploaded, and starts it again after a
   crash too. `containers plan` says what a run would stop, and for how long,
-  before one is made. From the command line in this release; restoring them
-  is not in it yet.
+  before one is made.
+- **And put back** — a containers backup is restored beside what is there,
+  under new names, unless you say to replace; a WSL backup is imported as a
+  new distribution. `restore-plan` says what a restore would create and what
+  it would remove before anything is touched. From the command line in this
+  release: the window does not offer it yet, and it has been tried against
+  stand-ins for the engine and for `wsl.exe` only.
 - **A CLI built for automation** — `--json` everywhere, meaningful exit codes,
   and a self-describing command schema.
 
@@ -142,11 +147,12 @@ superbackup containers stop ID  # also start, restart, logs, inspect; one contai
 superbackup wsl list            # WSL distributions
 ```
 
-`containers` and `wsl` look and, for a container, start and stop. They remove
-nothing, they never show the value of an environment variable, and there is no
-way to name more than one container at a time. `superbackup containers --help`
-lists the rest: `engines`, `projects`, `volumes`, `images`, `networks`,
-`sizes`, `terminal`, `plan`.
+`containers` and `wsl` look and, for a container, start and stop. Apart from
+`restore` (below) they remove nothing; they never show the value of an
+environment variable, and there is no way to name more than one container at
+a time. `superbackup containers --help` lists the rest: `engines`,
+`projects`, `volumes`, `images`, `networks`, `sizes`, `terminal`, `plan`,
+`restore-plan`, `restore`.
 
 Backing containers or a WSL distribution up is a job like any other, made with
 `job add` and run with `run`:
@@ -167,6 +173,35 @@ because nothing written to one is encrypted and a container's description
 holds its passwords. `run --dry-run` is refused for these jobs — the plan is
 the rehearsal. The defaults a new job starts from are settings:
 `superbackup config show` lists them under `containers.`.
+
+Putting one back starts with a plan, which changes nothing:
+
+```bash
+superbackup containers restore-plan shop           # what would be created, what is in the way, what each way past it is
+superbackup containers restore shop                # beside what is there: shop-db-1-restored, shop_db-restored; created stopped
+superbackup containers restore shop --only shop-db-1 --start --port 5432:5433
+superbackup containers restore shop --replace      # stops and removes the containers and DELETES their volumes first
+superbackup containers restore shop --volumes-only # also --image-only, --extract DIR (plain files, no engine needed)
+superbackup wsl restore-plan ubuntu
+superbackup wsl restore ubuntu --as Ubuntu-2       # a new distribution; --to DIR says where its disk goes
+superbackup wsl restore ubuntu --replace           # exports the existing one to a file, unregisters it, imports the backup
+```
+
+`restore JOB` restores the job's latest backup; `--snapshot ID` names another.
+By default a restore only adds: a name that is taken gets `-restored`, nothing
+running is stopped, and containers are created stopped for you to look at.
+`--replace` is the only way anything is removed. There is no "are you sure?":
+the flag is the answer, the plan lists each thing that will go, and `restore`
+prints that list again before it sends the request. A replaced volume is
+deleted and not kept anywhere; a replaced distribution is first exported to
+`wsl-replaced\` in superbackup's data folder — unencrypted, and yours to
+delete — unless you pass `--no-safety-copy`. A distribution that belongs to
+Docker Desktop is never replaced. `superbackup stop RUN_ID` stops a restore;
+one that only added removes what it had made, one that had already removed
+something keeps what it restored and says what is there. **None of this has
+yet been run against a real Docker engine or a real `wsl.exe`** — see the
+notes for 0.12.0 in the changelog before you use `--replace` on anything you
+care about.
 
 **For agents:** every command takes `--json` and returns a stable envelope with
 a machine-readable `error.code`. `superbackup schema --json` emits the entire

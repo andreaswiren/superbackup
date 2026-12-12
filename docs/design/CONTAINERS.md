@@ -1314,7 +1314,10 @@ tier as starting a job, not the read-only tier.
    the journal recovery call at daemon start, stable source identity and
    splitter policy in the kopia driver, `containers.backup_plan`, the
    mirror-destination refusal, PRIVACY/THREAT_MODEL updates, SBOM.
-4. **Restore, as new.** Volumes, images, containers, networks;
+4. **Restore, as new.** *Built below the window, with replace and with WSL
+   import brought forward from 5 — see
+   [8.13](#813-milestone-4-restore-as-built). The window does not offer it
+   yet.* Volumes, images, containers, networks;
    `containers.restore_plan`; partial restores. Then "replace", behind the
    strong confirmation and a safety backup.
 5. **WSL backup and restore.** Full export with staging; import as new; the
@@ -1743,6 +1746,413 @@ says something true.
 - The Snapshots pages need only a row in `LISTED` once there is something to
   list.
 
+### 8.13 Milestone 4: restore, as built
+
+Everything below the window: core, daemon, IPC, the command line. **The
+window offers none of it yet**; the last subsection is what whoever builds
+that needs. Sections 5 and 6.4 are the design this was built from; where
+they and this section differ, this section is what the code does.
+
+**What has been run, and against what.** Everything here was run against a
+pretend engine (`FakeDocker`, an HTTP server in the test process), a pretend
+machine (`FakeHost`, behind the `Host` seam) and a stand-in for kopia. **No
+restore has been run against a real Docker engine, and `wsl --import`,
+`--unregister` and `--manage --set-default-user` have never been executed by
+this code or by hand.** Section 10, items 21 to 27, lists what that leaves
+unknown.
+
+#### Where it lives
+
+| File | Holds |
+|---|---|
+| `core/containers/tarsafe.rs` | `scan` (read every header of an archive, write nothing) and `extract` (unpack into an empty folder, making directories and regular files only) |
+| `core/containers/restore_body.rs` | A recorded `inspect.json` → a create request; a recorded network → a create request; `Redactor`, which strikes a container's own environment and label values out of what an engine says back |
+| `core/containers/restore.rs` | The options, the plan as a reply (`outline`, `outline_extract`), the executor (`restore`), `extract_to_folder`, and what a killed restore left (`left_things`, `look_at_left`, `remove_left`) |
+| `core/containers/wsl_restore.rs` | The same for one distribution: `outline`, `restore`, `settle_left` |
+| `core/containers/host.rs`, `wsl.rs` | `Host::import_distro`, `unregister_distro`, `set_distro_user` and the predicates `is_import`, `is_unregister`, `is_set_user`; the argv builders `wsl::import`, `unregister`, `set_default_user` |
+| `core/containers/journal.rs` | The `made` entry kind and `made_key` |
+| `app/daemon/container_restore.rs` | Choosing the snapshot, fetching from the repository, the run, events, what is said at start, the doctor check |
+| `app/cli/commands/container_restore.rs` | The four commands |
+
+#### Requests
+
+| Request | Flags | Reply |
+|---|---|---|
+| `containers.restore_plan { job?, destination?, snapshot?, engine?, only?, options? }` | `needs_unlock`, `elevated` | `container_restore_plan` |
+| `containers.restore { …the same…, replaces? }` | `mutating`, `needs_unlock`, `elevated` | `started { run_id }` |
+| `wsl.restore_plan { job?, destination?, snapshot?, distro?, options? }` | `needs_unlock`, `elevated` | `wsl_restore_plan` |
+| `wsl.restore { …the same…, replaces? }` | `mutating`, `needs_unlock`, `elevated` | `started { run_id }` |
+
+`PROTOCOL_VERSION` is still 1: these are additions. Neither restore is
+`operational`, so both need the second tier — a person who has shown they
+know the master passphrase — as deleting a job does. The plans need the vault
+open because they read a repository.
+
+- **Which backup.** `job` (id or unique prefix of a name) and its newest
+  complete snapshot carrying that job's tag and `superbackup-kind`; or
+  `snapshot` (an id or a unique prefix of one) to name another; or
+  `destination` and `snapshot` with no job at all, for a repository connected
+  to a machine that never had the job. `destination` defaults to the first of
+  the job's destinations that is a repository. A snapshot whose
+  `superbackup-kind` tag is not the kind asked for is refused before anything
+  is fetched.
+- **Which engine.** `engine` as `containers.list` takes it; else the engine
+  the job backs up, if it is among those this machine has now; else, with no
+  job, the one the `docker` command would use. It is matched against the
+  engines the daemon found and never dialled.
+- **`only`** is a list of container names as they were when backed up. A name
+  the backup does not hold is an error that lists the names it does.
+- **`options`** for containers:
+  `{ choice: as_new|replace|volumes_only|images_only|extract,
+  container_suffix, volume_suffix, start, ports: [{from, to}],
+  replace_volumes, pull, target }`. Everything has a default and the defaults
+  remove nothing and start nothing. `ports` is a list and not an object keyed
+  by port: a request is an internally tagged enum, and serde cannot read a
+  number-keyed map back through one.
+- **`options`** for WSL:
+  `{ choice: as_new|replace|save_export, name, location, default_user,
+  start, safety_copy, target }`.
+- **`replaces`** is the consent. A plan's `replaces` lists
+  `{ key, text }` for each thing it would remove — `container:NAME`,
+  `volume:NAME`, `distro:NAME` — and is empty unless `choice` is `replace`
+  (or `volumes_only` with `replace_volumes`). The restore must carry every
+  one of those keys back. Choosing `replace` without the keys is refused;
+  sending keys without choosing `replace` is refused; and the executor makes
+  the plan again when it runs and refuses if *that* plan would remove
+  something the request did not name, so an engine that changed between plan
+  and restore cannot widen what was agreed to.
+
+The plan reply (`RestorePlanReply`): `choice`, `snapshot`, `taken_at`,
+`summary`, `backed_up_on` and `restoring_to` (label, endpoint, context, os,
+arch, version) with `same_engine`; `items` — one row per thing with `sign`
+(`+` made, `-` removed, `=` there already and used), `kind`, `name`, `from`
+(its name in the backup, when different), `detail`, `bytes`; `steps` in
+order (`kind`, `target`, `text`); `checks`, each `{ code, level:
+ok|info|warning|destructive|blocked, target, text, choices: [{ option, text
+}] }`; `replaces`; `starts`; `left_stopped`; `staging_bytes`,
+`staging_free_bytes`, `staging_dir`, `engine_bytes`, `unknown_sizes`;
+`warnings`; `notes`; `refusal`. No field can hold an environment or label
+value: the plan is built from `manifest.json`, which records variable
+*names*, and from the engine's lists.
+
+The checks a containers plan makes, and the choices it gives for each:
+
+| Found | `code` / `level` | As new | Choices offered |
+|---|---|---|---|
+| A container of that name exists | `name` / `info` | restored as `NAME-restored` (then `-restored-2`…) | `choice=replace` |
+| A volume of that name exists | `volume` / `info` | restored as `NAME-restored`, and the new container's mount is pointed at it | `choice=replace` |
+| With `replace`: the container, the volume | `name`, `volume` / `destructive` | — | `choice=as_new` |
+| A published port is held by a running container | `port` / `warning` | created, **not started**, listed in `left_stopped` | `ports`, `start=false` |
+| With `replace`: a volume another container uses | `volume` / `blocked` | — | `choice=as_new` |
+| A container uses a volume the backup does not hold and the engine has | `volume` / `blocked` | — | `choice=replace` |
+| An image the backup holds by name only, not on the engine | `image` / `blocked` | — | `pull=true` |
+| An image neither in the backup nor at a registry | `image` / `blocked` | — | none |
+| The image's name now points at another image | `image` / `warning` | the saved image is **not** loaded; the container is made from the image that has the name | `choice=replace` |
+| A network exists with another address range | `network` / `warning` | used as it is | none |
+| The engine's OS or architecture differs | `engine` / `warning` | goes ahead | none |
+| A volume was copied while in use | `consistency` / `warning` | goes ahead | none |
+| A folder of the computer the container mounts | `folder` / `info` or `warning` | never restored; said whether it exists here | none |
+| Room in the staging folder | `space` / `ok`, `info` or `blocked` | — | none |
+
+`refusal` is set when any check is `blocked`. A refused plan is still a whole
+plan: it says what else would happen.
+
+#### What a containers restore does, in order
+
+1. **Before a run exists** (in the request, so the caller gets an error and
+   not a run id): the vault is open; the snapshot is found and is of the
+   right kind; `manifest.json` is fetched into a private folder and parsed;
+   the engine is read; the plan is made; a refusal in it, an unnamed removal
+   or names without `replace` end it here. Nothing has been touched.
+2. `restore.started`. A private folder `staging/restore-<run id>` is made
+   under the staging folder with the rules a backup's has (private to the
+   account, removed when the run ends however it ends).
+3. **`stage`.** The engine is read again and the plan made again; the parts
+   *that plan's steps read* are listed (a volume that will not be restored is
+   not fetched); free space is checked against their sizes; each part is
+   fetched with the existing kopia restore, one at a time, with byte
+   progress. *Cancel, timeout or failure here: nothing has been asked of the
+   engine; the folder is removed; `restore.failed` says "Nothing was
+   changed."*
+4. The run takes the lock that backups take before they stop anything, so a
+   restore and a backup never interleave their stops and starts.
+5. The executor reads the engine a third time and makes the plan a third
+   time — this is the one it carries out — and refuses if it would remove
+   something the request did not name.
+6. **`images`.** Each image archive is scanned (below) and sent to
+   `POST /images/load`; an image kept by name only is pulled by the engine if
+   `pull` was chosen. A name in the archive that the backup's index does not
+   list for that image is reported as a warning. *Images are never removed
+   again by an undo: an engine shares layers between images and a loaded
+   image is not marked as this run's.*
+7. **`networks`.** A missing network is created from its recorded
+   configuration, labelled `com.superbackup.restore=<run id>`. If the engine
+   refuses its address range it is created without one, with a warning.
+8. **What a replace removes** — only with `replace`. For each container:
+   a `stopped` journal entry, then stop (its own stop timeout); then it is
+   inspected again **by id** and must still have the name the plan gave it;
+   a `made` entry under its name with `replacing: true`; then removed. For
+   each volume: the same marker, then `DELETE /volumes/NAME`; an engine's
+   "in use" is reported and the volume is untouched.
+9. **`volumes`.** For each: the name must not exist (looked for again); a
+   `made` entry is written; `POST /volumes/create` with the recorded labels
+   and this run's label; **the volume that comes back must carry this run's
+   label** — an engine answers "created" for a volume that already exists,
+   and one that does is not this run's to fill. Then the archive is scanned,
+   a helper container is made (never started, the volume mounted read-write,
+   journalled as a backup's helper is), the archive is sent to
+   `PUT /containers/HELPER/archive`, and the helper is removed.
+   A volume's driver and driver options are **not** put back: it becomes an
+   ordinary local volume, with a warning.
+10. **`containers`.** `inspect.json` is read; a create request is built from
+    it (`restore_body.rs`) with volumes and ports as the plan mapped them; a
+    `made` entry; `POST /containers/create`; further networks are attached.
+    What the engine says about a failure passes through `Redactor` before it
+    is repeated.
+11. **`start`**, only when asked: each container that was running when backed
+    up and whose ports are free. A container that will not start is *not* a
+    failed restore: it is in `not_started` with the engine's reason.
+12. The run's `made` entries are cleared; `containers.restored` carries
+    `result` (`made`, `images`, `removed`, `started`, `not_started`,
+    `warnings`, `notes`), then `restore.finished`. The staging folder is
+    removed.
+
+**When it stops part-way** (failure, `job.stop`, `job.stop_all`, the daemon
+shutting down, or an engine call timing out):
+
+- Anything it stopped and has not removed is started again.
+- *Nothing existing had been removed* (always the case without `replace`):
+  what the run made is removed in reverse order, each only after the engine
+  confirms it carries this run's label. The engine is as it was, apart from
+  loaded images. `restore.failed` has `left.undone = true`.
+- *Something existing had been removed*: what was restored so far is **kept**
+  — it is now the only copy of that data on the engine — and
+  `containers.restore_left` and `restore.failed` list what was made and what
+  was removed. Running the same restore again finishes it.
+- A call that timed out may have been carried out, so its journal entry is
+  kept rather than cleared.
+
+**When the daemon is killed.** The journal holds a `made` line for each thing
+the run was about to make and a `stopped` line for each container it stopped.
+At the next start: the existing recovery starts what a `stopped` line names
+(as for a backup); `containers.restore_left` says, once per run, what the
+journal says it made. Nothing is removed from an engine at start. `doctor`
+lists each leftover and whether it is there and carries that run's label;
+`doctor --fix` removes those that do, and only those. It does not remove
+anything a `replace` recorded, and it removes no image.
+
+What *is* removed at start, before the endpoint is bound, is what a killed
+restore had fetched: every folder in the staging folder named exactly
+`restore-<32 hex digits>` or `restore-index-<32 hex digits>` (a link of that
+name is left, not followed), with one `restore.staging_cleared` event. It is
+a backup, unencrypted, and nothing else would ever delete it.
+
+**"Extract to a folder"** asks nothing of any engine. The target must be
+given in full and be new or empty. The parts are fetched as above, then:
+`manifest.json`, `RESTORE.txt`, each `inspect.json`, network and compose
+file is copied; each volume archive is unpacked by `tarsafe::extract` into
+`volumes/<key>/`; image archives are copied as they are. The reply
+(`extracted`) says, per volume, how many files were written and how many
+entries were not (links, devices, names this file system cannot hold). The
+folder then holds every environment value the containers had.
+
+#### What a WSL restore does, in order
+
+1. Before a run exists: as above, with `wsl --list --verbose`,
+   `wsl --version` and the registry read in place of an engine. The name is
+   parsed (`DistroName`) before anything else looks at it. Refused here: an
+   invalid name; a name that is taken, without `replace`; a name or an
+   existing distribution that belongs to a container engine
+   (`docker-desktop`, `rancher-desktop`, …), with or without `replace`; a
+   distribution WSL is installing or converting; a daemon running as the
+   system account; a location that is not empty or holds another
+   distribution's disk; a backup that is not a whole distribution; too
+   little room.
+2. `stage`: the one export file is fetched. Cancel or failure: nothing
+   changed.
+3. The plan is made again. With `replace`, the request must have named
+   `distro:NAME`.
+4. With `replace` and `safety_copy` (the default): the existing distribution
+   is exported to `wsl-replaced/NAME-before-restore-<time>.tar` under the data
+   directory —
+   **which stops it**. If that fails or is cancelled, nothing is
+   unregistered. Then a `made` entry (`replacing: true`, the folder, the
+   safety copy's path), `wsl --unregister NAME`, and `wsl --list` must no
+   longer show it.
+5. Without `replace`: a `made` entry.
+6. `import`: `wsl --import NAME FOLDER FILE`. The export file goes to
+   `wsl.exe` as it came; superbackup does not open it.
+7. The default user is set (`wsl --manage NAME --set-default-user USER`,
+   where the WSL version has it); failing that is a warning, not a failure.
+   With `start`, it is started once.
+8. `wsl.restored` carries `result` (`distro`, `name`, `location`, `replaced`,
+   `safety_copy`, `opens_as`, `started`, `warnings`, `notes`).
+
+A failed or cancelled import of a *new* name removes the disk file and the
+folder if this run made the folder and WSL does not list the name. **Nothing
+is ever unregistered to tidy up**: a distribution a failed import left
+registered is reported with the command that removes it. After a `replace`
+has unregistered the old one, every error names the safety copy and the
+command that imports it back. A killed restore is said at the next start
+(`wsl.restore_left`) and its entry cleared; `doctor --fix` does the same and
+unregisters nothing.
+
+`save_export` writes the export file to `target` (which must not exist) and
+runs no `wsl.exe` at all, so it works on any platform.
+
+#### Tar safety
+
+Three kinds of archive come out of a repository, and superbackup has never
+looked inside any of them.
+
+- **A volume's archive is unpacked by the engine**, inside a helper
+  container's file system, at the volume's mount. Before a byte is sent,
+  `tarsafe::scan` reads every header and refuses the whole archive — nothing
+  of it is sent — for: a name that is absolute (leading `/` or `\`, a drive
+  letter) or has a `..` component; a hard link whose target is either; any
+  entry beneath a symbolic or hard link that the same archive makes
+  (`x → /etc`, then `x/passwd`); a sparse entry; an entry that ends past the
+  end of the file; more than fifty million entries or four million links.
+  What is *not* refused, because a real volume holds them: symbolic links
+  whatever they say, device nodes and pipes (counted, with a warning),
+  setuid files, any owner. A link inside a volume is inert until a container
+  follows it, as it was before the backup. Whether an engine's own unpacking
+  confines a hostile archive is not relied on, and for dockerd is unverified
+  (section 10).
+- **An image archive is loaded by the engine** (`POST /images/load`), after
+  the same scan. An image is a program: loading one that was tampered with
+  is running somebody's program the next time its container starts, and no
+  scan changes that. What protects it is the repository's encryption. An
+  image archive also names its own tags, and loading it gives those names to
+  it; a name the backup's index does not list is reported as a warning after
+  the fact, not prevented.
+- **`extract` is the only code of superbackup's that unpacks an archive
+  onto this computer.** It is not `tar x`. It makes directories and regular
+  files and nothing else, each at a path built one vetted component at a
+  time under a folder that was empty when it began, with `create_new`; so
+  there is no link in the folder to follow, because it never makes one.
+  Names that Windows cannot hold (reserved device names, trailing dots,
+  `:`), links, devices and pipes are counted and skipped. The total written
+  is capped at the archive's own length.
+- **A WSL export is handed to `wsl.exe --import`** unopened. What `wsl.exe`
+  does with a hostile tar is WSL's; it unpacks into a new virtual disk.
+
+`inspect.json`, network and manifest documents are parsed as JSON with a
+size cap; a parse error reports a line and column and never the text.
+
+#### Events
+
+All carry the run id. None carries a value of an environment variable or a
+label: a test plants one in every place a container keeps one and searches
+every reply, every event, the journal and everything the daemon wrote.
+
+| Kind | When | Fields |
+|---|---|---|
+| `restore.started` | The request was accepted | — |
+| `restore.phase` | Each step | `phase`: `stage`, `images`, `networks`, `volumes`, `containers`, `start`, `import` |
+| `containers.stopped_for_restore` | A replace stopped a container | `name` |
+| `containers.removed_for_restore`, `wsl.removed_for_restore` (warning) | Something existing was removed | `kind`, `name` |
+| `containers.restore_made`, `wsl.restore_made` | Something was made | `kind`, `name` |
+| `containers.started_by_restore`, `wsl.started_by_restore` | Started | `name` |
+| `restore.warning` (warning) | Each warning of a finished restore | — |
+| `containers.restored`, `wsl.restored` | It is done | `result`, or `extracted` for an extract |
+| `containers.restore_left`, `wsl.restore_left` (warning) | A restore that did not finish left something; also at start, for one that was killed | `left`: `made`, `removed`, `undone` — names and ids |
+| `restore.failed` (error) | It did not finish | `cancelled`, `left` |
+| `restore.finished` | It finished | — |
+| `containers.restore_cleaned` | `doctor --fix` removed a leftover | — |
+| `restore.staging_cleared` | At start: what a killed restore had fetched was deleted from the staging folder | — |
+
+Byte progress is a `progress` stream item with `run_id` and, as for a
+restore of files, `job_id` set to the run id. **A restore is not in
+`status.active_runs` and leaves no row in the run history**, exactly as a
+restore of files does not: its record is these events. `job.stop { run_id }`
+and `job.stop_all` cancel it.
+
+#### The command line
+
+`superbackup containers restore-plan JOB`, `containers restore JOB`,
+`wsl restore-plan JOB`, `wsl restore JOB`, each with `--json`. `restore`
+asks for the plan, prints it, and then sends the restore with the plan's
+`replaces` keys; a plan with a refusal is not sent. Before a restore that
+removes anything is sent, what it removes is printed to stderr, where
+neither `--quiet` nor `--json` silences it. There is no prompt: `--replace`
+(or `--replace-volumes`) is the consent, and without it the plan lists
+nothing to remove. `wsl restore` needs `--as NEWNAME` unless `--replace` or
+`--save` is given. `superbackup stop RUN_ID` stops a restore.
+
+#### What the design had that was not built
+
+- **Compose restore** (5.1): files written back and `docker compose up`
+  offered. Containers of a project are recreated from their inspect
+  documents like any other, with their Compose labels, under their own
+  names; under a `-restored` name they are *not* part of the project and a
+  note says so. The compose files are in the snapshot and `extract` writes
+  them out.
+- **A safety backup of a volume before a replace deletes it** (5.2). A
+  replaced volume is gone. The plan says "deleted, with everything in it".
+- **The safety export into the repository** (6.4). It is a file under the
+  data directory, unencrypted, and superbackup never deletes it.
+- **A volume's driver and options** (5.1) are recorded and not restored.
+- **`--import-in-place`, `--vhd`**, and appending to `/etc/wsl.conf` on WSL
+  older than `--set-default-user` (6.4, case 3): a warning says what to put
+  there.
+- **"One part to a file"** (5.4) is `extract`, which writes all of them.
+- **A check of a container's description against the backup's index.** The
+  plan is made from `manifest.json`; a container is created from its
+  `inspect.json`, as it is: privilege, capabilities, devices, bind mounts,
+  the host's network. The plan lists the bind mounts the index records and
+  says nothing of the rest. For a backup superbackup made the two agree; a
+  snapshot written by somebody else could say one thing in the index and
+  another in the description (THREAT_MODEL, A7).
+
+#### What the window needs to know
+
+- **Ask for the plan on every change of an option, and send the restore with
+  the same `options`, `only` and `engine`.** The daemon plans again; if the
+  engine changed in between so that the restore would now remove something
+  else, it refuses and the window should show the new plan.
+- **S9's five options are `options.choice`.** "As a new container" →
+  `as_new`; "Replace" → `replace`; "Volumes only" → `volumes_only` (its
+  "replace the volumes" toggle is `replace_volumes`); "Image only" →
+  `images_only`; "Extract files to a folder" → `extract` with `target`.
+- **"What will be created"** is `items`: draw `+`, `-` and `=` rows as they
+  come; `from` is the name in the backup when it differs. **Pre-flight** is
+  `checks`: `level` picks the mark, `choices[].option` says which control
+  fixes it (`choice=replace`, `choice=as_new`, `ports`, `start=false`,
+  `pull=true`, `name`). A plan with `refusal` cannot be started; show the
+  sentence as it is.
+- **The strong confirmation is the window's to draw and the daemon's to
+  enforce.** Show `replaces[].text`; send `replaces[].key` only once the
+  person has confirmed that list. Never construct a key.
+- **Follow a restore by its events**, keyed by `run_id`: subscribe to
+  `events` and `progress` *before* sending the request; `restore.phase` moves
+  the step list (`fields.phase`); the end is `restore.finished` or
+  `restore.failed`. It will not appear in `status.active_runs`.
+- **On `restore.failed`,** `fields.left` says what is still on the engine
+  (`made`), what is gone (`removed`), and whether everything was undone.
+  When `removed` is not empty the right button is "run it again", not
+  "undo".
+- **Names from a backup are untrusted text.** Draw them as text; do not
+  interpret escapes.
+- **S12** (WSL): the name field is `options.name`, checked by the plan on
+  every keystroke's worth of change (the `name` check is `blocked` with the
+  reason); "where to put it" is `location`; the safety-copy toggle is
+  `safety_copy`; the reply's `safety_copy` is the path to show afterwards.
+
+What S9 and S12 draw that nothing backs:
+
+| The design shows | Why there is nothing behind it |
+|---|---|
+| S9 "as a new Compose project" / "replace the project" | Compose restore was not built; see above |
+| Free space on the engine | An engine does not report it. `engine_bytes` is what will be written; the check says it is not compared with anything |
+| Whether a registry still has an image | Not asked: a plan uses no network. `pull=true` finds out when it runs |
+| "Restore the folder too, from job …" for a bind mount | A containers backup never holds a mounted folder, and nothing links one to a files job |
+| Time and download estimates | Not computed. `staging_bytes` is the size |
+| S12 "Copy single files out of it" | Not built for WSL. `save_export` writes the whole tar |
+| S12 "Make it the default distribution" | `wsl --set-default` is not run by anything |
+| S12 "the location is on NTFS" | Not checked; `wsl --import` refuses what it cannot use |
+| One figure for "disk needed" | Staging and the target are checked separately; when they are on the same disk the two are not added together |
+
 ---
 
 ## 9. Answers to the design's assumptions
@@ -1987,6 +2397,47 @@ Collected, so none of it is mistaken for fact.
 20. Anything in 8.10 on Linux or macOS. It was written to be portable — WSL
     is behind `cfg(windows)` and the `Host` seam, paths are built with
     `Path`, no test runs a shell — and was run on Windows only.
+21. From building restore (8.13): **every restore on a real engine.** No
+    container, volume, network or image has been restored onto a real
+    Docker engine by this code; all of 8.13 was run against a pretend one.
+    Specifically unverified: that `POST /volumes/create` returns the labels
+    of a volume that already existed (the check that a volume is this run's
+    to fill depends on it; Kiri and dockerd are both believed to); that a
+    create request rebuilt from a real `inspect` document is accepted, for
+    the fields a real engine fills in that the pretend one does not; that
+    `PUT …/archive` on a never-started helper writes into the mounted
+    volume and keeps owners and modes when driven by this client (measured
+    by hand on Kiri in 2.3, never through `restore`); `POST /images/load`
+    of an archive of real size; and how long any of it takes.
+22. What a real engine does with a hostile archive. `tarsafe::scan` refuses
+    the shapes listed in 8.13 before an engine sees them, and is tested
+    hard. Whether dockerd's own unpacking (believed to run chrooted into
+    the container's file system) confines an archive that got past a
+    scanner is not known here and not relied on.
+23. Pulling: `POST /images/create?fromImage=…` by digest through this
+    client, the way a reference is split into name and tag or digest, and
+    what an engine answers when the registry wants a sign-in.
+24. That an engine refuses a network whose address range is taken with the
+    status this client treats as "try without the range" (a refusal or a
+    conflict), and that the network it then makes is usable.
+25. **Every `wsl.exe` command a restore runs**: `--import NAME FOLDER
+    FILE`, `--unregister NAME`, `--manage NAME --set-default-user USER`.
+    None has been executed, by this code or by hand, on any machine. The
+    argument lists are built from the help text and the WSL source and are
+    tested as lists. Unverified: exit codes; that `--unregister` deletes
+    the disk and that `wsl --list` no longer shows the name immediately
+    afterwards (a restore refuses to import if it still does); what a
+    killed `--import` leaves registered; that an import into a folder that
+    held the old disk succeeds once the old one is unregistered; that the
+    safety export of a running distribution is complete; and the default
+    user's name being resolvable from what the backup recorded.
+26. Recovery after a real crash. Killing a restore was simulated by
+    dropping the run at each step with the journal on disk, not by killing
+    a process; "what a timed-out call left" by an engine that carries out
+    a request and never answers.
+27. Anything in 8.13 on Linux or macOS. Written to be portable in the same
+    way as 8.10 and run on Windows only; the WSL restore is refused there
+    by the plan, and `save_export` and `extract` are plain file writes.
 
 ## 11. Evidence log
 
