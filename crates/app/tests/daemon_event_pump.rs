@@ -446,3 +446,59 @@ async fn a_lagging_pump_does_not_leave_finished_runs_running() {
     drop(engine);
     harness.shutdown().await.expect("clean shutdown");
 }
+
+/// The machine manifest (`_superbackup/` at a destination) is left when a
+/// destination starts, by a task of its own. Whether the run is a rehearsal
+/// must be settled before that task exists.
+///
+/// `a_dry_run_reports_without_writing` failed on a Linux runner with "a dry
+/// run created the mirror folder: [\"_superbackup\"]", once, on a commit that
+/// had not touched the daemon. The task used to ask whether the run was a
+/// rehearsal when it got its turn, and took "no such run" to mean a real
+/// backup; a short dry run had ended by then. Here the moments are held apart:
+/// a destination starts for a run the pump has never been told of, which is
+/// exactly what the task used to find.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_the_pump_does_not_know_leaves_nothing_at_its_destination() {
+    let (harness, job_id, destination_id) = daemon_with_one_job("pump-manifest").await;
+    let engine = scripted_engine(&harness, 64);
+    let manifest = harness.root.join("mirror").join("_superbackup");
+    let written = |within: Duration| {
+        let manifest = manifest.clone();
+        async move {
+            let until = tokio::time::Instant::now() + within;
+            while tokio::time::Instant::now() < until {
+                if manifest.exists() {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            manifest.exists()
+        }
+    };
+
+    // Never announced: no `RunStarted`, so nothing says what kind of run.
+    let unknown = Uuid::new_v4();
+    engine
+        .send(EngineEvent::DestinationStarted { run_id: unknown, job_id, destination_id })
+        .expect("the pump is listening");
+    assert!(!written(Duration::from_millis(700)).await, "an unknown run wrote the manifest");
+
+    // A rehearsal, announced as one.
+    let mut rehearsal = started(job_id, destination_id);
+    rehearsal.trigger = Trigger::Preview;
+    engine.send(EngineEvent::RunStarted { run: rehearsal.clone() }).expect("sent");
+    engine
+        .send(EngineEvent::DestinationStarted { run_id: rehearsal.run_id, job_id, destination_id })
+        .expect("sent");
+    assert!(!written(Duration::from_millis(700)).await, "a rehearsal wrote the manifest");
+
+    // And a real run does leave it: the two above were not quiet for some
+    // other reason.
+    let real = started(job_id, destination_id);
+    engine.send(EngineEvent::RunStarted { run: real.clone() }).expect("sent");
+    engine
+        .send(EngineEvent::DestinationStarted { run_id: real.run_id, job_id, destination_id })
+        .expect("sent");
+    assert!(written(Duration::from_secs(10)).await, "a real run left no manifest");
+}

@@ -187,17 +187,32 @@ async fn retire(runtime: &Arc<Runtime>, run: &JobRun) {
 /// able to hold it up. The manifest is a convenience for a future human, never
 /// part of the data path, so a failure becomes one activity-log line and
 /// nothing else. See [`super::manifest`].
+///
+/// Whether the run is a rehearsal is decided here, on the pump, before the
+/// task is spawned, and a run the pump does not know is left alone. It used
+/// to be looked up inside the task and taken to be a real backup when the
+/// run was not found — and a short dry run is over, and gone from the live
+/// runs, before the task gets a turn. That dry run then wrote
+/// `_superbackup/` into its destination: the one thing a rehearsal promises
+/// not to do. A run still only *queued* is unknown in the same way: its
+/// entry carries a placeholder trigger until `RunStarted` replaces it.
+/// Missing a refresh costs a `last_seen` that is one run old; writing during
+/// a rehearsal costs the promise.
 fn leave_machine_manifest(runtime: &Arc<Runtime>, run_id: uuid::Uuid, destination_id: uuid::Uuid) {
+    let known = runtime
+        .active_runs()
+        .iter()
+        .find(|r| r.run_id == run_id && r.status != RunStatus::Queued)
+        .map(|r| r.trigger.is_rehearsal());
+    let Some(rehearsal) = known else {
+        return;
+    };
+    if rehearsal {
+        // A rehearsal writes nothing anywhere, including this.
+        return;
+    }
     let runtime = Arc::clone(runtime);
     tokio::spawn(async move {
-        // A rehearsal writes nothing anywhere, including this.
-        let rehearsal = runtime
-            .active_runs()
-            .iter()
-            .find(|r| r.run_id == run_id)
-            .map(|r| r.trigger.is_rehearsal())
-            .unwrap_or(false);
-
         let (destination, identity, settings) = {
             let store = runtime.store.lock().await;
             let config = store.config();

@@ -405,6 +405,14 @@ Nothing yet.
   on Windows, Linux and macOS. A hook that finishes by itself still leaves
   running whatever it meant to leave running.
 
+- **A dry run could leave a folder at its destination.** Each run leaves a
+  small record of which computer it came from in `_superbackup/` at a folder
+  destination, and a rehearsal is meant to leave nothing. Whether the run
+  was a rehearsal was looked up a moment later, by a separate task, and a
+  dry run short enough to have ended by then was taken for a real backup.
+  It is decided before that task starts now, and a run the daemon cannot
+  place leaves nothing.
+
 ### Notes
 
 - The Containers and WSL sections have been run against a stand-in for the
