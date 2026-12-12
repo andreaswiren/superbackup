@@ -79,6 +79,15 @@ pub enum EntryKind {
     /// A version that does not know this kind reads it as `Unknown` and
     /// leaves it in the file, which is right: it could not have made it.
     Distro,
+    /// A restore is about to make, or has made, this container, volume,
+    /// network or distribution. Undo: nothing, on its own — recovery says
+    /// what was left, and removes one only when asked and only after the
+    /// engine confirms the thing carries the label of the run recorded here.
+    ///
+    /// `container_id` is [`made_key`]: the kind and the name, because the
+    /// entry is written before the thing exists and so before it has an id.
+    /// `what` in the entry says which kind; `id` is added once it is known.
+    Made,
     /// Written by a newer version. Kept, never acted on.
     #[serde(other)]
     Unknown,
@@ -102,7 +111,78 @@ pub struct Entry {
     pub extra: BTreeMap<String, Value>,
 }
 
+/// What a restore made, in an entry of kind [`EntryKind::Made`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum MadeKind {
+    Container,
+    Volume,
+    Network,
+    /// A WSL distribution. The entry's `endpoint` is [`WSL_ENDPOINT`].
+    Distro,
+}
+
+impl MadeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MadeKind::Container => "container",
+            MadeKind::Volume => "volume",
+            MadeKind::Network => "network",
+            MadeKind::Distro => "distro",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<MadeKind> {
+        match text {
+            "container" => Some(MadeKind::Container),
+            "volume" => Some(MadeKind::Volume),
+            "network" => Some(MadeKind::Network),
+            "distro" => Some(MadeKind::Distro),
+            _ => None,
+        }
+    }
+}
+
+/// The key a [`EntryKind::Made`] entry is filed under.
+///
+/// A slash cannot be in a container, volume, network or distribution name,
+/// so this cannot be mistaken for a container id or for another kind's
+/// entry about something of the same name.
+pub fn made_key(what: MadeKind, name: &str) -> String {
+    format!("made/{}/{name}", what.as_str())
+}
+
 impl Entry {
+    /// An entry for something a restore is about to make.
+    pub fn made(
+        what: MadeKind,
+        run_id: impl Into<String>,
+        endpoint: impl Into<String>,
+        name: &str,
+    ) -> Entry {
+        let mut entry = Entry::new(EntryKind::Made, run_id, endpoint, made_key(what, name), name);
+        entry.extra.insert("what".to_string(), Value::String(what.as_str().to_string()));
+        entry
+    }
+
+    /// Which kind of thing a [`EntryKind::Made`] entry is about.
+    ///
+    /// An entry an older version rewrote comes back with its kind read as
+    /// `Unknown` and everything else intact, so the key and `what` decide,
+    /// not the kind alone.
+    pub fn made_kind(&self) -> Option<MadeKind> {
+        if !matches!(self.kind, EntryKind::Made | EntryKind::Unknown) {
+            return None;
+        }
+        let what = self.extra.get("what").and_then(Value::as_str).and_then(MadeKind::parse)?;
+        (self.container_id == made_key(what, &self.name)).then_some(what)
+    }
+
+    /// The engine's id for what a [`EntryKind::Made`] entry is about, once
+    /// the restore has written it down.
+    pub fn made_id(&self) -> Option<&str> {
+        self.extra.get("id").and_then(Value::as_str)
+    }
+
     pub fn new(
         kind: EntryKind,
         run_id: impl Into<String>,
@@ -163,6 +243,9 @@ pub struct Recovery {
     pub helpers: Vec<Entry>,
     /// WSL distributions to start again.
     pub distros: Vec<Entry>,
+    /// What restores that never finished made, in the order it was made.
+    /// Reported; never removed without being asked.
+    pub made: Vec<Entry>,
     /// Entries of a kind this version does not know. Left in the file.
     pub unknown: usize,
     pub damage: Option<Damage>,
@@ -173,6 +256,7 @@ impl Recovery {
         self.resume.is_empty()
             && self.helpers.is_empty()
             && self.distros.is_empty()
+            && self.made.is_empty()
             && self.damage.is_none()
     }
 }
@@ -304,6 +388,22 @@ impl Journal {
         self.update(|entries| entries.retain(|e| !e.is_for(endpoint, container_id)))
     }
 
+    /// Add to what an entry says: the id of something that now exists.
+    /// Does nothing if the entry is not there.
+    pub fn annotate(
+        &self,
+        endpoint: &str,
+        container_id: &str,
+        key: &str,
+        value: Value,
+    ) -> Result<()> {
+        self.update(|entries| {
+            for entry in entries.iter_mut().filter(|e| e.is_for(endpoint, container_id)) {
+                entry.extra.insert(key.to_string(), value.clone());
+            }
+        })
+    }
+
     /// What is still to be undone. Reads only; call [`Journal::clear`] for
     /// each entry once the engine confirms it.
     ///
@@ -333,6 +433,12 @@ impl Journal {
                 EntryKind::Stopped | EntryKind::Paused => recovery.resume.push(entry),
                 EntryKind::Helper => recovery.helpers.push(entry),
                 EntryKind::Distro => recovery.distros.push(entry),
+                // One whose `what` this version cannot read is a newer
+                // version's: left alone like any other it does not know.
+                EntryKind::Made | EntryKind::Unknown if entry.made_kind().is_some() => {
+                    recovery.made.push(entry)
+                }
+                EntryKind::Made => recovery.unknown += 1,
                 EntryKind::Unknown => recovery.unknown += 1,
             }
         }
@@ -550,6 +656,72 @@ mod tests {
         let text = std::fs::read_to_string(journal.path()).expect("read");
         assert!(text.contains("\"image\":\"cp-1\""), "its extra fields came through: {text}");
         assert!(dir.others().is_empty(), "nothing was treated as damage");
+    }
+
+    /// What a restore made is reported, in order, and is nobody's to start.
+    #[test]
+    fn what_a_restore_made_is_listed_apart_from_what_a_backup_stopped() {
+        let dir = Dir::new();
+        let journal = dir.journal();
+        journal.record(stopped("web")).expect("recorded");
+        journal.record(Entry::made(MadeKind::Volume, "run-2", ENGINE, "db-restored")).expect("ok");
+        journal.record(Entry::made(MadeKind::Container, "run-2", ENGINE, "db-restored")).expect("");
+        journal
+            .annotate(
+                ENGINE,
+                &made_key(MadeKind::Container, "db-restored"),
+                "id",
+                Value::String("abc123".into()),
+            )
+            .expect("annotated");
+
+        let recovery = journal.recover().expect("recovers");
+        assert_eq!(recovery.resume.len(), 1);
+        assert_eq!(recovery.unknown, 0);
+        let made: Vec<(MadeKind, &str, Option<&str>)> = recovery
+            .made
+            .iter()
+            .map(|e| (e.made_kind().expect("a kind"), e.name.as_str(), e.made_id()))
+            .collect();
+        assert_eq!(
+            made,
+            vec![
+                (MadeKind::Volume, "db-restored", None),
+                (MadeKind::Container, "db-restored", Some("abc123")),
+            ],
+            "a volume and a container of one name are two entries"
+        );
+        assert!(!recovery.is_empty());
+
+        // Clearing one leaves the other, and leaves the stopped container.
+        journal.clear(ENGINE, &made_key(MadeKind::Volume, "db-restored")).expect("cleared");
+        let recovery = journal.recover().expect("recovers");
+        assert_eq!(recovery.made.len(), 1);
+        assert_eq!(recovery.resume.len(), 1);
+    }
+
+    /// An older version reads `made` as a kind it does not know, and writes
+    /// it back as `unknown`. This version still recognises it.
+    #[test]
+    fn a_made_entry_an_older_version_rewrote_is_still_recognised() {
+        let dir = Dir::new();
+        let journal = dir.journal();
+        std::fs::create_dir_all(journal.path().parent().expect("parent")).expect("dir");
+        std::fs::write(
+            journal.path(),
+            b"{\"kind\":\"unknown\",\"run_id\":\"r\",\"endpoint\":\"e\",\"container_id\":\"made/volume/data\",\"name\":\"data\",\"what\":\"volume\"}\n\
+              {\"kind\":\"made\",\"run_id\":\"r\",\"endpoint\":\"e\",\"container_id\":\"made/volume/x\",\"name\":\"x\",\"what\":\"hologram\"}\n\
+              {\"kind\":\"unknown\",\"run_id\":\"r\",\"endpoint\":\"e\",\"container_id\":\"abc\",\"name\":\"data\",\"what\":\"volume\"}\n",
+        )
+        .expect("write");
+        let recovery = journal.recover().expect("recovers");
+        assert_eq!(recovery.made.len(), 1, "{recovery:?}");
+        assert_eq!(recovery.made[0].made_kind(), Some(MadeKind::Volume));
+        assert_eq!(
+            recovery.unknown, 2,
+            "a kind of thing this cannot read, and a key that is not one"
+        );
+        assert!(recovery.damage.is_none());
     }
 
     #[test]

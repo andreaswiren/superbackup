@@ -42,6 +42,11 @@ pub const LABEL_ROLE: &str = "com.superbackup.role";
 pub const LABEL_RUN: &str = "com.superbackup.run";
 /// [`LABEL_ROLE`]'s value for the container a volume is read through.
 pub const ROLE_HELPER: &str = "helper";
+/// The label a restore puts on every container, volume and network it
+/// makes. Its value is the restore's run id. Nothing is ever removed as
+/// "made by a restore" unless the engine says it carries this label with
+/// the run id the journal recorded.
+pub const LABEL_RESTORE: &str = "com.superbackup.restore";
 /// Where a helper has the volume mounted.
 pub const HELPER_MOUNT: &str = "/superbackup/volume";
 /// The image helpers are created from: nothing but an empty directory.
@@ -475,6 +480,36 @@ impl Client {
         self.send(call).await.map(|_| ())
     }
 
+    /// Remove a container that was there before superbackup came along.
+    ///
+    /// **Destructive, and only for a restore that was asked to replace this
+    /// container.** No force: the container must already be stopped, so a
+    /// running one is refused by the engine instead of being killed here.
+    /// Its anonymous volumes are left where they are.
+    pub async fn remove_existing_container(&self, id: &str) -> EngineResult<()> {
+        let call = Call::new(
+            Method::DELETE,
+            format!("/containers/{}", encode(id)),
+            "removing the container being replaced",
+        );
+        self.send(call).await.map(|_| ())
+    }
+
+    /// Attach a container to one more network.
+    pub async fn connect_network(
+        &self,
+        network: &str,
+        container: &str,
+        endpoint: &Value,
+    ) -> EngineResult<()> {
+        let call = Call::post(
+            format!("/networks/{}/connect", encode(network)),
+            "attaching a container to a network",
+        )
+        .json(&json!({ "Container": container, "EndpointConfig": endpoint }));
+        self.send(call).await.map(|_| ())
+    }
+
     // --- helpers ------------------------------------------------------------
 
     /// Make sure [`HELPER_IMAGE`] exists, building it from nothing if not.
@@ -596,6 +631,29 @@ impl Client {
             .collect())
     }
 
+    /// Ask the engine to download an image from its registry.
+    ///
+    /// The engine does the downloading, with no credentials from here: an
+    /// image that needs a login is refused by the registry, and the person
+    /// pulls it themselves. `reference` is `name:tag` or `name@sha256:…`.
+    pub async fn pull_image(&self, reference: &str) -> EngineResult<()> {
+        let what = "downloading an image";
+        let (name, tag) = split_reference(reference);
+        if name.is_empty() || name.starts_with('-') {
+            return Err(EngineError::Declined(format!("{reference:?} is not an image reference.")));
+        }
+        let call = Call::post("/images/create", what)
+            .query("fromImage", name)
+            .query("tag", tag)
+            .timeouts(None, Some(ARCHIVE_IDLE));
+        let reply = self.send(call).await?;
+        let lines = progress_lines(reply.body.collect(MAX_DOCUMENT).await?, what)?;
+        if let Some(message) = first_error(&lines) {
+            return Err(EngineError::Failed { what: what.to_string(), message });
+        }
+        Ok(())
+    }
+
     // --- volumes and networks -------------------------------------------------
 
     pub async fn volumes(&self) -> EngineResult<Vec<Volume>> {
@@ -640,6 +698,64 @@ impl Client {
             Method::DELETE,
             format!("/volumes/{}", encode(name)),
             "removing a volume superbackup made",
+        );
+        self.send(call).await.map(|_| ())
+    }
+
+    /// Delete a volume that was there before superbackup came along, and
+    /// everything in it.
+    ///
+    /// **Destructive, and only for a restore that was asked to replace this
+    /// volume.** No force: the engine refuses while any container refers to
+    /// it, and that refusal is passed on.
+    pub async fn remove_existing_volume(&self, name: &str) -> EngineResult<()> {
+        if !valid_volume_name(name) {
+            return Err(EngineError::Declined(format!("{name:?} is not a usable volume name.")));
+        }
+        let call = Call::new(
+            Method::DELETE,
+            format!("/volumes/{}", encode(name)),
+            "deleting the volume being replaced",
+        );
+        self.send(call).await.map(|_| ())
+    }
+
+    /// Create a network from a create-request document. Returns its id.
+    pub async fn create_network(&self, body: &Value) -> EngineResult<String> {
+        let what = "creating a network";
+        let created: Value = self.get_json(Call::post("/networks/create", what).json(body)).await?;
+        created
+            .get("Id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| {
+                EngineError::protocol(what, "the engine did not say which network it made")
+            })
+    }
+
+    /// Remove a network, **only if it carries `key=value`**. For undoing a
+    /// restore that failed after creating its networks.
+    pub async fn remove_labelled_network(
+        &self,
+        id: &str,
+        key: &str,
+        value: &str,
+    ) -> EngineResult<()> {
+        let network = self.inspect_network(id).await?;
+        let labelled = network.pointer("/Labels").and_then(|l| l.get(key)).and_then(Value::as_str)
+            == Some(value);
+        let found = network.get("Id").and_then(Value::as_str).filter(|i| !i.is_empty());
+        let (true, Some(found)) = (labelled, found) else {
+            return Err(EngineError::Declined(format!(
+                "Superbackup will not remove the network {id} because it is not labelled \
+                 {key}={value}."
+            )));
+        };
+        let call = Call::new(
+            Method::DELETE,
+            format!("/networks/{}", encode(found)),
+            "removing a network superbackup made",
         );
         self.send(call).await.map(|_| ())
     }
@@ -817,6 +933,32 @@ pub fn helper_body(spec: &HelperSpec) -> EngineResult<Value> {
     }))
 }
 
+/// Split an image reference into what the engine's pull takes apart: the
+/// name, and the tag or digest.
+///
+/// `postgres:16` is `("postgres", "16")`; `ghcr.io/a/b@sha256:…` is
+/// `("ghcr.io/a/b", "sha256:…")`; a registry's port is not a tag; no tag is
+/// `latest`, as it is for `docker pull` — never "every tag there is", which
+/// is what the engine does when handed none.
+pub fn split_reference(reference: &str) -> (&str, &str) {
+    if let Some((name, digest)) = reference.split_once('@') {
+        return (name, digest);
+    }
+    let last_segment = reference.rfind('/').map_or(0, |at| at + 1);
+    match reference[last_segment..].rfind(':') {
+        Some(at) => {
+            let at = last_segment + at;
+            let tag = &reference[at + 1..];
+            if tag.is_empty() {
+                (&reference[..at], "latest")
+            } else {
+                (&reference[..at], tag)
+            }
+        }
+        None => (reference, "latest"),
+    }
+}
+
 /// Docker's rule for volume names.
 pub fn valid_volume_name(name: &str) -> bool {
     let mut chars = name.chars();
@@ -863,6 +1005,26 @@ fn encode_path(reference: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reference_is_split_where_the_engine_splits_it() {
+        assert_eq!(split_reference("postgres:16"), ("postgres", "16"));
+        assert_eq!(split_reference("postgres"), ("postgres", "latest"));
+        assert_eq!(split_reference("postgres:"), ("postgres", "latest"));
+        assert_eq!(
+            split_reference("localhost:5000/shop/web"),
+            ("localhost:5000/shop/web", "latest")
+        );
+        assert_eq!(split_reference("localhost:5000/shop/web:2"), ("localhost:5000/shop/web", "2"));
+        assert_eq!(
+            split_reference("ghcr.io/a/b@sha256:0123abcd"),
+            ("ghcr.io/a/b", "sha256:0123abcd")
+        );
+        assert_eq!(
+            split_reference("ghcr.io/a/b:1@sha256:0123abcd"),
+            ("ghcr.io/a/b:1", "sha256:0123abcd")
+        );
+    }
 
     fn pipe() -> Endpoint {
         Endpoint::NamedPipe { path: r"\\.\pipe\docker_engine".into() }

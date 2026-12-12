@@ -1561,3 +1561,55 @@ fn every_conflict_reads_as_a_sentence_and_only_two_kinds_block() {
     let blocking: Vec<&Conflict> = conflicts.iter().filter(|c| c.is_blocking()).collect();
     assert_eq!(blocking.len(), 2);
 }
+
+/// A backup made without its volumes names them all the same. Restored
+/// beside the original, the new container would be attached to the volume
+/// the original is using — so it is not created, and the plan says why.
+#[test]
+fn a_container_is_never_attached_to_an_existing_volume_the_backup_does_not_hold() {
+    let options = BackupOptions { volumes: VolumeMode::None, ..everything() };
+    let manifest = shop_manifest(&options);
+    assert!(manifest.volumes.is_empty(), "the backup holds no volume");
+
+    // Beside the originals: refused, and the database is not created.
+    let plan = restore(&manifest, &shop(), &RestoreOptions::default());
+    assert!(plan.blocked, "{:?}", plan.conflicts);
+    assert!(plan.conflicts.contains(&Conflict::VolumeSharedWithExisting {
+        volume: "shop_pgdata".into(),
+        container: "shop-db-1".into(),
+    }));
+    assert!(
+        !names_of(&plan).iter().any(|s| s.starts_with("create shop-db-1")),
+        "{:?}",
+        names_of(&plan)
+    );
+    assert!(!plan.destructive);
+
+    // Replacing it: the volume on the engine stays, and the plan says so.
+    let replace = RestoreOptions { mode: RestoreMode::Replace, ..RestoreOptions::default() };
+    let plan = restore(&manifest, &shop(), &replace);
+    assert!(!plan.blocked, "{:?}", plan.conflicts);
+    assert!(plan.conflicts.contains(&Conflict::VolumeKeptAsIs {
+        volume: "shop_pgdata".into(),
+        container: "shop-db-1".into(),
+    }));
+    assert!(!names_of(&plan).iter().any(|s| s == "delete volume shop_pgdata"));
+    assert!(names_of(&plan).iter().any(|s| s == "create shop-db-1"));
+
+    // Onto an engine that has no such volume: the engine makes an empty one.
+    let plan = restore(&manifest, &empty_engine(), &RestoreOptions::default());
+    assert!(!plan.blocked, "{:?}", plan.conflicts);
+    assert!(plan.conflicts.contains(&Conflict::VolumeStartsEmpty {
+        volume: "shop_pgdata".into(),
+        container: "shop-db-1".into(),
+    }));
+    assert!(names_of(&plan).iter().any(|s| s == "create shop-db-1"));
+}
+
+#[test]
+fn a_name_the_engine_invented_is_told_from_one_a_person_chose() {
+    assert!(is_anonymous_volume_name(&"0a".repeat(32)));
+    assert!(!is_anonymous_volume_name("shop_pgdata"));
+    assert!(!is_anonymous_volume_name(&"0a".repeat(31)));
+    assert!(!is_anonymous_volume_name(&"zz".repeat(32)));
+}
