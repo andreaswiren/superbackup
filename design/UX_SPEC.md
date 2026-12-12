@@ -2884,16 +2884,16 @@ leads back to the list.
 Left out because the background service does not do it from the window, and
 a control for it would do nothing:
 
-- `Back up…`, `Back up containers…`, `Restore…`, the `Never backed up` pill
-  and the `Last backed up` columns; the Backups and Folders tabs of the
-  container and distribution pages; both Snapshots screens.
+- `Restore…`, the `Never backed up` pill and the `Last backed up` columns;
+  the Backups and Folders tabs of the container and distribution pages.
+  (`Back up…` and both Snapshots screens are built: 19.11.)
 - `Remove…`, `Remove unused…`, `Pull again`, the image keep-as control,
   Compose `Down…` / `Up` and its files card.
 - WSL `Stop`, `Start`, `Install WSL`; `Start <engine>`.
 - The Environment tab's eye.
 - The details pane beside Volumes and Distributions: a distribution has a
   page instead, and a volume says what there is to say in its row.
-- `Ctrl+K`, and the `B`, `R` and `Del` keys.
+- `Ctrl+K`, and the `R` and `Del` keys. (`B` backs up: 19.11.)
 
 ### 19.10 Settings → Containers & WSL
 
@@ -2912,3 +2912,79 @@ The first five are the window's own, kept per user in `window.json`; the
 last three groups are read and written with `settings.get` and
 `settings.update`, so the command line (`superbackup config set
 containers.…`) and this page change the same thing.
+
+### 19.11 Backing up containers and distributions
+
+Mockups S7, S8, S11 and S16 of `design/redesign/sections`, as built. How it
+is put together is `docs/design/CONTAINERS.md` §8.12; the strings are
+`design/COPY.md`, "Backing up containers and distributions".
+
+**The sheet.** `Back up…` on a container's row and page, on the selection
+bar (`B`), on a Compose project's row, on a distribution's row (`B`) and
+page, and `Continue` on New job's Docker containers, Docker volumes and WSL
+distribution cards open one wide sheet over the screen that asked.
+
+- Containers and volumes: two steps. *What to include* has the pickers on
+  the left (every container, a Compose project, single containers; what is
+  kept: configuration always, images as a reference, a full copy or not at
+  all, named volumes, each one by one) and on the right how a container is held still
+  while its volumes are copied, **what a run would do**, and the stop
+  timeout. *Where and when* has the name, the destinations, three schedules
+  and the same plan.
+- A distribution: one step. The whole distribution, what a run would do,
+  what a scheduled run does when it is in use, the name, the destinations
+  and the schedules.
+
+What a run would do is the background service's answer about exactly what
+is ticked: what would be stopped and in what order, a range for how long
+things are down, the room the copy needs on this PC and what is free, what a
+first run adds to a destination, warnings, and — in a box of its own, in the
+service's words — why a run would refuse to start. A refusal disables both
+Create buttons and the reason is beside them. It is asked again 400 ms after
+a change and at no other time, except by `Ask again`.
+
+A plain-copy destination is listed, cannot be ticked, and says why on a
+line of its own. `Create job` makes the job and opens its page. `Create and
+back up now` makes it and starts a run.
+
+| Key | Does |
+|---|---|
+| `Esc` | Cancels (closes an open menu first) |
+| `Enter` | The primary button, unless a control that takes Enter has the focus |
+| `Ctrl+Enter` | The primary button, from anywhere |
+| `Alt+1`…`Alt+3` | Step 1: how a container is held still. Step 2: the schedule. A distribution: what a scheduled run does when it is in use |
+
+**Jobs.** A `Backs up` column in place of `Folders`: an icon for the kind,
+then `Folders · 2 folders`, `Containers · proxyman`, `WSL · Ubuntu`. A row
+of pills — `All` and one for each kind of job there is — appears when there
+is more than one kind.
+
+**The job editor.** Sources of a containers or WSL job has the same pickers
+and choices as the sheet, with what a run would do beside them, and is
+saved with `Ctrl+S` like any section. A plain copy ticked on Destinations
+for such a job is called out in a danger banner: a run stops before it
+touches anything.
+
+**A run.** Where a running job shows its progress — the dashboard's row and
+the job's page — a containers or WSL job shows the bytes copied to this PC's
+disk, `Step: …` in plain words, the service's own line under it, and an
+amber banner naming what is down for the backup at that moment.
+
+**Left stopped.** When a backup could not start something again, a danger
+banner is the first thing on every screen: what, the service's sentence
+about why, a button to the list, and `Dismiss`. It goes when the service
+says it was started again, or when it is started from the window.
+
+**Snapshots.** Containers › Snapshots and WSL › Snapshots list what jobs of
+that kind have stored: when, the job, the destination, the size, and which
+containers or which distribution it holds. They are read from the
+destinations when the page is opened and on `Read again`. There is no
+Restore button; under the list the page says that each snapshot carries a
+`RESTORE.txt` with the commands that put it back by hand.
+
+**Drawn in the mockups, not built**, because nothing in the background
+service is behind them: choices per container (images, a database's own
+mode), "Add these to an existing job", a folder job filled in from a
+container's host folders, measured copy rates and upload time per
+destination, the `Database` sheet, backing up chosen folders inside a
+distribution, and the per-container progress line of a running job.
