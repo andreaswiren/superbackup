@@ -57,20 +57,46 @@ impl Default for State {
 
 /// `UX_SPEC.md` §6.1. The widths are trimmed from the specification's own
 /// numbers, which sum wider than the content column they sit in; the drop
-/// order is the specification's: uploaded, then next run, then folders.
-const JOB_COLUMNS: [ColumnSpec; 8] = [
-    ColumnSpec::keep("status", 32.0),
-    ColumnSpec::keep("name", 176.0),
-    ColumnSpec::droppable("sources", BACKS_UP_W, 4),
-    ColumnSpec::keep("destinations", 96.0),
-    ColumnSpec::keep("schedule", 132.0),
-    ColumnSpec::keep("last", 104.0),
-    ColumnSpec::droppable("next", 104.0, 3),
-    ColumnSpec::droppable("uploaded", 84.0, 1),
-];
+/// order is the specification's: uploaded, then next run, then what the job
+/// backs up.
+const fn job_columns(backs_up: f32) -> [ColumnSpec; 8] {
+    [
+        ColumnSpec::keep("status", 32.0),
+        ColumnSpec::keep("name", 176.0),
+        ColumnSpec::droppable("sources", backs_up, 4),
+        ColumnSpec::keep("destinations", 96.0),
+        ColumnSpec::keep("schedule", 132.0),
+        ColumnSpec::keep("last", 104.0),
+        ColumnSpec::droppable("next", 104.0, 3),
+        ColumnSpec::droppable("uploaded", 84.0, 1),
+    ]
+}
 
 /// The `Backs up` column: a 16px type icon, then the type and its subject.
 const BACKS_UP_W: f32 = 172.0;
+
+/// The same column where the wide one does not fit, which is so in a window
+/// of the size the application opens at: the icon says the type, and only
+/// the subject is spelled out beside it. The whole of it is in the tooltip.
+const BACKS_UP_NARROW_W: f32 = 88.0;
+
+/// The columns that fit in `available`, and how wide `Backs up` is among
+/// them. The wide form is preferred to the narrow one and the narrow one to
+/// none.
+fn fit_job_columns(available: f32, spacing: f32) -> (Vec<&'static str>, [ColumnSpec; 8]) {
+    let wide = job_columns(BACKS_UP_W);
+    let shown = viewmodel::fit_columns(available, 92.0, spacing, &wide);
+    if shown.contains(&"sources") {
+        return (shown, wide);
+    }
+    let narrow = job_columns(BACKS_UP_NARROW_W);
+    let fitted = viewmodel::fit_columns(available, 92.0, spacing, &narrow);
+    if fitted.contains(&"sources") {
+        (fitted, narrow)
+    } else {
+        (shown, wide)
+    }
+}
 
 /// The kinds of job in the order their pills are drawn.
 const KINDS: [JobContent; 5] = [
@@ -109,15 +135,19 @@ pub fn kind_word(content: JobContent) -> &'static str {
 /// together itself have no subject to name.
 pub fn backs_up(job: &Job) -> String {
     let kind = kind_word(job.content);
-    let subject = match job.content {
+    match subject(job) {
+        Some(subject) => say::backs_up(kind, &subject),
+        None => kind.to_string(),
+    }
+}
+
+/// What of its kind a job backs up: `2 folders`, `proxyman`, `Ubuntu`.
+fn subject(job: &Job) -> Option<String> {
+    match job.content {
         JobContent::Files => Some(say::folders(job.sources.len())),
         JobContent::Containers => job.containers.as_ref().map(container_subject),
         JobContent::Wsl => job.wsl.as_ref().map(|wsl| wsl.distro.clone()),
         JobContent::Keys | JobContent::Vault => None,
-    };
-    match subject {
-        Some(subject) => say::backs_up(kind, &subject),
-        None => kind.to_string(),
     }
 }
 
@@ -318,16 +348,17 @@ impl App {
         let mut run: Option<Job> = None;
         let mut menu: Option<(&'static str, Uuid)> = None;
         let mut sort_click: Option<SortKey> = None;
-        let shown = viewmodel::fit_columns(
+        let (shown, columns) = fit_job_columns(
             // The table card insets its content, and this is measured before
             // that frame is entered, so the budget has to lose both sides or
             // the last column is pushed past the card edge.
             ui.available_width() - widgets::TABLE_GUTTER,
-            92.0,
             ui.spacing().item_spacing.x,
-            &JOB_COLUMNS,
         );
         let has = |key: &str| shown.contains(&key);
+        let backs_up_w =
+            columns.iter().find(|c| c.key == "sources").map_or(BACKS_UP_W, |c| c.width);
+        let backs_up_whole = backs_up_w >= BACKS_UP_W;
 
         widgets::scroll_area(ui, "jobs", |ui| {
             for (heading, rows) in &groups {
@@ -355,7 +386,7 @@ impl App {
                         .sense(egui::Sense::click())
                         .striped(false)
                         .cell_layout(Layout::left_to_right(Align::Center));
-                    for spec in JOB_COLUMNS.iter().filter(|c| has(c.key)) {
+                    for spec in columns.iter().filter(|c| has(c.key)) {
                         builder = builder.column(Column::exact(spec.width));
                     }
                     builder = builder.column(Column::remainder().at_least(92.0));
@@ -514,12 +545,18 @@ impl App {
                                             rect,
                                             theme::alpha(t.text_muted, dim),
                                         );
+                                        let whole = backs_up(job);
+                                        let said = if backs_up_whole {
+                                            whole.clone()
+                                        } else {
+                                            subject(job).unwrap_or_else(|| whole.clone())
+                                        };
                                         let response = widgets::elided(
                                             ui,
-                                            &backs_up(job),
+                                            &said,
                                             Type::Small,
                                             theme::alpha(t.text_secondary, dim),
-                                            BACKS_UP_W - 16.0 - space::S,
+                                            backs_up_w - 16.0 - space::S,
                                             false,
                                         );
                                         let paths: Vec<String> = job
@@ -527,12 +564,25 @@ impl App {
                                             .iter()
                                             .map(|s| s.path.to_string_lossy().into_owned())
                                             .collect();
-                                        if let Some(containers) = &job.containers {
-                                            response.on_hover_text(containers.subject());
+                                        let more = if let Some(containers) = &job.containers {
+                                            Some(containers.subject())
                                         } else if job.content.is_prepared() {
-                                            response.on_hover_text(job.content.summary());
+                                            Some(job.content.summary().to_string())
                                         } else if !paths.is_empty() {
-                                            response.on_hover_text(paths.join("\n"));
+                                            Some(paths.join("\n"))
+                                        } else {
+                                            None
+                                        };
+                                        // The narrow column leaves the kind
+                                        // to the icon, so the tooltip starts
+                                        // with the line the wide one shows.
+                                        let tip = match (backs_up_whole, more) {
+                                            (true, more) => more,
+                                            (false, Some(more)) => Some(format!("{whole}\n{more}")),
+                                            (false, None) => Some(whole),
+                                        };
+                                        if let Some(tip) = tip {
+                                            response.on_hover_text(tip);
                                         }
                                     });
                                 }

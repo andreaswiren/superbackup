@@ -5606,6 +5606,36 @@ mod containers_and_wsl {
 
     // -- the jobs list ----------------------------------------------------------
 
+    /// The column is 172 points wide where there is room and 88 where there
+    /// is not, and there is not in a window of the size the application
+    /// opens at. Dropped there, the list would say what a job backs up only
+    /// to someone who had made the window wider.
+    #[test]
+    fn the_jobs_list_says_what_each_job_backs_up_at_the_size_the_window_opens_at() {
+        let script = Scripted::new();
+        let (mut app, ctx) = window(script.clone());
+        fixtures::add_container_jobs(&mut app.data);
+        app.go(Route::Jobs);
+        let opens_at = egui::vec2(1100.0, 720.0);
+        let mut text = Vec::new();
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, opens_at)),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| app.frame(ctx));
+            text.clear();
+            for clipped in &output.shapes {
+                collect(&clipped.shape, &mut text);
+            }
+        }
+        assert!(says(&text, say::COL_BACKS_UP), "{text:?}");
+        // The icon says the kind there, and the words say which.
+        assert!(text.iter().any(|t| t == "2 folders"), "{text:?}");
+        assert!(text.iter().any(|t| t == "proxyman"), "{text:?}");
+        assert!(!says(&text, &say::backs_up(say::TYPE_CONTAINERS, "proxyman")), "{text:?}");
+    }
+
     #[test]
     fn the_jobs_list_says_what_each_job_backs_up_and_filters_by_kind() {
         let script = Scripted::new();

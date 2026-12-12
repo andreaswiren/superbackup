@@ -709,7 +709,7 @@ Table (design system §8.7), 36px rows:
 |---|---|---|---|
 | Status | 32 | Status icon only, tooltip = `RunStatus::title()` | keep |
 | Name | 220 | `body.strong` name; `small` `text.muted` second line with `Job.description` when set (row grows to 48px when any row has a description) | keep |
-| Sources | 60 | Count, `mono.small`, tooltip lists paths | 4th to drop |
+| Backs up | 88, or 172 where it fits | A 16px icon for the kind of job, then `Folders · 2 folders`, `Containers · proxyman`, `WSL · Ubuntu` (§19.11); at 88 only the part after the dot. Tooltip lists the paths, or what a containers job covers | 4th to drop |
 | Destinations | 150 | Up to 3 chips, then `+N` | keep |
 | Schedule | 130 | Human schedule string (§6.4) | keep |
 | Last run | 120 | Relative time + duration | keep |
@@ -2955,9 +2955,11 @@ back up now` makes it and starts a run.
 | `Alt+1`…`Alt+3` | Step 1: how a container is held still. Step 2: the schedule. A distribution: what a scheduled run does when it is in use |
 
 **Jobs.** A `Backs up` column in place of `Folders`: an icon for the kind,
-then `Folders · 2 folders`, `Containers · proxyman`, `WSL · Ubuntu`. A row
-of pills — `All` and one for each kind of job there is — appears when there
-is more than one kind.
+then `Folders · 2 folders`, `Containers · proxyman`, `WSL · Ubuntu`. In a
+window of the size the application opens at there is no room for that, and
+the column is the icon and `2 folders`, `proxyman`, `Ubuntu`, with the whole
+line in the tooltip. A row of pills — `All` and one for each kind of job
+there is — appears when there is more than one kind.
 
 **The job editor.** Sources of a containers or WSL job has the same pickers
 and choices as the sheet, with what a run would do beside them, and is
