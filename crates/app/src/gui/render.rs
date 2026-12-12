@@ -1949,6 +1949,11 @@ fn capture_with(
     })
 }
 
+/// How many more frames a shot with a sheet open is given: the fade is a
+/// twelfth of a second, a frame here is a sixtieth, and the first frame of a
+/// sheet only measures it.
+const MODAL_FADE_FRAMES: usize = 8;
+
 /// Run `frames` passes of an interface at `size` points and rasterise the
 /// last of them.
 fn rasterise(
@@ -1964,7 +1969,10 @@ fn rasterise(
     let mut output = None;
     // The font atlas is built incrementally, so every frame's texture delta is
     // applied - keeping only the last one would leave most glyphs unrasterised.
-    for _ in 0..frames.max(1) {
+    let mut left = frames.max(1);
+    let mut settled = false;
+    while left > 0 {
+        left -= 1;
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(size[0], size[1]))),
             viewports: std::iter::once((
@@ -1981,6 +1989,17 @@ fn rasterise(
         let frame = ctx.run(input, |ctx| pass(ctx));
         canvas.textures.apply(&frame.textures_delta);
         output = Some(frame);
+        // A sheet fades in: egui draws it at a fraction of its opacity for
+        // the first twelfth of a second it is on screen, and these frames
+        // are a sixtieth apart. Rasterised after four of them it is three
+        // quarters there, and the list behind it shows through its surface
+        // — which nobody at a real window ever sees, because there the fade
+        // is over in five frames. So a shot with a sheet in it is given the
+        // frames the fade takes, once.
+        if left == 0 && !settled && ctx.memory(|m| m.top_modal_layer().is_some()) {
+            settled = true;
+            left = MODAL_FADE_FRAMES;
+        }
     }
 
     let output = output.expect("at least one frame was run");
