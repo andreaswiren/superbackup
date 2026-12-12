@@ -1759,7 +1759,7 @@ work.
 |---|---|
 | `gui/screens/backup.rs` | The sheet (`Sheet`), the question about a run (`Planner`, `Subject`, `Answer`), the editors a sheet and the job editor share (`edit_which`, `edit_kept`, `edit_own_volumes`, `edit_while`, `edit_stopping`, `wsl_what`, `edit_wsl_when`, `plan_panel`), what a run's events say (`story`, `stranded`), and the Snapshots pages |
 | `gui/screens/job_editor.rs` | `job_covers`: the Sources section of a containers or WSL job, built from those editors |
-| `gui/screens/jobs.rs` | The `Backs up` column and the pills by kind |
+| `gui/screens/jobs.rs` | The `Backs up` column (172 points, or 88 with the subject alone where that does not fit, which is so at the size the window opens at) and the pills by kind |
 | `gui/screens/dashboard.rs` | `run_panel`: the step and what is down, for a run of these two kinds |
 | `gui/copy_sections.rs` | `mod backup`: every string of the above |
 
