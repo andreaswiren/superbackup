@@ -698,6 +698,61 @@ fn no_screen_draws_outside_the_window() {
     }
 }
 
+/// A sheet is as wide as its size class, and what is in it wraps to that.
+///
+/// The confirmation for removing a destination has a checkbox that names the
+/// repository's folder. Laid out on one line it was wider than the sheet's
+/// own header, rule and buttons, and the sheet grew lopsided around it.
+#[test]
+fn a_checkbox_that_names_a_long_path_wraps_inside_its_sheet() {
+    fn texts(shape: &egui::Shape, into: &mut Vec<(String, egui::Rect)>) {
+        match shape {
+            egui::Shape::Text(text) => {
+                into.push((text.galley.text().to_string(), text.visual_bounding_rect()));
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| texts(s, into)),
+            _ => {}
+        }
+    }
+
+    let size = egui::vec2(1100.0, 720.0);
+    let (mut app, ctx, _handler) = seeded_app();
+    app.go(gui::nav::Route::Destinations);
+    let confirm = gui::modals::remove_destination_confirm(&app.data, fixtures::DEST_LOCAL);
+    app.open_modal(gui::modals::Modal::Confirm(confirm));
+    for _ in 0..12 {
+        frame(&mut app, &ctx, size);
+    }
+    let output = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        },
+        |ctx| app.frame(ctx),
+    );
+    let mut found = Vec::new();
+    for clipped in &output.shapes {
+        texts(&clipped.shape, &mut found);
+    }
+    let rect_of = |start: &str| {
+        found
+            .iter()
+            .find(|(text, _)| text.starts_with(start))
+            .unwrap_or_else(|| panic!("{start:?} is not on screen: {found:?}"))
+            .1
+    };
+    // The paragraph starts at the sheet's inner left edge; nothing in the
+    // sheet may end further from it than the sheet is wide.
+    let body = rect_of("This removes the destination");
+    let label = rect_of("Also delete the repository files at");
+    let reach = label.right() - body.left();
+    assert!(
+        reach <= gui::widgets::ModalSize::Small.width(),
+        "the checkbox's label reaches {reach:.0} points across a sheet {} wide",
+        gui::widgets::ModalSize::Small.width()
+    );
+}
+
 // ---------------------------------------------------------------------------
 // The bucket picker and the provider test, as view models
 // ---------------------------------------------------------------------------

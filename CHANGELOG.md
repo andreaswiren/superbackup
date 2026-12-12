@@ -449,6 +449,12 @@ Nothing yet.
 - **A job's own page was headed "Jobs" twice.** The line at the top read
   "Jobs › Jobs"; it now ends in the job's name.
 
+- **A question that named a long folder was wider than its own buttons.**
+  Removing a destination asks whether to delete the repository's files too,
+  and names the folder; on one line that was wider than the sheet it was
+  in, so the sheet's title, rule and buttons stopped short of its edge. A
+  tick box's label now wraps.
+
 ### Notes
 
 - The Containers and WSL sections have been run against a stand-in for the
