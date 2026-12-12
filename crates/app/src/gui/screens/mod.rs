@@ -8,6 +8,7 @@
 pub mod about;
 pub mod activity;
 pub mod appearance;
+pub mod containers;
 pub mod credentials;
 pub mod dashboard;
 pub mod destination_editor;
@@ -29,6 +30,7 @@ pub mod restore;
 pub mod run_detail;
 pub mod settings;
 pub mod settings_integrations;
+pub mod wsl;
 
 /// Every screen's state, owned by the app.
 #[derive(Default)]
@@ -53,6 +55,8 @@ pub struct Screens {
     pub google_setup: google_setup::State,
     pub new_job: new_job::State,
     pub new_destination: new_destination::State,
+    pub containers: containers::State,
+    pub wsl: wsl::State,
 }
 
 /// The number keys that pick an option on a chooser page with `Alt`

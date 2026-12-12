@@ -33,6 +33,7 @@ entity.
 16. [Empty, error and destructive states — consolidated](#16-empty-error-and-destructive-states--consolidated)
 17. [Validation rules](#17-validation-rules)
 18. [Accessibility summary](#18-accessibility-summary)
+19. [Containers and WSL](#19-containers-and-wsl)
 
 ---
 
@@ -89,8 +90,8 @@ authority for it; this is the shape as built.
 | | Destinations | `hard-drive` | `Ctrl+3` | Two tabs: the destination table and its editors; **Storage providers**, their editors and key rotation |
 | | Restore | `history` | `Ctrl+4` | Snapshot browse and restore |
 | | Activity | `list` | `Ctrl+5` | Run history, event log |
-| **Containers** | Containers, Compose, Images, Volumes, Networks, Snapshots | `container`, `layers`, `disc-3`, `database`, `network`, `gallery-vertical-end` | `Ctrl+6` (Containers) | Shown when a Docker engine is found |
-| **WSL** | Distributions, Snapshots | `square-terminal`, `gallery-vertical-end` | `Ctrl+7` (Distributions) | Windows only; shown when WSL is installed |
+| **Containers** | Containers, Compose, Images, Volumes, Networks | `container`, `layers`, `disc-3`, `database`, `network` | `Ctrl+6` (Containers) | Shown when a Docker engine is found. §19 |
+| **WSL** | Distributions | `square-terminal` | `Ctrl+7` (Distributions) | Windows only; shown when WSL is installed. §19 |
 | **Developer** | Git, Credentials | `git-branch`, `key-square` | `Ctrl+8` (Git) | Repositories under the backed-up folders; keys and tokens |
 | *(pinned)* | Settings | `settings` | `Ctrl+9`, `Ctrl+,` | Twelve categories, §12 |
 
@@ -154,9 +155,11 @@ looking at — never both. The selected row has `bg.surface.hover` and its icon
 in the accent.
 
 The **engine card** appears when either optional group is shown. Its Docker
-half names the engine and context, how many containers are running, and
-offers `Start <engine>` when the engine is installed and not answering. Its
-WSL half gives the version and how many distributions are running.
+half names the engine and context and how many containers are running; when
+the engine does not answer, or refuses, it says which, and what would help.
+It offers no `Start <engine>`: the background service starts no engine. Its
+WSL half gives the version and how many distributions are running. Both are
+drawn from what the service found (§19.1).
 
 **Narrow.** Below 1100px, or when the `panel-left` button in the top bar (or
 `Ctrl+B`) says so at any width, the sidebar is a 56px strip: headers become
@@ -232,6 +235,11 @@ The GUI subscribes to the daemon over IPC and repaints on push. `F5` forces a
 opacity, and disables every action that requires the daemon (run, stop, verify,
 restore). Read-only editing of config is still allowed and is written on save,
 because config lives on disk, not in the daemon.
+
+Containers are the exception to "subscribes and repaints on push": that
+subscription makes the service hold a connection to every engine, so the
+window holds it only while a screen that shows containers is in front
+(§19.1).
 
 ---
 
@@ -2016,7 +2024,7 @@ Back leaves Settings.
 | Backups | Vault & security | Lock state and auto-lock; the OS key store; passkeys; master passphrase, key export and vault backups; what still works while locked; reset the vault | S-5 |
 | | Bandwidth | Limits and the daily window | S-3 |
 | | Backup engine | The Kopia binary and the evidence for it | S-6 |
-| Integrations | Containers & WSL | Whether the two groups show; the Docker context; how containers are copied safely; WSL distributions; the staging folder | — |
+| Integrations | Containers & WSL | Whether the two groups show; the Docker context; WSL distributions. How containers are copied and where exports are staged are drawn and not in use yet — §19.10 | — |
 | | Terminal | Default shell, font size, copy on select, confirm multi-line paste, administrator terminals | — |
 | System | Machine service | The machine-wide service and its own configuration | S-1 |
 | | Advanced | Logging, file locations, diagnostics, remote configuration, reset | S-7, S-8, S-9 |
@@ -2666,3 +2674,239 @@ Full rules are in `DESIGN_SYSTEM.md` §9. Screen-specific requirements:
 | Colour | No information is carried by colour alone anywhere in this specification. Verified case by case: badges (icon + word), tray (shape), progress (label), health (title text), validation (icon + message), project colour (also a name in the group header). |
 | Contrast | Every foreground/background pair in `DESIGN_SYSTEM.md` §2 is measured; text meets 4.5:1, control boundaries and status marks meet 3:1. |
 | Zoom | egui's `pixels_per_point` is bound to `Ctrl/Cmd +` / `-` / `0` over the range 0.8–2.0. All layouts are specified in logical px and reflow per §4.4 at every zoom level. |
+
+---
+
+## 19. Containers and WSL
+
+`design/redesign/sections/SECTIONS_SPEC.md` §4 to §9, §13 and §15.3 are the
+design, and mockups S2 to S6, S10 and S13 the drawings. This section is what
+is built, and it is shorter than the design on purpose: the window does what
+the background service can do today — list, start, stop, restart, read a
+log, open a terminal — and draws nothing for what it cannot. 19.9 lists what
+the mockups show that is not here.
+
+### 19.1 Where it comes from, and how fresh it is
+
+The window opens no pipe and runs no `docker` or `wsl` of its own. Every row
+is something the background service listed.
+
+| When | What is asked |
+|---|---|
+| The window opens | Which engines there are; containers, volumes, images and networks of the one in use; the WSL distributions. This is what makes the sidebar's groups, counts, the engine card and the status strip true |
+| A Containers screen, the container page or Settings → Containers & WSL comes to the front | The same again, and the window subscribes to the service's `containers` topic |
+| The service announces a change | The four lists, 150 ms later. An engine that answers at two addresses announces twice; that is one listing |
+| Every 30 s while such a screen is in front | The same, in case an announcement was lost. Every 5 s instead while the engine in use does not answer, so that starting it brings the list back by itself |
+| A Distributions screen or a distribution's page is in front | The distributions, on arriving and every 30 s. WSL announces nothing |
+| `F5` | Everything |
+| Otherwise | Nothing. The subscription is dropped when the screen is left; a window showing anything else asks the service nothing about containers and schedules no repaint for them. Its sidebar counts are then as old as the last line of this table that applied |
+
+An engine found at two addresses (its own pipe and the well-known one) is one
+engine: one row in Settings, one line in the engine card's menu.
+
+A listing that has not answered after 3 s dims the rows and says
+`… · waiting for <context>…` in the footer. One that has not been refreshed
+for 40 s says `not refreshed since <time> — F5 tries again`. One that failed
+says why in the same place and keeps the rows it had.
+
+### 19.2 The list
+
+Containers, Compose, Images, Volumes, Networks and Distributions are one
+component (`gui/list.rs`) with different columns.
+
+- **Toolbar, 34px.** The filter pills (each with its count) and a filter
+  field at the right; or, when any row is ticked, the selection bar in the
+  same place: a tri-state tick, `N selected`, what the selection is, the
+  actions, and `Clear  Esc`. Never both.
+- **Table.** A 30px header whose sortable titles sort (click again to
+  reverse), then 36px rows. Rows are virtualised: only the ones in view are
+  laid out, so two hundred containers cost a frame what twenty do. Group rows
+  (a Compose project; "Managed by other apps") are the same height, fold, and
+  carry their count.
+- **Narrow.** Each column has a priority. When the columns' least widths do
+  not fit, priority 3 goes, then 2; priority 1 never does. Long names elide
+  with the whole value in a tooltip — in the middle for an image reference
+  or an id, at the end for everything else.
+- **Footer, 26px.** How many, when it was refreshed, and at the right the
+  keys that work on this list.
+- **The filter field** matches every word typed, in any order, against the
+  row's name and the other things a person would look for (image, project,
+  published ports, volume names). The filter and the sort look at every row,
+  not only the ones drawn.
+
+Keys, while no dialog is open and no terminal has the keyboard:
+
+| Key | Does |
+|---|---|
+| `↑` `↓` `Home` `End` `PgUp` `PgDn` | Move the focused row, and scroll it into view |
+| `Shift+↑` `Shift+↓` | Extend the ticked range |
+| `Space` | Tick or untick the focused row |
+| `Ctrl+A` | Tick everything the filter shows |
+| `Esc` | Clear the ticks; with none, clear the filter |
+| `Enter` | Open the focused row's page |
+| `S` | Containers: stop it if it is running, start it if not |
+| `Shift+R` | Containers: restart it, if it is running |
+| `L` | Containers: open its page at Logs |
+| `Ctrl+T` | Containers and Distributions: open a terminal in it |
+
+A letter typed into the filter field is a letter. `B`, `R` and `Del` of
+§15.3 are not bound: they are back up, restore and remove.
+
+### 19.3 The five lists of Containers
+
+The header of each names the context beside the count.
+
+| Screen | Pills | Columns (priority) | A row opens |
+|---|---|---|---|
+| **Containers** | All · Running · Stopped | tick (1), Name (1), Image (2), State (1), Ports (3), Volumes (3), Actions (1); with grouping off, Compose (2) | The container page |
+| **Compose** | All | Name (1), Folder (2), Services (1), Volumes (3), Actions (1) | Containers, filtered to the project |
+| **Images** | All · In use · Unused | Repository (1), Tag (1), Used by (2), ID (3), Size (1) | Nothing: it is a reading list |
+| **Volumes** | All · In use · Unused | Name (1), Used by (2), Driver (3), Size (1) | Nothing |
+| **Networks** | All | Name (1), Driver (2), Scope (3), Subnet (2), Containers (1), Compose (3) | Nothing |
+
+- **Containers** are grouped by Compose project, with "Not in a Compose
+  project" last; `Group: Compose project / None` in the header switches to
+  one flat list with a Compose column. State is the mark and
+  `Running · 2 h`, `Running · 2 h · healthy`, `Exited (0) · 6 h`, `Paused`,
+  `Restarting`. A row's Actions are stop-or-start, logs and terminal; while
+  one is in progress the row says `Stopping…` / `Starting…` / `Restarting…`
+  with a spinner and offers nothing else, and one that failed carries a
+  warning mark whose tooltip is the reason.
+- **Volumes** show a size only once it has been measured. `Measure sizes` in
+  the header asks the engine to walk every volume, which on a large one takes
+  minutes, so it happens when asked for and not otherwise; the footer says
+  when the sizes on screen were measured. An anonymous volume shows its id,
+  elided in the middle, and the word `anonymous`.
+- **Networks** mark the engine's own three as `Built in`, and say under the
+  table that a network holds no data.
+
+### 19.4 The container page
+
+Reached from a row. Header: back, `Containers › <name>`, the state as a
+badge, then `Stop` or `Start`, `Restart`, `Open terminal`. Four tabs:
+
+- **Overview.** Two cards. Details: image (with `Built here` when it has no
+  registry to come back from), the id with a copy button, created, started,
+  command, published ports, network, Compose project and service, restart
+  policy, platform, the database it looks like, and what it has written
+  outside its volumes once sizes are measured; a container started with
+  `--rm` says so in amber. Environment: the first four names and
+  `and N more`, which opens the tab.
+- **Mounts & volumes.** Type, source, where it is mounted, access, and the
+  size where it has been measured.
+- **Environment.** The *names* of its variables, and a lock with
+  `looks like a secret` beside the ones that do. No values, and no eye to
+  reveal them: the background service never sends a value, so there is
+  nothing behind an eye. A line above the table says so.
+- **Logs.** The last 500 lines, read once on opening the tab and again only
+  when `Refresh` is pressed; `Timestamps` asks for them with the engine's
+  times, and `Copy all` copies what is shown. Nothing follows the log, and a
+  line under it says so: a tail, not a stream. A log longer than what is
+  shown says that older lines are not shown.
+
+### 19.5 Start, stop, restart
+
+Always one container, always by its id.
+
+| Action | Level (§4.4) | What happens |
+|---|---|---|
+| Start | 0 | Done; a toast says so |
+| Stop, restart — one | 1 | Done; the toast names the container. One started with `--rm` is said to be gone, because it is |
+| Stop, restart — several ticked | 1 | A sheet names each one first, with `Stop 3` / `Cancel`. `Esc` is cancel |
+
+The window waits 110 s for a start, stop or restart (the service allows a
+stop 100 s) and 60 s for a log, where every other request has the usual
+wait. While it waits the row and the page's buttons show it and the window
+keeps drawing; a second press sends nothing. A failure is a toast with the
+service's own reason, and the mark on the row. Afterwards the list is read
+again, not assumed.
+
+No timeout is sent with a stop: the container's own, or the engine's ten
+seconds, applies.
+
+### 19.6 Open terminal
+
+`Open terminal` asks the background service for the command — a program and
+its arguments, as a list — and hands that list to the dock's
+`open_with_argv` unchanged. Nothing is joined into a command line and no
+shell stands between; a tab opened this way is never an administrator's.
+The button is disabled, with the reason, for a container that is not
+running and where the `docker` command is not installed. A distribution
+that is stopped can be opened: the tooltip says that doing so starts it.
+
+### 19.7 WSL
+
+- **Distributions** (pills All · Running · Stopped; columns Name, Version,
+  State, On disk, Actions). The default carries a `Default` badge. With
+  "Leave out distributions managed by other apps" on, the ones a container
+  engine made for itself are a second block, dimmed, with a lock for an
+  icon and no action: they can be read and not opened. The header's count and
+  the sidebar's are of the person's own.
+- **A distribution's page** is one card — system, WSL version, default
+  user, whether it is the default, size on disk and where the disk is — and
+  `Open terminal`. Under it: starting and stopping a distribution is WSL's
+  to do. There are no tabs.
+
+Nothing here stops, starts, exports, imports or unregisters a distribution.
+
+### 19.8 When there is nothing to list
+
+Each state takes the whole panel: an icon, a title, what is the matter, and
+only the actions that would help.
+
+| State | Says | Offers |
+|---|---|---|
+| No engine | No Docker engine was found | Look again · Section settings · Hide the Containers section |
+| Engine installed, not answering | `<engine>` is not running, at which address; that superbackup cannot start an engine | Try again · Open a terminal. Tried again every 5 s by itself |
+| Engine refuses this account | Windows will not let superbackup talk to Docker (elsewhere: is not allowed to), and which group the account is probably missing from | Try again. Never asks for administrator rights |
+| Engine found and not usable (too old, an address this version does not speak) | The service's own reason | Try again |
+| The service is a system account | The background service cannot see your Docker engines — *not* "none found": yours may well be running | Look again · Machine service settings |
+| WSL not installed | WSL is not installed on this PC | Look again · Section settings · Hide the WSL section |
+| WSL did not answer | The reason | Try again |
+| The service is a system account (WSL) | It cannot see your distributions | Look again · Machine service settings |
+| Not Windows | WSL is part of Windows | — (the group is not shown at all unless set to Always) |
+
+The sidebar says the same thing in less room: the group's chip is `off` for
+an engine that does not answer and `refused` for one that says no; the engine
+card says `Engine is not running` / `Refused the connection` /
+`Not visible to the service` / `No engine was found`; the status strip's
+Docker segment likewise. The card offers no `Start <engine>` button: the
+service starts no engine.
+
+**Snapshots.** The design gives each group a Snapshots row. Nothing is backed
+up from either yet, so the rows are not in the sidebar: a row that always
+opens "none" is a dead end. `--screen container-snapshots` and
+`--screen wsl-snapshots` still open a page that says there are none yet and
+leads back to the list.
+
+### 19.9 Drawn in the mockups, not built
+
+Left out because the background service does not do it from the window, and
+a control for it would do nothing:
+
+- `Back up…`, `Back up containers…`, `Restore…`, the `Never backed up` pill
+  and the `Last backed up` columns; the Backups and Folders tabs of the
+  container and distribution pages; both Snapshots screens.
+- `Remove…`, `Remove unused…`, `Pull again`, the image keep-as control,
+  Compose `Down…` / `Up` and its files card.
+- WSL `Stop`, `Start`, `Install WSL`; `Start <engine>`.
+- The Environment tab's eye.
+- The details pane beside Volumes and Distributions: a distribution has a
+  page instead, and a volume says what there is to say in its row.
+- `Ctrl+K`, and the `B`, `R` and `Del` keys.
+
+### 19.10 Settings → Containers & WSL
+
+| Control | State |
+|---|---|
+| Show the Containers section (Auto / Always / Never) | Live |
+| Follow the docker command's current context | Live |
+| The list of contexts | Live: the engines the service found, which answer, and how many containers the one in use has. Anything odd the service noticed while looking is listed under it |
+| Show the WSL section | Live |
+| Leave out distributions managed by other apps | Live: it is what splits the Distributions list |
+| Container backups — mode while copying, always stop databases, stop timeout, keep images as | **Not in use.** Drawn disabled under a line that says so: they are defaults for jobs that back containers up, which this version cannot make |
+| WSL — if a distribution is in use, start it again afterwards | **Not in use**, the same way |
+| Staging folder — the folder, `Change…`, delete after every run | **Not in use**, the same way |
+
+One constant in `settings_integrations.rs` (`BACKUPS_LIVE`) holds the three
+parked groups; the engineer who builds the backup turns it on.

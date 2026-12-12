@@ -233,6 +233,7 @@ lucide! {
     // Actions
     RefreshCcw => "refresh-ccw",
     RotateCcw => "rotate-ccw",
+    ScrollText => "scroll-text",
     Undo2 => "undo-2",
     Link => "link",
     /// Lucide `unlink`, renamed upstream.

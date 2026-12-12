@@ -621,6 +621,15 @@ fn shots_named() {
     }
 }
 
+/// Write only the sheet that shows the Containers list in every built-in
+/// theme.
+#[test]
+#[ignore = "writes design/screenshots"]
+fn containers_theme_strip() {
+    let path = format!("../../design/screenshots/{}.png", gui::render::CONTAINERS_STRIP);
+    gui::render::containers_strip().save(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+}
+
 /// Write only the icon sheets, which takes seconds where the whole gallery
 /// takes minutes.
 ///
@@ -1886,7 +1895,7 @@ mod sections_and_settings {
     #[test]
     fn the_sidebar_is_dashboard_then_the_groups_then_settings() {
         let (mut app, ctx, _handler) = seeded_app();
-        app.found = fixtures::found();
+        app.show_machine(fixtures::engines());
         let model = app.sidebar_model();
         let rows: Vec<Section> = model.rows().map(|r| r.section).collect();
         let mut expected = vec![
@@ -1896,9 +1905,12 @@ mod sections_and_settings {
             Section::Restore,
             Section::Activity,
         ];
-        expected.extend(ContainersPage::ALL.iter().map(|p| Section::Containers(*p)));
+        // Without the two Snapshots rows: nothing makes a snapshot of a
+        // container or a distribution yet, and a row to an empty page is a
+        // dead end.
+        expected.extend(ContainersPage::LISTED.iter().map(|p| Section::Containers(*p)));
         if sections::WSL_PLATFORM {
-            expected.extend(WslPage::ALL.iter().map(|p| Section::Wsl(*p)));
+            expected.extend(WslPage::LISTED.iter().map(|p| Section::Wsl(*p)));
         }
         expected.extend([Section::Git, Section::Credentials]);
         assert_eq!(rows, expected, "the rows, top to bottom");
@@ -1976,7 +1988,7 @@ mod sections_and_settings {
         let text = painted(&mut app, &ctx, WIDE);
         assert!(!says(&text, "CONTAINERS") && !says(&text, "WSL"));
 
-        app.found = fixtures::found();
+        app.show_machine(fixtures::engines());
         assert!(app.sidebar_model().shows(containers));
         assert_eq!(app.sidebar_model().shows(distributions), sections::WSL_PLATFORM);
 
@@ -1987,7 +1999,7 @@ mod sections_and_settings {
         frame(&mut app, &ctx, WIDE);
 
         // Asked for with nothing there: the group, and the honest empty state.
-        app.found = sections::Found::default();
+        app.show_machine(gui::engines::Engines::frozen());
         app.sections.prefs.show_containers = Visibility::Always;
         app.sections.prefs.show_wsl = Visibility::Always;
         assert!(app.sidebar_model().shows(containers));
@@ -2012,7 +2024,7 @@ mod sections_and_settings {
     #[test]
     fn an_engine_that_is_off_says_so_in_the_header_the_card_and_the_screen() {
         let (mut app, ctx, _handler) = seeded_app();
-        app.found = fixtures::found_engine_off();
+        app.show_machine(fixtures::engines_off());
         app.go(Route::Containers(ContainersPage::Containers));
         let text = painted(&mut app, &ctx, WIDE);
         assert!(says(&text, words::nav::CHIP_OFF), "the header chip: {text:?}");
@@ -2039,7 +2051,7 @@ mod sections_and_settings {
         assert_eq!(app.nav.current(), &Route::Settings(SettingsSection::Containers));
         assert_eq!(app.screens.settings.reveal, Some(SettingsAnchor::ShowContainers));
 
-        app.found = fixtures::found();
+        app.show_machine(fixtures::engines());
         frame_with(
             &mut app,
             &ctx,
@@ -2226,7 +2238,7 @@ mod sections_and_settings {
         assert!(missing.is_empty(), "{}", missing.join("\n"));
 
         // And the two pages built against the view-model.
-        app.found = fixtures::found();
+        app.show_machine(fixtures::engines());
         app.go(Route::Settings(Containers));
         let text = painted(&mut app, &ctx, tall);
         for label in [
@@ -2280,7 +2292,7 @@ mod sections_and_settings {
     #[test]
     fn the_arrows_walk_the_sidebar_and_fold_its_groups() {
         let (mut app, ctx, _handler) = seeded_app();
-        app.found = fixtures::found();
+        app.show_machine(fixtures::engines());
         frame(&mut app, &ctx, WIDE);
         ctx.memory_mut(|m| m.request_focus(sidebar::row_id(Section::Dashboard)));
         frame(&mut app, &ctx, WIDE);
@@ -2352,7 +2364,7 @@ mod sections_and_settings {
     #[test]
     fn a_narrow_window_has_a_strip_of_icons_and_ctrl_b_overrides_the_width() {
         let (mut app, ctx, _handler) = seeded_app();
-        app.found = fixtures::found();
+        app.show_machine(fixtures::engines());
         app.go(Route::Jobs);
         let narrow = egui::vec2(1000.0, 700.0);
 
@@ -2393,7 +2405,7 @@ mod sections_and_settings {
     #[test]
     fn the_new_screens_fit_every_supported_width() {
         let (mut app, ctx, _handler) = seeded_app();
-        app.found = fixtures::found();
+        app.show_machine(fixtures::engines());
         let mut routes: Vec<Route> =
             SettingsSection::ALL.iter().map(|s| Route::Settings(*s)).collect();
         routes.push(Route::Containers(ContainersPage::Containers));
@@ -2415,7 +2427,7 @@ mod sections_and_settings {
     #[test]
     fn the_sidebar_and_the_settings_pages_come_to_rest() {
         let (mut app, ctx, _handler) = seeded_app();
-        app.found = fixtures::found();
+        app.show_machine(fixtures::engines());
         if let Some(s) = &mut app.data.snapshot {
             s.active_runs.clear();
         }
@@ -2753,7 +2765,7 @@ mod choosers_and_the_job_editor {
         // The last tile says why, and where to change it.
         assert!(says(&text, words::NOT_LISTED));
 
-        app.found = fixtures::found();
+        app.show_machine(fixtures::engines());
         let text = painted(&mut app, &ctx, TALL);
         for kind in [Kind::DockerContainers, Kind::DockerVolumes] {
             assert!(says(&text, kind.title()), "{kind:?} is drawn");
@@ -2772,7 +2784,7 @@ mod choosers_and_the_job_editor {
     #[test]
     fn an_engine_that_is_off_keeps_its_cards_and_says_why_they_cannot_be_chosen() {
         let (mut app, ctx, _handler) = seeded_app();
-        app.found = fixtures::found_engine_off();
+        app.show_machine(fixtures::engines_off());
         app.begin_new_job();
         let text = painted(&mut app, &ctx, TALL);
         assert!(says(&text, Kind::DockerContainers.title()));
@@ -2828,7 +2840,7 @@ mod choosers_and_the_job_editor {
         for (kind, route) in leads {
             assert_eq!(new_job::continues_to(kind), Continues::Section(route.clone()));
             let (mut app, ctx, _handler) = seeded_app();
-            app.found = fixtures::found();
+            app.show_machine(fixtures::engines());
             app.begin_new_job();
             frame(&mut app, &ctx, WIDE);
             if !app.new_job_offer(kind).ready() {
@@ -2845,7 +2857,7 @@ mod choosers_and_the_job_editor {
     #[test]
     fn the_chooser_answers_to_the_keyboard() {
         let (mut app, ctx, _handler) = seeded_app();
-        app.found = fixtures::found();
+        app.show_machine(fixtures::engines());
         app.begin_new_job();
         frame(&mut app, &ctx, WIDE);
         assert_eq!(app.screens.new_job.selected, Kind::Folders);
@@ -2885,7 +2897,7 @@ mod choosers_and_the_job_editor {
     #[test]
     fn nothing_on_the_choosers_apologises_for_being_unfinished() {
         let (mut app, ctx, _handler) = seeded_app();
-        app.found = fixtures::found();
+        app.show_machine(fixtures::engines());
         for route in [Route::NewJob, Route::NewDestination] {
             app.go(route.clone());
             for kind in Kind::ALL {
@@ -3586,7 +3598,7 @@ mod choosers_and_the_job_editor {
     type Page = (&'static str, Box<dyn Fn(&mut App)>);
 
     fn pages(app: &mut App) -> Vec<Page> {
-        app.found = fixtures::found();
+        app.show_machine(fixtures::engines());
         vec![
             ("new job", Box::new(|app: &mut App| app.begin_new_job())),
             ("job", Box::new(|app: &mut App| app.go(Route::JobEditor(fixtures::JOB_DEV)))),
@@ -3718,5 +3730,1255 @@ mod choosers_and_the_job_editor {
             app.screens.destination_editor.gdrive.is_none(),
             "the chooser looked for the Google Drive app"
         );
+    }
+}
+
+/// The Containers and WSL sections against a daemon: what they ask it, what
+/// they do with what it says, and what they send it when a person acts.
+///
+/// The daemon is the mock, behind [`Scripted`], which writes down every
+/// request and can answer one itself — a doubled engine, a refusal, a
+/// service account — where the mock's fixed machine is not the case in
+/// hand. No engine, no `wsl.exe` and no process of any kind is involved.
+mod containers_and_wsl {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use egui::{Event, Key, Modifiers};
+    use gui::copy_sections as words;
+    use gui::daemon::{wait_for, Daemon, LIFECYCLE_WAIT, LOG_WAIT};
+    use gui::engines::{Engines, LOG_TAIL};
+    use gui::nav::{ContainersPage, Route, SettingsSection, WslPage};
+    use gui::sections::Visibility;
+    use superbackup_core::containers::docker::endpoint::EngineProduct;
+    use superbackup_core::containers::view::{EngineStatus, WslAvailability};
+    use superbackup_core::ipc::protocol::{
+        ContainerEnginesReply, ContainerVerb, ContainersReply, Reply, Request, StreamItem,
+        TerminalReply, Topic,
+    };
+    use superbackup_core::ipc::testing::{MOCK_CONTAINER, MOCK_ENGINE, MOCK_STOPPED_CONTAINER};
+    use superbackup_core::Error;
+
+    const WIDE: egui::Vec2 = egui::vec2(1280.0, 800.0);
+
+    type Answer = Box<dyn Fn(&Request) -> Option<superbackup_core::Result<Reply>> + Send + Sync>;
+    type Pending<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+
+    /// The mock daemon, with a record of what it was asked and the chance to
+    /// answer in its place.
+    struct Scripted {
+        handler: Arc<MockHandler>,
+        inner: Arc<MockDaemon>,
+        asked: Mutex<Vec<Request>>,
+        answer: Mutex<Option<Answer>>,
+        /// While set, a start, stop or restart is not answered.
+        hold: AtomicBool,
+    }
+
+    impl Scripted {
+        fn new() -> Arc<Scripted> {
+            let handler = Arc::new(MockHandler::new());
+            Arc::new(Scripted {
+                inner: Arc::new(MockDaemon::new(handler.clone())),
+                handler,
+                asked: Mutex::new(Vec::new()),
+                answer: Mutex::new(None),
+                hold: AtomicBool::new(false),
+            })
+        }
+
+        fn answering(
+            self: &Arc<Self>,
+            answer: impl Fn(&Request) -> Option<superbackup_core::Result<Reply>> + Send + Sync + 'static,
+        ) {
+            *self.answer.lock().expect("the script") = Some(Box::new(answer));
+        }
+
+        /// Every request with this command name, in the order it was sent.
+        fn sent(&self, command: &str) -> Vec<Request> {
+            let asked = self.asked.lock().expect("the record");
+            asked.iter().filter(|r| r.command() == command).cloned().collect()
+        }
+
+        fn count(&self, command: &str) -> usize {
+            self.sent(command).len()
+        }
+
+        fn total(&self) -> usize {
+            self.asked.lock().expect("the record").len()
+        }
+    }
+
+    impl Daemon for Scripted {
+        fn call(self: Arc<Self>, request: Request) -> Pending<superbackup_core::Result<Reply>> {
+            self.asked.lock().expect("the record").push(request.clone());
+            Box::pin(async move {
+                let lifecycle = matches!(
+                    request,
+                    Request::ContainersStart { .. }
+                        | Request::ContainersStop { .. }
+                        | Request::ContainersRestart { .. }
+                );
+                while lifecycle && self.hold.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                let scripted =
+                    self.answer.lock().expect("the script").as_ref().and_then(|a| a(&request));
+                match scripted {
+                    Some(reply) => reply,
+                    None => self.inner.clone().call(request).await,
+                }
+            })
+        }
+
+        fn stream(
+            self: Arc<Self>,
+            topics: Vec<Topic>,
+            sink: tokio::sync::mpsc::UnboundedSender<StreamItem>,
+        ) -> Pending<superbackup_core::Result<()>> {
+            self.inner.clone().stream(topics, sink)
+        }
+    }
+
+    /// A window whose jobs and destinations are the fixture's and whose
+    /// engines are whatever the daemon says: the store is live, and asks.
+    fn window(daemon: Arc<Scripted>) -> (App, egui::Context) {
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_daemon(&ctx, daemon);
+        fixtures::seed(&mut app.data);
+        app.preview_mode();
+        app.engines = Engines::new();
+        // WSL exists on this window's computer whatever the test runs on.
+        app.engines.set_wsl_platform(true);
+        (app, ctx)
+    }
+
+    /// Draw frames until `done`, or fail saying what never happened.
+    fn until(app: &mut App, ctx: &egui::Context, what: &str, done: impl Fn(&App) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            frame(app, ctx, WIDE);
+            if done(app) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "never happened: {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Frames for `time`, for something that must *not* happen to have had
+    /// every chance to.
+    fn pass(app: &mut App, ctx: &egui::Context, time: Duration) {
+        let end = Instant::now() + time;
+        while Instant::now() < end {
+            frame(app, ctx, WIDE);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn press(key: Key, modifiers: Modifiers) -> Event {
+        Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    fn frame_with(
+        app: &mut App,
+        ctx: &egui::Context,
+        modifiers: Modifiers,
+        events: Vec<Event>,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, WIDE)),
+            modifiers,
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| app.frame(ctx))
+    }
+
+    /// One key, then a frame for what it did to be drawn.
+    fn key(app: &mut App, ctx: &egui::Context, key: Key, modifiers: Modifiers) {
+        frame_with(app, ctx, modifiers, vec![press(key, modifiers)]);
+        frame(app, ctx, WIDE);
+    }
+
+    fn collect(shape: &egui::Shape, into: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => into.push(text.galley.text().to_string()),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, into)),
+            _ => {}
+        }
+    }
+
+    fn painted(app: &mut App, ctx: &egui::Context) -> Vec<String> {
+        frame(app, ctx, WIDE);
+        frame(app, ctx, WIDE);
+        let output = frame_with(app, ctx, Modifiers::NONE, Vec::new());
+        let mut text = Vec::new();
+        for clipped in &output.shapes {
+            collect(&clipped.shape, &mut text);
+        }
+        text
+    }
+
+    fn says(text: &[String], needle: &str) -> bool {
+        text.iter().any(|t| t.contains(needle))
+    }
+
+    /// The Containers list, open and filled from the mock's engine.
+    fn containers_open() -> (App, egui::Context, Arc<Scripted>) {
+        let script = Scripted::new();
+        let (mut app, ctx) = window(script.clone());
+        app.go(Route::Containers(ContainersPage::Containers));
+        until(&mut app, &ctx, "the containers were listed", |app| {
+            app.engines.loaded.iter().all(|l| *l)
+        });
+        (app, ctx, script)
+    }
+
+    // -- data arriving, and changing -------------------------------------------
+
+    #[test]
+    fn the_lists_are_what_the_daemon_listed() {
+        let (mut app, ctx, script) = containers_open();
+        let text = painted(&mut app, &ctx);
+        for expected in ["shop-db-1", "scratch", "postgres:16", "Running · 2 h", "Exited (0) · 6 h"]
+        {
+            assert!(says(&text, expected), "{expected} is not on screen: {text:?}");
+        }
+        // The group the mock's project makes, and the one for what is in none.
+        assert!(says(&text, "shop"), "{text:?}");
+        assert!(says(&text, words::docker::NOT_IN_PROJECT), "{text:?}");
+
+        // The sidebar, the engine card and the status bar are drawn from the
+        // same answer.
+        let docker = app.found.docker.clone().expect("an engine was found");
+        assert!(docker.counted);
+        assert_eq!((docker.containers, docker.running), (2, 1));
+        assert_eq!(docker.endpoint, MOCK_ENGINE);
+        assert!(says(&text, "1 of 2 containers running"), "the engine card: {text:?}");
+
+        // Every listing named the engine it was about.
+        for command in
+            ["containers.list", "containers.volumes", "containers.images", "containers.networks"]
+        {
+            let sent = script.sent(command);
+            assert!(!sent.is_empty(), "{command} was never asked");
+            for request in sent {
+                let json = serde_json::to_string(&request).expect("a request is JSON");
+                assert!(json.contains(MOCK_ENGINE), "{command} did not name its engine: {json}");
+            }
+        }
+
+        for (page, expected) in [
+            (ContainersPage::Compose, "shop"),
+            (ContainersPage::Images, "postgres"),
+            (ContainersPage::Volumes, "shop_db"),
+            (ContainersPage::Networks, "bridge"),
+        ] {
+            app.go(Route::Containers(page));
+            let text = painted(&mut app, &ctx);
+            assert!(says(&text, expected), "{page:?} does not show {expected}: {text:?}");
+        }
+
+        app.go(Route::Wsl(WslPage::Distributions));
+        until(&mut app, &ctx, "the distributions were listed", |app| app.engines.wsl.is_some());
+        let text = painted(&mut app, &ctx);
+        assert!(says(&text, "Ubuntu"), "{text:?}");
+        assert!(says(&text, words::wsl::MANAGED_TITLE), "docker-desktop has its own block");
+    }
+
+    #[test]
+    fn an_announced_change_is_listed_again_and_drawn() {
+        let (mut app, ctx, script) = containers_open();
+        until(&mut app, &ctx, "the window subscribed", |app| app.bridge.watching_engines());
+
+        let mut rows = app.engines.containers.clone();
+        let mut new = rows[1].clone();
+        new.id = "3".repeat(64);
+        new.name = "arrived-later".to_string();
+        rows.push(new);
+        script.answering(move |request| match request {
+            Request::ContainersList { .. } => Some(Ok(Reply::Containers(ContainersReply {
+                engine: MOCK_ENGINE.to_string(),
+                containers: rows.clone(),
+                projects: Vec::new(),
+                truncated: false,
+            }))),
+            _ => None,
+        });
+        let before = script.count("containers.list");
+        // The subscription is the worker's, and opens a moment after the
+        // window asks for it.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while script.handler.publish(StreamItem::containers_changed(MOCK_ENGINE)) < 2 {
+            assert!(Instant::now() < deadline, "nobody was listening for containers.changed");
+            std::thread::sleep(Duration::from_millis(10));
+            frame(&mut app, &ctx, WIDE);
+        }
+        until(&mut app, &ctx, "the new container was listed", |app| {
+            app.engines.containers.len() == 3
+        });
+        let text = painted(&mut app, &ctx);
+        assert!(says(&text, "arrived-later"), "{text:?}");
+        assert!(script.count("containers.list") > before);
+        assert_eq!(app.found.docker.as_ref().map(|d| d.containers), Some(3), "the sidebar's count");
+    }
+
+    // -- one engine at two addresses ---------------------------------------------
+
+    fn doubled() -> ContainerEnginesReply {
+        let kiri = "npipe:////./pipe/kiri";
+        let default = "npipe:////./pipe/docker_engine";
+        let first =
+            fixtures::engine_summary("kiri", kiri, EngineProduct::Kiri, EngineStatus::Ok, true);
+        let mut second = fixtures::engine_summary(
+            "default",
+            default,
+            EngineProduct::Kiri,
+            EngineStatus::Ok,
+            false,
+        );
+        second.same_as = Some(kiri.to_string());
+        ContainerEnginesReply {
+            engines: vec![first, second],
+            notes: Vec::new(),
+            docker_cli: true,
+            service_account: false,
+        }
+    }
+
+    #[test]
+    fn an_engine_that_answers_at_two_addresses_is_one_engine_and_one_listing() {
+        let script = Scripted::new();
+        script.answering(|request| match request {
+            Request::ContainersEngines {} => Some(Ok(Reply::ContainerEngines(doubled()))),
+            _ => None,
+        });
+        let (mut app, ctx) = window(script.clone());
+        app.go(Route::Containers(ContainersPage::Containers));
+        until(&mut app, &ctx, "the containers were listed", |app| {
+            app.engines.loaded.iter().all(|l| *l)
+        });
+        assert_eq!(app.engines.engines.len(), 1, "{:?}", app.engines.engines);
+        let docker = app.found.docker.clone().expect("the engine");
+        assert_eq!(docker.context, "kiri");
+        assert_eq!(docker.contexts.len(), 1, "one line in Settings, not two");
+
+        // Settings lists it once.
+        app.go(Route::Settings(SettingsSection::Containers));
+        let text = painted(&mut app, &ctx);
+        let lines = text.iter().filter(|t| t.starts_with("Running · 2 containers")).count();
+        assert_eq!(lines, 1, "{text:?}");
+        assert!(!text.iter().any(|t| t == "default"), "the double is not a second engine");
+
+        // The daemon announces a change once for each address. That is one
+        // change, and one listing.
+        app.go(Route::Containers(ContainersPage::Containers));
+        until(&mut app, &ctx, "the window subscribed", |app| app.bridge.watching_engines());
+        pass(&mut app, &ctx, Duration::from_millis(300));
+        let before = script.count("containers.list");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while script.handler.publish(StreamItem::containers_changed("npipe:////./pipe/kiri")) < 2 {
+            assert!(Instant::now() < deadline, "nobody was listening for containers.changed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        script.handler.publish(StreamItem::containers_changed("npipe:////./pipe/docker_engine"));
+        until(&mut app, &ctx, "the change was listed", |_| {
+            script.count("containers.list") > before
+        });
+        pass(&mut app, &ctx, Duration::from_millis(500));
+        assert_eq!(
+            script.count("containers.list"),
+            before + 1,
+            "two announcements for one engine are one listing"
+        );
+    }
+
+    // -- the states with no list (§13) --------------------------------------------
+
+    fn shows(app: &mut App, ctx: &egui::Context, route: Route) -> Vec<String> {
+        app.sections.prefs.show_containers = Visibility::Always;
+        app.sections.prefs.show_wsl = Visibility::Always;
+        app.go(route);
+        painted(app, ctx)
+    }
+
+    #[test]
+    fn every_state_without_a_list_says_what_is_the_matter() {
+        let containers = Route::Containers(ContainersPage::Containers);
+        let wsl = Route::Wsl(WslPage::Distributions);
+        let (mut app, ctx, _handler) = seeded_app();
+
+        // No engine on this PC.
+        app.show_machine(Engines::frozen());
+        let text = shows(&mut app, &ctx, containers.clone());
+        assert!(says(&text, words::state::NO_ENGINE_TITLE), "{text:?}");
+
+        // None that the daemon can see, because it is a service account.
+        let mut machine = Engines::frozen();
+        machine.service_account = true;
+        app.show_machine(machine);
+        let text = shows(&mut app, &ctx, containers.clone());
+        assert!(says(&text, words::docker::SERVICE_TITLE), "{text:?}");
+        assert!(!says(&text, words::state::NO_ENGINE_TITLE), "it is not known that there is none");
+
+        // Installed, and off. Nothing here can start it, and nothing says so.
+        app.show_machine(fixtures::engines_off());
+        let text = shows(&mut app, &ctx, containers.clone());
+        assert!(says(&text, &words::state::off_title("Docker Desktop")), "{text:?}");
+        assert!(says(&text, words::state::TRY_AGAIN), "{text:?}");
+        assert!(says(&text, words::docker::OFF_NO_START), "{text:?}");
+        assert!(
+            !text.iter().any(|t| t == "Start Docker Desktop" || t == "Start"),
+            "the daemon starts no engine, so no button offers to: {text:?}"
+        );
+
+        // Running, and refusing this account.
+        let mut machine = fixtures::engines_off();
+        for engine in &mut machine.engines {
+            engine.summary.status = EngineStatus::PermissionDenied;
+        }
+        app.show_machine(machine);
+        let text = shows(&mut app, &ctx, containers.clone());
+        let title = if cfg!(windows) {
+            words::state::DENIED_TITLE_WINDOWS
+        } else {
+            words::state::DENIED_TITLE
+        };
+        assert!(says(&text, title), "{text:?}");
+
+        // Found, and not something the daemon can talk to.
+        let mut machine = fixtures::engines_off();
+        for engine in &mut machine.engines {
+            engine.summary.status = EngineStatus::Unsupported;
+            engine.summary.reason = Some("It speaks API 1.12, and 1.41 is the oldest.".into());
+        }
+        app.show_machine(machine);
+        let text = shows(&mut app, &ctx, containers.clone());
+        assert!(says(&text, &words::docker::unusable_title("desktop-linux")), "{text:?}");
+        assert!(says(&text, "API 1.12"), "the daemon's own reason is shown: {text:?}");
+
+        // WSL: not installed, a service account, and a computer without it.
+        for (availability, title) in [
+            (WslAvailability::NotInstalled, words::state::NO_WSL_TITLE),
+            (WslAvailability::ServiceAccount, words::wsl::SERVICE_TITLE),
+            (WslAvailability::Failed, words::wsl::FAILED_TITLE),
+        ] {
+            let mut machine = fixtures::engines();
+            if let Some(reply) = &mut machine.wsl {
+                reply.availability = availability;
+                reply.distros.clear();
+            }
+            app.show_machine(machine);
+            let text = shows(&mut app, &ctx, wsl.clone());
+            assert!(says(&text, title), "{availability:?}: {text:?}");
+        }
+        let mut machine = fixtures::engines();
+        machine.set_wsl_platform(false);
+        app.show_machine(machine);
+        let text = shows(&mut app, &ctx, wsl.clone());
+        assert!(says(&text, words::wsl::NOT_WINDOWS_TITLE), "{text:?}");
+
+        // The two pages nothing fills yet say so, and offer the way back.
+        app.show_machine(fixtures::engines());
+        let text = shows(&mut app, &ctx, Route::Containers(ContainersPage::Snapshots));
+        assert!(says(&text, words::docker::SNAPSHOTS_TITLE), "{text:?}");
+        let text = shows(&mut app, &ctx, Route::Wsl(WslPage::Snapshots));
+        assert!(says(&text, words::wsl::SNAPSHOTS_TITLE), "{text:?}");
+    }
+
+    #[test]
+    fn a_daemon_that_is_a_service_account_is_not_taken_for_a_pc_without_docker() {
+        let script = Scripted::new();
+        script.answering(|request| match request {
+            Request::ContainersEngines {} => {
+                Some(Ok(Reply::ContainerEngines(ContainerEnginesReply {
+                    engines: Vec::new(),
+                    notes: Vec::new(),
+                    docker_cli: false,
+                    service_account: true,
+                })))
+            }
+            _ => None,
+        });
+        let (mut app, ctx) = window(script.clone());
+        app.sections.prefs.show_containers = Visibility::Always;
+        app.go(Route::Containers(ContainersPage::Containers));
+        until(&mut app, &ctx, "the engines question was answered", |app| app.engines.asked);
+        let text = painted(&mut app, &ctx);
+        assert!(says(&text, words::docker::SERVICE_TITLE), "{text:?}");
+        assert_eq!(script.count("containers.list"), 0, "there is no engine to list");
+    }
+
+    #[test]
+    fn a_listing_that_fails_is_said_on_the_screen_that_wanted_it() {
+        let script = Scripted::new();
+        script.answering(|request| match request {
+            Request::ContainersList { .. } => {
+                Some(Err(Error::Ipc("the engine closed the connection".into())))
+            }
+            _ => None,
+        });
+        let (mut app, ctx) = window(script.clone());
+        app.go(Route::Containers(ContainersPage::Containers));
+        until(&mut app, &ctx, "the listing failed", |app| app.engines.list_error.is_some());
+        let text = painted(&mut app, &ctx);
+        assert!(says(&text, "the engine closed the connection"), "{text:?}");
+        assert!(says(&text, words::state::TRY_AGAIN), "{text:?}");
+    }
+
+    // -- start, stop, restart -----------------------------------------------------
+
+    #[test]
+    fn stopping_a_container_names_it_by_id_waits_long_enough_and_shows_that_it_is_waiting() {
+        let (mut app, ctx, script) = containers_open();
+        script.hold.store(true, Ordering::SeqCst);
+        app.container_act(MOCK_CONTAINER, ContainerVerb::Stop);
+        until(&mut app, &ctx, "the stop was sent", |_| script.count("containers.stop") == 1);
+
+        let sent = script.sent("containers.stop").remove(0);
+        match &sent {
+            Request::ContainersStop { engine, id, timeout_secs } => {
+                assert_eq!(id, MOCK_CONTAINER, "by id, never by name");
+                assert_eq!(engine.as_deref(), Some(MOCK_ENGINE));
+                assert_eq!(*timeout_secs, None, "the container's own timeout, not the window's");
+            }
+            other => panic!("{other:?}"),
+        }
+        // The daemon may take 100 s over a stop; the window waits longer
+        // than that, and no longer than usual for anything else.
+        let usual = Duration::from_secs(30);
+        assert_eq!(wait_for(&sent, usual), LIFECYCLE_WAIT);
+        assert!(LIFECYCLE_WAIT >= Duration::from_secs(110));
+        for request in [
+            Request::ContainersStart { engine: None, id: "x".into() },
+            Request::ContainersRestart { engine: None, id: "x".into(), timeout_secs: None },
+        ] {
+            assert_eq!(wait_for(&request, usual), LIFECYCLE_WAIT);
+        }
+        let logs = Request::ContainersLogs {
+            engine: None,
+            id: "x".into(),
+            tail: Some(LOG_TAIL),
+            timestamps: None,
+        };
+        assert_eq!(wait_for(&logs, usual), LOG_WAIT);
+        assert_eq!(wait_for(&Request::ContainersList { engine: None }, usual), usual);
+
+        // In progress: the row says so, the window keeps drawing, and a
+        // second press sends nothing.
+        assert_eq!(app.engines.busy.get(MOCK_CONTAINER), Some(&ContainerVerb::Stop));
+        let text = painted(&mut app, &ctx);
+        assert!(says(&text, "Stopping…"), "{text:?}");
+        assert!(app.repaint_delay().is_some_and(|d| d <= Duration::from_millis(100)));
+        app.container_act(MOCK_CONTAINER, ContainerVerb::Stop);
+        pass(&mut app, &ctx, Duration::from_millis(150));
+        assert_eq!(script.count("containers.stop"), 1);
+
+        // Done: it says what happened, and the list is asked for again.
+        let lists = script.count("containers.list");
+        script.hold.store(false, Ordering::SeqCst);
+        until(&mut app, &ctx, "the stop was answered", |app| app.engines.busy.is_empty());
+        let text = painted(&mut app, &ctx);
+        assert!(says(&text, &words::docker::stopped("shop-db-1")), "{text:?}");
+        until(&mut app, &ctx, "the list was read again", |_| {
+            script.count("containers.list") > lists
+        });
+    }
+
+    #[test]
+    fn a_start_that_fails_says_why_and_marks_the_row() {
+        let (mut app, ctx, script) = containers_open();
+        script.answering(|request| match request {
+            // What a request that outlived its wait comes back as.
+            Request::ContainersStart { .. } => {
+                Some(Err(Error::Ipc("the daemon did not answer in 110 s".into())))
+            }
+            _ => None,
+        });
+        app.container_act(MOCK_STOPPED_CONTAINER, ContainerVerb::Start);
+        until(&mut app, &ctx, "the start failed", |app| {
+            app.engines.failed.contains_key(MOCK_STOPPED_CONTAINER)
+        });
+        assert!(app.engines.busy.is_empty(), "the spinner stopped");
+        let text = painted(&mut app, &ctx);
+        assert!(
+            says(&text, &words::docker::could_not(words::docker::VERB_START, "scratch")),
+            "{text:?}"
+        );
+        assert!(says(&text, "did not answer in 110 s"), "the reason is the daemon's: {text:?}");
+        match script.sent("containers.start").remove(0) {
+            Request::ContainersStart { id, .. } => assert_eq!(id, MOCK_STOPPED_CONTAINER),
+            other => panic!("{other:?}"),
+        }
+
+        // The next listing that still has the container keeps the mark; one
+        // that does not, drops it.
+        script.answering(|request| match request {
+            Request::ContainersList { .. } => Some(Ok(Reply::Containers(ContainersReply {
+                engine: MOCK_ENGINE.to_string(),
+                containers: Vec::new(),
+                projects: Vec::new(),
+                truncated: false,
+            }))),
+            _ => None,
+        });
+        app.engines.refresh_all();
+        until(&mut app, &ctx, "the list emptied", |app| app.engines.containers.is_empty());
+        assert!(app.engines.failed.is_empty());
+    }
+
+    #[test]
+    fn several_are_stopped_only_after_the_sheet_that_names_them() {
+        let (mut app, ctx, script) = containers_open();
+        // Two running containers, so that there are several to stop.
+        let mut rows = app.engines.containers.clone();
+        rows[1].state = "running".into();
+        rows[1].status = "Up 5 minutes".into();
+        script.answering(move |request| match request {
+            Request::ContainersList { .. } => Some(Ok(Reply::Containers(ContainersReply {
+                engine: MOCK_ENGINE.to_string(),
+                containers: rows.clone(),
+                projects: Vec::new(),
+                truncated: false,
+            }))),
+            _ => None,
+        });
+        // Only the engine's lists: everything else on screen is the fixture's.
+        app.engines.refresh_all();
+        until(&mut app, &ctx, "both are running", |app| app.engines.running() == 2);
+
+        key(&mut app, &ctx, Key::A, Modifiers::COMMAND);
+        assert_eq!(app.screens.containers.containers.ticked.len(), 2, "Ctrl+A selects every row");
+        let text = painted(&mut app, &ctx);
+        assert!(says(&text, &words::list::selected(2)), "{text:?}");
+
+        app.act_on_many(
+            ContainerVerb::Stop,
+            app.screens.containers.containers.ticked.iter().cloned().collect(),
+        );
+        let text = painted(&mut app, &ctx);
+        assert!(says(&text, &words::docker::stop_title(2)), "{text:?}");
+        assert!(says(&text, "shop-db-1") && says(&text, "scratch"), "{text:?}");
+        pass(&mut app, &ctx, Duration::from_millis(150));
+        assert_eq!(script.count("containers.stop"), 0, "nothing is stopped by opening the sheet");
+
+        // Escape is "no".
+        key(&mut app, &ctx, Key::Escape, Modifiers::NONE);
+        assert!(app.screens.containers.confirm.is_none());
+        pass(&mut app, &ctx, Duration::from_millis(150));
+        assert_eq!(script.count("containers.stop"), 0);
+
+        app.act_on_many(
+            ContainerVerb::Stop,
+            app.screens.containers.containers.ticked.iter().cloned().collect(),
+        );
+        app.answer_confirm(true);
+        until(&mut app, &ctx, "both stops were sent", |_| script.count("containers.stop") == 2);
+        let mut ids: Vec<String> = script
+            .sent("containers.stop")
+            .into_iter()
+            .map(|r| match r {
+                Request::ContainersStop { id, .. } => id,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        ids.sort();
+        assert_eq!(ids, [MOCK_CONTAINER.to_string(), MOCK_STOPPED_CONTAINER.to_string()]);
+    }
+
+    // -- logs ---------------------------------------------------------------------
+
+    #[test]
+    fn the_log_is_a_bounded_tail_read_once_and_again_only_when_asked() {
+        let (mut app, ctx, script) = containers_open();
+        app.open_container(MOCK_CONTAINER, gui::screens::containers::TAB_LOGS);
+        until(&mut app, &ctx, "the log was read", |app| {
+            app.engines.logs.get(MOCK_CONTAINER).is_some_and(|l| l.loaded)
+        });
+        match script.sent("containers.logs").remove(0) {
+            Request::ContainersLogs { id, tail, .. } => {
+                assert_eq!(id, MOCK_CONTAINER);
+                assert_eq!(tail, Some(LOG_TAIL), "a bounded tail, never the whole log");
+            }
+            other => panic!("{other:?}"),
+        }
+        // Looking at it reads nothing more.
+        pass(&mut app, &ctx, Duration::from_millis(300));
+        assert_eq!(script.count("containers.logs"), 1, "nothing follows the log");
+        app.container_logs(MOCK_CONTAINER, true);
+        until(&mut app, &ctx, "the log was read again", |_| script.count("containers.logs") == 2);
+        match script.sent("containers.logs").remove(1) {
+            Request::ContainersLogs { timestamps, .. } => assert_eq!(timestamps, Some(true)),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_environment_is_names_and_a_mark_and_nothing_to_reveal() {
+        let (mut app, ctx, _script) = containers_open();
+        app.open_container(MOCK_CONTAINER, gui::screens::containers::TAB_ENV);
+        until(&mut app, &ctx, "the container was inspected", |app| {
+            app.engines.details.contains_key(MOCK_CONTAINER)
+        });
+        let detail = app.engines.details[MOCK_CONTAINER].clone();
+        assert!(detail.env.iter().any(|v| v.secret_like), "the mock has a secret-looking name");
+        let text = painted(&mut app, &ctx);
+        for variable in &detail.env {
+            assert!(says(&text, &variable.name), "{} is not listed: {text:?}", variable.name);
+        }
+        assert!(says(&text, words::docker::ENV_SECRET), "{text:?}");
+        assert!(says(&text, words::docker::ENV_NOTE), "{text:?}");
+        for word in ["Show", "Reveal", "•••"] {
+            assert!(!text.iter().any(|t| t.contains(word)), "{word:?} suggests a value: {text:?}");
+        }
+    }
+
+    // -- the terminal hand-off ----------------------------------------------------
+
+    #[test]
+    fn a_terminals_command_reaches_the_dock_exactly_as_the_daemon_gave_it() {
+        let (mut app, ctx, script) = containers_open();
+        // Every character a shell would do something with, in arguments
+        // that must arrive as arguments.
+        let argv: Vec<String> = [
+            "docker",
+            "--context",
+            "my context",
+            "exec",
+            "-it",
+            MOCK_CONTAINER,
+            "sh",
+            "-c",
+            "echo \"a b\"; $(id) && `x` | y > z 'q' %PATH% ^&",
+        ]
+        .map(String::from)
+        .into();
+        let given = argv.clone();
+        script.answering(move |request| match request {
+            Request::ContainersTerminal { .. } => Some(Ok(Reply::Terminal(TerminalReply {
+                title: "shop-db-1".into(),
+                argv: given.clone(),
+                cwd: None,
+            }))),
+            _ => None,
+        });
+        assert_eq!(app.terminal.tab_count(), 0);
+        app.container_terminal(MOCK_CONTAINER);
+        until(&mut app, &ctx, "the command came back", |app| !app.engines.handed_off.is_empty());
+        match script.sent("containers.terminal").remove(0) {
+            Request::ContainersTerminal { engine, id } => {
+                assert_eq!(id, MOCK_CONTAINER);
+                assert_eq!(engine.as_deref(), Some(MOCK_ENGINE));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(app.engines.handed_off.len(), 1);
+        assert_eq!(app.engines.handed_off[0].argv, argv, "not joined, not quoted, not added to");
+        assert_eq!(app.engines.handed_off[0].title, "shop-db-1");
+        frame(&mut app, &ctx, WIDE);
+        assert_eq!(app.terminal.tab_count(), 1, "one tab, in the dock");
+        assert!(app.terminal.is_open());
+        assert!(app.engines.terminal_pending.is_empty());
+
+        // A distribution's, as the mock gives it.
+        app.distro_terminal("Ubuntu");
+        until(&mut app, &ctx, "the command came back", |app| app.engines.handed_off.len() == 2);
+        match script.sent("wsl.terminal").remove(0) {
+            Request::WslTerminal { name, user } => {
+                assert_eq!(name, "Ubuntu");
+                assert_eq!(user, None);
+            }
+            other => panic!("{other:?}"),
+        }
+        let expected: Vec<String> =
+            ["wsl.exe", "-d", "Ubuntu", "--cd", "~"].map(String::from).into();
+        assert_eq!(app.engines.handed_off[1].argv, expected);
+        frame(&mut app, &ctx, WIDE);
+        assert_eq!(app.terminal.tab_count(), 2);
+    }
+
+    #[test]
+    fn a_terminal_that_is_refused_opens_nothing_and_says_so() {
+        let (mut app, ctx, script) = containers_open();
+        script.answering(|request| match request {
+            Request::ContainersTerminal { .. } => {
+                Some(Err(Error::Validation("The docker command is not installed.".into())))
+            }
+            _ => None,
+        });
+        app.container_terminal(MOCK_CONTAINER);
+        until(&mut app, &ctx, "the refusal came back", |app| {
+            app.engines.terminal_pending.is_empty() && !app.toasts.is_empty()
+        });
+        assert!(app.engines.handed_off.is_empty());
+        assert_eq!(app.terminal.tab_count(), 0);
+        let text = painted(&mut app, &ctx);
+        assert!(says(&text, &words::docker::terminal_failed("shop-db-1")), "{text:?}");
+        assert!(says(&text, "The docker command is not installed."), "{text:?}");
+    }
+
+    // -- freshness without waste --------------------------------------------------
+
+    #[test]
+    fn the_window_listens_for_changes_only_while_a_containers_screen_is_in_front() {
+        let script = Scripted::new();
+        let (mut app, ctx) = window(script.clone());
+        app.go(Route::Dashboard);
+        pass(&mut app, &ctx, Duration::from_millis(300));
+        let base = script.handler.subscriber_count();
+        assert!(!app.bridge.watching_engines());
+
+        let settles = |app: &mut App, to: usize, what: &str| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while script.handler.subscriber_count() != to {
+                assert!(Instant::now() < deadline, "{what}: {}", script.handler.subscriber_count());
+                frame(app, &ctx, WIDE);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        for route in [
+            Route::Containers(ContainersPage::Containers),
+            Route::Containers(ContainersPage::Images),
+            Route::Container(MOCK_CONTAINER.to_string()),
+            Route::Settings(SettingsSection::Containers),
+        ] {
+            app.go(route.clone());
+            settles(&mut app, base + 1, &format!("{route:?} did not subscribe"));
+            assert!(app.bridge.watching_engines());
+            app.go(Route::Jobs);
+            settles(&mut app, base, &format!("leaving {route:?} did not unsubscribe"));
+            assert!(!app.bridge.watching_engines());
+        }
+
+        // The distributions are not on that topic, and a page that only says
+        // there is nothing shows no engine.
+        for route in
+            [Route::Wsl(WslPage::Distributions), Route::Containers(ContainersPage::Snapshots)]
+        {
+            app.go(route);
+            pass(&mut app, &ctx, Duration::from_millis(200));
+            assert_eq!(script.handler.subscriber_count(), base);
+        }
+
+        // An announcement nobody subscribed to is not acted on.
+        app.go(Route::Jobs);
+        pass(&mut app, &ctx, Duration::from_millis(200));
+        let before = script.total();
+        script.handler.publish(StreamItem::containers_changed(MOCK_ENGINE));
+        pass(&mut app, &ctx, Duration::from_millis(400));
+        assert_eq!(script.total(), before, "{:?}", script.asked.lock().expect("the record"));
+    }
+
+    /// The equivalent of `an_idle_window_asks_for_no_repaints`, for a window
+    /// that is on the Containers list with nothing happening on the engine:
+    /// it holds its subscription, schedules nothing sooner than its
+    /// half-minute look, and sends the daemon nothing in between.
+    #[test]
+    fn an_idle_containers_screen_asks_for_no_repaints_and_sends_nothing() {
+        // The worker wakes one context; the window is drawn on another, so
+        // that what a frame schedules is what the interface scheduled.
+        let woken = egui::Context::default();
+        let script = Scripted::new();
+        let mut app = App::new_with_daemon(&woken, script.clone());
+        fixtures::seed(&mut app.data);
+        app.preview_mode();
+        app.engines = Engines::new();
+        app.engines.set_wsl_platform(true);
+        if let Some(s) = &mut app.data.snapshot {
+            s.active_runs.clear();
+        }
+        app.toasts.clear();
+        app.go(Route::Containers(ContainersPage::Containers));
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(gui::theme::fonts());
+        let draw = |app: &mut App| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, WIDE)),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| app.frame(ctx));
+            output.viewport_output.values().map(|v| v.repaint_delay).min().unwrap_or_default()
+        };
+
+        // Everything the screen wants is asked for and answered.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !(app.engines.loaded.iter().all(|l| *l) && !app.engines.waiting()) {
+            assert!(Instant::now() < deadline, "the lists never arrived");
+            draw(&mut app);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app.bridge.watching_engines());
+
+        // And then nothing: three rounds in a row in which every frame
+        // sleeps for at least a second and the daemon is sent nothing.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut so_far = script.total();
+        let mut quiet_rounds = 0;
+        while quiet_rounds < 3 && Instant::now() < deadline {
+            let mut slept = true;
+            for _ in 0..IDLE_FRAMES {
+                slept &= draw(&mut app) >= Duration::from_secs(1);
+            }
+            std::thread::sleep(Duration::from_millis(60));
+            let now = script.total();
+            if now == so_far && slept {
+                quiet_rounds += 1;
+            } else {
+                quiet_rounds = 0;
+                so_far = now;
+            }
+        }
+        assert!(
+            quiet_rounds >= 3,
+            "a Containers screen with nothing happening went on drawing or asking: {:?}",
+            script
+                .asked
+                .lock()
+                .expect("the record")
+                .iter()
+                .map(Request::command)
+                .collect::<Vec<_>>()
+        );
+        // What it sleeps until is its own next look, which is half a minute
+        // away, not a frame away.
+        let delay = draw(&mut app);
+        assert!(delay >= Duration::from_secs(10), "{delay:?}");
+        assert!(delay <= gui::engines::SAFETY, "{delay:?}");
+    }
+
+    // -- two hundred rows ---------------------------------------------------------
+
+    #[test]
+    fn two_hundred_containers_draw_only_the_rows_on_screen() {
+        let (mut app, ctx, _handler) = seeded_app();
+        app.show_machine(fixtures::engines_with(200));
+        app.go(Route::Containers(ContainersPage::Containers));
+        let text = painted(&mut app, &ctx);
+        let rows = |text: &[String]| {
+            text.iter().filter(|t| t.contains("-svc-") || t.starts_with("loose-")).count()
+        };
+        let drawn = rows(&text);
+        assert!(drawn >= 10, "the list is empty: {text:?}");
+        assert!(drawn <= 30, "{drawn} of 200 rows were laid out in an 800px window");
+        assert!(says(&text, "200"), "the count is of all of them: {text:?}");
+
+        // Fast: thirty frames in well under the time thirty frames of two
+        // hundred laid-out rows would take on the slowest runner.
+        let started = Instant::now();
+        for _ in 0..30 {
+            frame(&mut app, &ctx, WIDE);
+        }
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(6), "thirty frames took {took:?}");
+
+        // End goes to the last row and brings it into view.
+        key(&mut app, &ctx, Key::End, Modifiers::NONE);
+        let text = painted(&mut app, &ctx);
+        assert!(says(&text, "loose-197"), "the last row was not scrolled to: {text:?}");
+        assert!(rows(&text) <= 30);
+
+        // The filter looks at all two hundred, not at what is drawn.
+        app.screens.containers.containers.query = "svc-123".into();
+        let text = painted(&mut app, &ctx);
+        assert_eq!(rows(&text), 1, "{text:?}");
+        assert!(says(&text, "stack-02-svc-123-1"), "{text:?}");
+
+        // Sorting does too.
+        app.screens.containers.containers.query.clear();
+        app.screens.containers.ungrouped = true;
+        app.screens.containers.containers.sort = Some((0, true));
+        app.screens.containers.containers.focus = None;
+        key(&mut app, &ctx, Key::Home, Modifiers::NONE);
+        let text = painted(&mut app, &ctx);
+        assert!(says(&text, "stack-09-svc-196-1"), "Z to A starts at the end: {text:?}");
+    }
+
+    // -- the keyboard (§15.3) -----------------------------------------------------
+
+    #[test]
+    fn the_list_is_worked_from_the_keyboard() {
+        let (mut app, ctx, script) = containers_open();
+        let focus = |app: &App| app.screens.containers.containers.focus.clone();
+
+        // Down lands on the first row, then the next; Up comes back.
+        key(&mut app, &ctx, Key::ArrowDown, Modifiers::NONE);
+        assert_eq!(focus(&app).as_deref(), Some(MOCK_CONTAINER));
+        key(&mut app, &ctx, Key::ArrowDown, Modifiers::NONE);
+        assert_eq!(focus(&app).as_deref(), Some(MOCK_STOPPED_CONTAINER));
+        key(&mut app, &ctx, Key::ArrowUp, Modifiers::NONE);
+        assert_eq!(focus(&app).as_deref(), Some(MOCK_CONTAINER));
+        key(&mut app, &ctx, Key::End, Modifiers::NONE);
+        assert_eq!(focus(&app).as_deref(), Some(MOCK_STOPPED_CONTAINER));
+        key(&mut app, &ctx, Key::Home, Modifiers::NONE);
+        assert_eq!(focus(&app).as_deref(), Some(MOCK_CONTAINER));
+
+        // Space ticks the row, Shift+Down extends, Escape clears.
+        key(&mut app, &ctx, Key::Space, Modifiers::NONE);
+        assert!(app.screens.containers.containers.is_ticked(MOCK_CONTAINER));
+        key(&mut app, &ctx, Key::ArrowDown, Modifiers::SHIFT);
+        assert_eq!(app.screens.containers.containers.ticked.len(), 2);
+        key(&mut app, &ctx, Key::Escape, Modifiers::NONE);
+        assert!(app.screens.containers.containers.ticked.is_empty());
+
+        // S stops what is running and starts what is not.
+        key(&mut app, &ctx, Key::Home, Modifiers::NONE);
+        key(&mut app, &ctx, Key::S, Modifiers::NONE);
+        until(&mut app, &ctx, "S stopped the running one", |_| {
+            script.count("containers.stop") == 1
+        });
+        until(&mut app, &ctx, "the stop was answered", |app| app.engines.busy.is_empty());
+        key(&mut app, &ctx, Key::End, Modifiers::NONE);
+        key(&mut app, &ctx, Key::S, Modifiers::NONE);
+        until(&mut app, &ctx, "S started the stopped one", |_| {
+            script.count("containers.start") == 1
+        });
+        match script.sent("containers.start").remove(0) {
+            Request::ContainersStart { id, .. } => assert_eq!(id, MOCK_STOPPED_CONTAINER),
+            other => panic!("{other:?}"),
+        }
+        until(&mut app, &ctx, "the start was answered", |app| app.engines.busy.is_empty());
+
+        // Shift+R restarts a running container, and does nothing to one
+        // that is not running.
+        key(&mut app, &ctx, Key::R, Modifiers::SHIFT);
+        pass(&mut app, &ctx, Duration::from_millis(150));
+        assert_eq!(script.count("containers.restart"), 0, "there is nothing to restart");
+        key(&mut app, &ctx, Key::Home, Modifiers::NONE);
+        key(&mut app, &ctx, Key::R, Modifiers::SHIFT);
+        until(&mut app, &ctx, "Shift+R restarted it", |_| script.count("containers.restart") == 1);
+        until(&mut app, &ctx, "the restart was answered", |app| app.engines.busy.is_empty());
+        // Plain R is not restart.
+        key(&mut app, &ctx, Key::R, Modifiers::NONE);
+        pass(&mut app, &ctx, Duration::from_millis(150));
+        assert_eq!(script.count("containers.restart"), 1);
+
+        // Ctrl+T asks for a terminal in the focused container.
+        key(&mut app, &ctx, Key::T, Modifiers::COMMAND);
+        until(&mut app, &ctx, "Ctrl+T asked for a terminal", |_| {
+            script.count("containers.terminal") == 1
+        });
+        until(&mut app, &ctx, "the terminal opened", |app| !app.engines.handed_off.is_empty());
+        // The shell has the keyboard now; give it back to the list.
+        app.terminal.set_open(false);
+        frame(&mut app, &ctx, WIDE);
+
+        // A letter typed into the filter is a letter.
+        let stops = script.count("containers.stop");
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new(("list-filter", "containers"))));
+        frame(&mut app, &ctx, WIDE);
+        frame_with(
+            &mut app,
+            &ctx,
+            Modifiers::NONE,
+            vec![press(Key::S, Modifiers::NONE), Event::Text("s".into())],
+        );
+        pass(&mut app, &ctx, Duration::from_millis(150));
+        assert_eq!(
+            script.count("containers.stop"),
+            stops,
+            "typing in the filter stopped a container"
+        );
+        assert_eq!(app.screens.containers.containers.query, "s");
+        ctx.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+        });
+        app.screens.containers.containers.query.clear();
+        frame(&mut app, &ctx, WIDE);
+
+        // L opens the log; Enter opens the page.
+        key(&mut app, &ctx, Key::Home, Modifiers::NONE);
+        key(&mut app, &ctx, Key::L, Modifiers::NONE);
+        assert_eq!(app.nav.current(), &Route::Container(MOCK_CONTAINER.to_string()));
+        assert_eq!(app.screens.containers.tab, gui::screens::containers::TAB_LOGS);
+        app.go(Route::Containers(ContainersPage::Containers));
+        frame(&mut app, &ctx, WIDE);
+        key(&mut app, &ctx, Key::Enter, Modifiers::NONE);
+        assert_eq!(app.nav.current(), &Route::Container(MOCK_CONTAINER.to_string()));
+        assert_eq!(app.screens.containers.tab, gui::screens::containers::TAB_OVERVIEW);
+    }
+
+    #[test]
+    fn a_distribution_is_opened_and_given_a_terminal_from_the_keyboard() {
+        let script = Scripted::new();
+        let (mut app, ctx) = window(script.clone());
+        app.go(Route::Wsl(WslPage::Distributions));
+        until(&mut app, &ctx, "the distributions were listed", |app| app.engines.wsl.is_some());
+        key(&mut app, &ctx, Key::ArrowDown, Modifiers::NONE);
+        assert_eq!(app.screens.wsl.list.focus.as_deref(), Some("Ubuntu"));
+        key(&mut app, &ctx, Key::T, Modifiers::COMMAND);
+        until(&mut app, &ctx, "Ctrl+T asked for a terminal", |_| script.count("wsl.terminal") == 1);
+        until(&mut app, &ctx, "the terminal opened", |app| !app.engines.handed_off.is_empty());
+        app.terminal.set_open(false);
+        frame(&mut app, &ctx, WIDE);
+        key(&mut app, &ctx, Key::Enter, Modifiers::NONE);
+        assert_eq!(app.nav.current(), &Route::Distribution("Ubuntu".to_string()));
+        let text = painted(&mut app, &ctx);
+        assert!(says(&text, words::wsl::PAGE_NOTE), "{text:?}");
+        // Nothing here stops or starts a distribution, and nothing says it can.
+        for word in ["Stop", "Terminate", "Shut down", "Unregister", "Export"] {
+            assert!(!text.iter().any(|t| t == word), "{word:?} is offered: {text:?}");
+        }
+    }
+
+    // -- what is not offered ------------------------------------------------------
+
+    #[test]
+    fn nothing_the_daemon_cannot_do_is_offered() {
+        let (mut app, ctx, _handler) = seeded_app();
+        app.show_machine(fixtures::engines());
+        let mut routes: Vec<Route> =
+            ContainersPage::LISTED.iter().map(|p| Route::Containers(*p)).collect();
+        routes.push(Route::Container(fixtures::CONTAINER_DEV.to_string()));
+        routes.push(Route::Wsl(WslPage::Distributions));
+        routes.push(Route::Distribution(fixtures::DISTRO.to_string()));
+        for route in routes {
+            app.go(route.clone());
+            let text = painted(&mut app, &ctx);
+            for word in [
+                "Pause",
+                "Unpause",
+                "Remove",
+                "Prune",
+                "Pull",
+                "Exec",
+                "Back up",
+                "Restore…",
+                "Down",
+            ] {
+                assert!(
+                    !text.iter().any(|t| t.starts_with(word)),
+                    "{route:?} offers {word:?}: {text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_backup_settings_are_shown_as_not_in_use_and_cannot_be_changed() {
+        let (mut app, ctx, _handler) = seeded_app();
+        app.show_machine(fixtures::engines());
+        app.go(Route::Settings(SettingsSection::Containers));
+        let text = painted(&mut app, &ctx);
+        assert!(says(&text, words::containers::PARKED_BACKUPS), "{text:?}");
+        assert!(says(&text, words::containers::PARKED_STAGING), "{text:?}");
+        if gui::sections::WSL_PLATFORM {
+            assert!(says(&text, words::containers::PARKED_WSL), "{text:?}");
+        }
+        // The engines listed are the ones that were found.
+        for context in ["default", "desktop-linux", "podman"] {
+            assert!(text.iter().any(|t| t == context), "{context}: {text:?}");
+        }
+    }
+
+    #[test]
+    fn the_sections_render_in_every_theme_and_at_the_smallest_window() {
+        let built_in = gui::themes::built_in();
+        let mut routes: Vec<Route> =
+            ContainersPage::ALL.iter().map(|p| Route::Containers(*p)).collect();
+        routes.push(Route::Container(fixtures::CONTAINER_DEV.to_string()));
+        routes.push(Route::Wsl(WslPage::Distributions));
+        routes.push(Route::Distribution(fixtures::DISTRO.to_string()));
+        for theme in &built_in.themes {
+            let (mut app, ctx, _handler) = seeded_app();
+            app.show_machine(fixtures::engines());
+            app.data.settings.theme = if theme.dark {
+                superbackup_core::model::Theme::Dark
+            } else {
+                superbackup_core::model::Theme::Light
+            };
+            app.look.set_mode(app.data.settings.theme).expect("a mode can be chosen");
+            app.look.set_theme(&theme.id).expect("a built-in theme can be chosen");
+            for route in &routes {
+                app.go(route.clone());
+                for tab in 0..4 {
+                    app.screens.containers.tab = tab;
+                    frame(&mut app, &ctx, WIDE);
+                    frame(&mut app, &ctx, egui::vec2(900.0, 600.0));
+                }
+            }
+        }
+    }
+
+    // -- sizes, and the sidebar's own words ---------------------------------------
+
+    #[test]
+    fn sizes_are_measured_only_when_asked_for() {
+        let (mut app, ctx, script) = containers_open();
+        app.go(Route::Containers(ContainersPage::Volumes));
+        pass(&mut app, &ctx, Duration::from_millis(300));
+        assert_eq!(script.count("containers.sizes"), 0, "looking at volumes measures nothing");
+
+        script.answering(|request| match request {
+            Request::ContainersSizes { engine, refresh } => {
+                use superbackup_core::containers::view::{SizesView, VolumeSize};
+                use superbackup_core::ipc::protocol::ContainerSizesReply;
+                assert_eq!(*refresh, Some(true), "asked for, so measured now");
+                Some(Ok(Reply::ContainerSizes(ContainerSizesReply {
+                    engine: engine.clone().unwrap_or_default(),
+                    measuring: false,
+                    measured_at: Some(chrono::Utc::now()),
+                    sizes: Some(SizesView {
+                        layers_size: Some(437 * 1024 * 1024),
+                        volumes: vec![VolumeSize {
+                            name: "shop_db".into(),
+                            size: Some(250_000_000),
+                        }],
+                        containers: Vec::new(),
+                    }),
+                    error: None,
+                    truncated: false,
+                })))
+            }
+            _ => None,
+        });
+        app.measure_sizes();
+        assert!(app.engines.sizes.measuring);
+        until(&mut app, &ctx, "the sizes arrived", |app| !app.engines.sizes.measuring);
+        assert_eq!(script.count("containers.sizes"), 1);
+        match script.sent("containers.sizes").remove(0) {
+            Request::ContainersSizes { engine, .. } => {
+                assert_eq!(engine.as_deref(), Some(MOCK_ENGINE));
+            }
+            other => panic!("{other:?}"),
+        }
+        let text = painted(&mut app, &ctx);
+        assert!(says(&text, "238 MB"), "the volume's new size: {text:?}");
+        assert!(says(&text, words::docker::MEASURE_AGAIN), "{text:?}");
+        // And it is not measured again by waiting.
+        pass(&mut app, &ctx, Duration::from_millis(300));
+        assert_eq!(script.count("containers.sizes"), 1);
+    }
+
+    #[test]
+    fn a_refusal_is_not_called_off_and_a_blind_service_is_not_called_an_absence() {
+        let (mut app, ctx, _handler) = seeded_app();
+        let mut machine = fixtures::engines_off();
+        for engine in &mut machine.engines {
+            engine.summary.status = EngineStatus::PermissionDenied;
+        }
+        app.show_machine(machine);
+        let text = shows(&mut app, &ctx, Route::Dashboard);
+        assert!(text.iter().any(|t| t == words::nav::CHIP_REFUSED), "the group's chip: {text:?}");
+        assert!(says(&text, words::engine::REFUSED_SHORT), "the card: {text:?}");
+        assert!(says(&text, words::engine::NOT_ALLOWED), "the card's hint: {text:?}");
+        assert!(says(&text, "refused the connection"), "the status bar: {text:?}");
+        assert!(!says(&text, words::engine::START_IT), "starting it changes nothing: {text:?}");
+        assert!(!says(&text, "· not running"), "{text:?}");
+
+        let mut machine = Engines::frozen();
+        machine.service_account = true;
+        app.show_machine(machine);
+        let text = shows(&mut app, &ctx, Route::Dashboard);
+        assert!(says(&text, words::engine::UNSEEN_SHORT), "{text:?}");
+        assert!(!says(&text, words::engine::NO_ENGINE_SHORT), "{text:?}");
     }
 }

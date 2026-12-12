@@ -32,6 +32,7 @@ use super::copy_choosers;
 use super::copy_sections as words;
 use super::daemon::{self, Bridge, Daemon, Incoming, Intent};
 use super::data::{Action, Data, Gate};
+use super::engines::Engines;
 use super::format;
 use super::icons::Icon;
 use super::modals::{self, Confirm, ConfirmAction, Modal};
@@ -125,6 +126,11 @@ pub struct App {
     /// keeps both groups hidden under `Auto`. The gallery and the tests fill
     /// it from [`fixtures`](super::fixtures).
     pub found: sections::Found,
+    /// What the daemon has said of the engines, their containers and the
+    /// WSL distributions, and what should be asked of it next. `found` is
+    /// drawn from this once a frame; the Containers and WSL screens read it
+    /// directly.
+    pub engines: Engines,
     /// What the shell remembers for this person: which sidebar groups are
     /// folded, whether the sidebar is a strip, whether the optional groups
     /// are shown, and the Containers & WSL choices. Kept in `window.json`
@@ -221,6 +227,7 @@ impl App {
             launch: Vec::new(),
             look,
             found: sections::Found::default(),
+            engines: Engines::new(),
             sections: sections::Store::unsaved(),
             engine_start_requested: false,
             looks_at_this_pc: false,
@@ -293,6 +300,8 @@ impl App {
         self.opened = true;
         self.data.loading = false;
         self.data.link_up = true;
+        // The machine is what a fixture says it is, or nothing.
+        self.engines.freeze();
         // A screenshot or a render test must never start a browser.
         self.screens.google_setup.dry_browser = true;
         // Nor look at the disks, the user's folders or the Drive app of the
@@ -329,6 +338,8 @@ impl App {
         for (intent, request) in daemon::initial_requests() {
             self.ask(intent, request);
         }
+        // The engines are asked by their own store, at the next frame.
+        self.engines.refresh_all();
         self.last_refresh = Some(std::time::Instant::now());
     }
 
@@ -378,6 +389,9 @@ impl App {
                         }
                     }
                 }
+            }
+            if let Incoming::EnginesChanged(engine) = &message {
+                self.engines_changed(engine.as_deref());
             }
             self.deliver(&message);
             self.data.apply(message);
@@ -452,6 +466,9 @@ impl App {
     }
 
     fn on_reply(&mut self, intent: Intent, reply: &Reply) {
+        if self.engines_reply(&intent, reply) {
+            return;
+        }
         match (&intent, reply) {
             // Routed by the reply alone, whatever intent it came back under.
             // A change that needed the passphrase confirmed first is sent
@@ -1015,6 +1032,13 @@ impl App {
         // refused must stop its spinner, including the refusals the arms
         // below deliberately say nothing about.
         self.google_request_failed(&intent, &payload);
+        // And the same for the engines: a listing that failed is said on the
+        // screen that wanted it, and a container that would not stop is said
+        // at once, whatever the code — a request that timed out is an `Ipc`
+        // error, which the arm below says nothing about.
+        if self.engines_failed(&intent, &payload) {
+            return;
+        }
         match payload.code {
             // The banner and the disabled controls already say this.
             E::Locked | E::DaemonUnreachable | E::Ipc | E::KopiaMissing => {}
@@ -1710,6 +1734,7 @@ impl App {
         self.apply_look(ctx);
 
         if self.onboarding.is_some() {
+            self.bridge.watch_engines(false);
             self.show_onboarding(ctx);
             self.schedule_repaint(ctx);
             return;
@@ -1745,6 +1770,8 @@ impl App {
             if self.modal_is_unlock() {
                 self.modal = None;
             }
+            // Nothing that shows an engine is on screen.
+            self.bridge.watch_engines(false);
             // -- terminal dock: not drawn while locked, and told so.
             self.terminal.vault_locked();
             self.show_locked(ctx);
@@ -1762,6 +1789,9 @@ impl App {
         if !self.terminal.captures_keyboard() {
             self.handle_shortcuts(ctx);
         }
+        // After the shortcuts, which may have changed the screen: what is
+        // asked of the engines depends on which screen is in front.
+        self.engines_tick();
 
         let t = self.tokens;
         let narrow = ctx.screen_rect().width() < size::BREAKPOINT;
@@ -2079,6 +2109,12 @@ impl App {
             }
         } else {
             widgets::text(&mut ui, self.screen_title(), Type::H2, t.text_primary);
+            // Beside a list's title: how many, and where they are.
+            match route {
+                Route::Containers(page) => self.containers_header_note(&mut ui, page),
+                Route::Wsl(_) => self.wsl_header_note(&mut ui),
+                _ => {}
+            }
         }
 
         let left_end = ui.min_rect().right();
@@ -2149,6 +2185,11 @@ impl App {
                 .unwrap_or_else(|| copy::state::UNKNOWN.to_string()),
             Route::Preview(id) => copy::preview_title(&self.data.job_name(id)),
             Route::ThemeEditor => copy_appearance::EDITOR_TITLE.to_string(),
+            Route::Container(id) => match self.engines.container(id) {
+                Some(container) => container.name.clone(),
+                None => screens::engines::short_id(id).to_string(),
+            },
+            Route::Distribution(name) => name.clone(),
             other => other.section().title().to_string(),
         }
     }
@@ -2427,7 +2468,9 @@ impl App {
             Route::Settings(section) => self.show_settings(ui, section),
             Route::ThemeEditor => self.show_theme_editor(ui),
             Route::Containers(page) => self.show_containers(ui, page),
+            Route::Container(id) => self.show_container(ui, &id),
             Route::Wsl(page) => self.show_wsl(ui, page),
+            Route::Distribution(name) => self.show_distribution(ui, &name),
         }
     }
 
@@ -2456,6 +2499,9 @@ impl App {
                 );
             }
             Route::ThemeEditor => self.theme_editor_actions(ui),
+            Route::Containers(page) => self.containers_actions(ui, page),
+            Route::Container(id) => self.container_actions(ui, &id),
+            Route::Distribution(name) => self.distribution_actions(ui, &name),
             _ => {}
         }
     }
@@ -2611,6 +2657,17 @@ impl App {
         }
         if self.screens.busy() || self.modal.as_ref().map(Modal::busy).unwrap_or(false) {
             return Some(Duration::from_millis(100));
+        }
+        // A container is being stopped, or a terminal's command is on its
+        // way: a spinner is turning.
+        if !self.engines.busy.is_empty() || !self.engines.terminal_pending.is_empty() {
+            return Some(Duration::from_millis(100));
+        }
+        // The engines store has something to do by the clock: a listing to
+        // ask for once an announcement has settled, or the next look while
+        // one of its screens is in front. Nothing, on any other screen.
+        if let Some(wake) = self.engines.wake_in(std::time::Instant::now()) {
+            return Some(wake.max(Duration::from_millis(20)));
         }
         // A locked, idle window still wants its auto-lock countdown to tick,
         // but once a second is plenty for a minutes-resolution label.

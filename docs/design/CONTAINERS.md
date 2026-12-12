@@ -1302,8 +1302,9 @@ tier as starting a job, not the read-only tier.
 
 1. **Core module** — this branch. Discovery, client, planner, manifest,
    journal, WSL parsing and argv builders, terminal argv. No wiring.
-2. **Read-only wiring.** *Built, except the two list screens — see
-   [8.9](#89-milestone-2-as-built).* `containers.engines/list/inspect/volumes/images`,
+2. **Read-only wiring.** *Built — see [8.9](#89-milestone-2-as-built) for
+   everything below the window and [8.11](#811-the-window-as-built) for the
+   window.* `containers.engines/list/inspect/volumes/images`,
    `wsl.list`, the events subscription, doctor checks, the two list screens,
    and start/stop/restart/logs. "Open terminal" once the terminal panel has
    its open-with-argv entry point. Nothing here can lose data.
@@ -1657,6 +1658,90 @@ settings with the existing `settings.get` / `settings.update`
   `host::is_export`; do not widen an existing one.
 - The journal has a `distro` entry kind. A restore that stops anything goes
   through the same journal.
+
+### 8.11 The window, as built
+
+The two list screens of milestone 2, and the pages behind their rows.
+`design/UX_SPEC.md` §19 says what is on screen; this is how it is put
+together and what the next engineer should know.
+
+**Where things are.**
+
+| File | Holds |
+|---|---|
+| `gui/engines.rs` | `Engines`: every answer the daemon gave about engines and WSL, and `tick`, which returns the requests that should go out now. No egui, no I/O; its rules are unit-tested without a window |
+| `gui/list.rs` | The list every screen shares: toolbar, virtualised table, selection, keys, footer |
+| `gui/screens/engines.rs` | The glue on `App`: what is visible, sending what `tick` asks, routing replies and failures, the states with nothing to list |
+| `gui/screens/containers.rs` | The five lists and the container page |
+| `gui/screens/wsl.rs` | The Distributions list and the distribution page |
+
+`App::found` — what the sidebar, the engine card and the status strip draw —
+is derived from `App::engines` every frame. Tests and the gallery set the
+store with `App::show_machine`; a store set that way is frozen and asks
+nothing.
+
+**When the daemon is asked.** Once when the window opens (engines, the four
+listings, WSL), on `F5`, when a screen that shows containers comes to the
+front, 150 ms after a `containers.changed`, and every 30 s while such a
+screen is in front (5 s while the engine in use does not answer). A window on
+any other screen asks nothing and schedules no repaint; the strict idle test
+covers it, and a second one covers a Containers screen on which nothing is
+happening.
+
+The first of those is the one cost that is not on demand: opening the window
+makes the daemon look for engines once, because `Auto` cannot show or hide a
+group without knowing. Nothing repeats it.
+
+**The subscription** to `Topic::Containers` is a second stream beside the
+window's own, opened by `Bridge::watch_engines(true)` and aborted by
+`watch_engines(false)`. It is held only while a Containers list, the
+container page or Settings → Containers & WSL is the current screen. Two
+things follow:
+
+- A window hidden to the tray on a Containers screen keeps it. The window
+  has no "I am hidden" signal to hang the release on; if one appears, this is
+  where it goes.
+- The sidebar's counts on other screens are as old as the last listing. That
+  is the price of the daemon not watching engines for a window nobody is
+  reading.
+
+**A doubled engine** (`same_as`) is folded in `engines::fold`: one `Engine`
+with the other addresses in `also`. A change announced under either address
+counts for it, and the two announcements that a doubled engine makes are one
+listing, because the listing waits 150 ms after the first.
+
+**Requests carry the engine and the id.** Every listing names the endpoint of
+the engine in use, and a reply for another endpoint is dropped: the context
+may have been switched while it was on its way. Start, stop and restart name
+the container by its full id, send no timeout of their own, and wait 110 s
+for the answer (`gui/daemon.rs`, `wait_for`); a log waits 60 s. They are
+operational requests and ask for no passphrase.
+
+**The terminal.** `containers.terminal` and `wsl.terminal` answer with
+`{ title, argv, cwd }`, and the window passes exactly those to
+`terminal::Panel::open_with_argv`. There is no string of a command line
+anywhere on that path. The button is disabled when `docker_cli` is false.
+
+**What is deliberately not there.** No pause, remove, prune, pull or exec:
+the daemon has none. No value of an environment variable: the daemon sends
+names. No `Start <engine>`: `DockerView::can_start` is always false. No
+Snapshots rows: `ContainersPage::LISTED` and `WslPage::LISTED` are what the
+sidebar draws, and `ALL` still has the two pages so that a route to them
+says something true.
+
+**For the backup engineer.**
+
+- Settings → Containers & WSL keeps every backup control drawn and disabled
+  behind one constant, `BACKUPS_LIVE` in `settings_integrations.rs`. The
+  preferences they edit already exist in `ContainerPrefs`; nothing reads
+  them.
+- `Found::staging` is `None`, so the staging card shows the folder and no
+  largest-item or free-space line.
+- A `Last backed up` column, a `Never backed up` pill and the `Back up…`
+  buttons are columns, a `Pill` and a `Do` variant away in
+  `screens/containers.rs`; the list takes them without change.
+- The Snapshots pages need only a row in `LISTED` once there is something to
+  list.
 
 ---
 

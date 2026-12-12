@@ -1572,7 +1572,7 @@ impl App {
                 ui.columns(2, |columns| {
                     for (column, heading, body) in [
                         (0, words::vault::STILL_WORKS, words::vault::still_works(engines)),
-                        (1, words::vault::NEEDS_UNLOCK, words::vault::needs_unlock(engines)),
+                        (1, words::vault::NEEDS_UNLOCK, words::vault::NEEDS_UNLOCK_LIST),
                     ] {
                         let ui = &mut columns[column];
                         ui.spacing_mut().item_spacing.y = 4.0;

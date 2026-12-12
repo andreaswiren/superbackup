@@ -340,6 +340,8 @@ impl Data {
     pub fn apply(&mut self, message: Incoming) {
         match message {
             Incoming::Link { up, .. } => self.link_up = up,
+            // The engines store hears this one; nothing here is about engines.
+            Incoming::EnginesChanged(_) => {}
             Incoming::Failed(intent, payload, _) => {
                 self.loading = false;
                 self.last_error = Some((intent, payload));

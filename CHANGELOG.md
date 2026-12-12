@@ -107,6 +107,48 @@ Nothing yet.
   its own, and the terminal's preferences — default shell, font size, copy
   on select, confirm multi-line paste — have a page for the first time.
 
+- **The Containers and WSL sections of the window.** What the command line
+  could already list is now on screen, from the same background service.
+
+  *Containers* has five lists — Containers (grouped by Compose project, or
+  flat), Compose, Images, Volumes and Networks — each with a filter, sortable
+  columns and a count, and fast with hundreds of rows. A container's row
+  opens its page: an overview, its mounts and volumes, the names of its
+  environment variables, and the end of its log. *WSL* lists your
+  distributions with their state and size on disk, keeps the ones Docker
+  Desktop and its like made for themselves apart, and gives each of yours a
+  page.
+
+  **Start, stop and restart** a container from its row, its page, or the
+  keyboard (`S`, `Shift+R`). One is done at once and says so; several ticked
+  ones are named in a sheet first. The window waits as long as a slow stop
+  needs, shows that it is waiting, and says why when the engine says no.
+
+  **Open terminal** on a container or a distribution opens a tab in the
+  terminal dock with a shell inside it (`Ctrl+T` on the focused row).
+
+  **Environment variables are names, never values.** The names that look
+  like secrets are marked. There is no button to reveal a value, because the
+  window is never sent one.
+
+  **Sizes are measured when you ask.** `Measure sizes` on Volumes has the
+  engine walk every volume; until then a size is a dash, not a guess.
+
+  **When there is nothing to list, it says which nothing:** no engine on
+  this PC, an engine that is not running (tried again every five seconds, so
+  starting it brings the list back), an engine that refuses your account,
+  WSL not installed — and, when superbackup runs as the machine service,
+  that the service cannot see your engines or distributions, which is not
+  the same as there being none.
+
+  **The list stays current only while you are looking at it.** A Containers
+  screen follows the engine's changes; leave it and superbackup stops
+  listening. A window on any other screen asks nothing about containers.
+
+  Still not here: backing up or restoring a container or a distribution,
+  removing anything, pulling, pruning, pausing, and stopping or starting a
+  distribution. Nothing on screen offers them.
+
 - **Docker containers and WSL distributions can be seen, and a container
   started and stopped.** superbackup now finds the Docker engines on the
   machine the way the `docker` command does — the environment, the current
@@ -118,7 +160,7 @@ Nothing yet.
   the end of its log read.
 
   This is the part below the window: the running instance, `doctor` and the
-  command line. The containers page itself follows.
+  command line. The window's part is the entry above.
 
   ```
   superbackup containers engines | list | projects | inspect ID
@@ -145,7 +187,8 @@ Nothing yet.
 
   **An idle machine stays idle.** superbackup does not talk to an engine
   until something asks about containers, and follows an engine's events only
-  while a window is showing them.
+  while a window is showing them. Opening the window asks once, so that it
+  knows whether to show the Containers group.
 
   `doctor` reports each engine found and whether it answers, whether the
   `docker` command is installed, and WSL's version. None of these can fail a
@@ -292,6 +335,17 @@ Nothing yet.
 - The version number left the status strip, which had run out of room: it
   is on Settings → Updates, and in the tooltip of the background service's
   status.
+- **The Containers and WSL groups have no Snapshots row.** The window has no
+  page yet that lists what a containers or WSL job has stored, so the row
+  could only ever open an empty one. `superbackup snapshots` lists them.
+- **Settings → Containers & WSL says what is in use.** Showing the two
+  groups, following `docker context`, choosing a context and leaving out
+  managed distributions work, and the context list is the engines actually
+  found. The settings for *backing up* containers and distributions — how a
+  container is held still, the stop timeout, how images are kept, what to do
+  with a distribution in use, the staging folder — are shown and cannot be
+  changed in the window yet. The background service has them and a backup
+  uses them; `superbackup config set containers.…` changes them.
 
 ### Fixed
 
@@ -351,12 +405,14 @@ Nothing yet.
 
 ### Notes
 
-- The Containers and WSL groups, the engine card and Settings → Containers &
-  WSL are drawn but not yet connected to the background service: on a real
-  machine the two groups stay hidden, and what is chosen on that page is
-  remembered by the window only. The settings themselves now exist in the
-  background service and are what a backup uses; until the page is bound to
-  them, change them with `superbackup config set containers.…`.
+- The Containers and WSL sections have been run against a stand-in for the
+  background service and its engine, not yet by hand against a real Docker
+  engine: the first look at your own containers in the window is yours.
+  What the window is told comes from the same requests the command line
+  uses, and those were run against a real engine and real WSL, reading only.
+- Which Docker context is chosen in Settings → Containers & WSL is
+  remembered by the window, per user. The command line and the background
+  service's own choice of engine do not read it.
 - Kopia lists its Google Drive backend as not actively maintained. It works
   with the version superbackup installs; the Drive app's folder is the other
   route if that ever changes. Nobody has yet signed in to a real Google
