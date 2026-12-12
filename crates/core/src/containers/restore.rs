@@ -141,7 +141,12 @@ pub struct ContainerRestoreOptions {
     #[serde(default)]
     pub start: bool,
     /// Publish these host ports elsewhere: as recorded → as wanted now.
-    #[serde(default)]
+    ///
+    /// On the wire a list, `[{"from": 5432, "to": 5433}]`, and not an object
+    /// keyed by port: a request is an internally tagged enum, which serde
+    /// reads through a buffer in which an object's keys are strings, so a
+    /// map keyed by a number arrives as one that cannot be read at all.
+    #[serde(default, with = "port_moves")]
     pub ports: BTreeMap<u16, u16>,
     /// For `volumes_only`: **delete** each existing volume of the same name
     /// and put the backup's in its place.
@@ -153,6 +158,41 @@ pub struct ContainerRestoreOptions {
     /// For `extract`: the folder to write into. New or empty.
     #[serde(default)]
     pub target: Option<PathBuf>,
+}
+
+/// [`ContainerRestoreOptions::ports`] as a list of moves.
+mod port_moves {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    struct Move {
+        from: u16,
+        to: u16,
+    }
+
+    pub fn serialize<S: Serializer>(
+        ports: &BTreeMap<u16, u16>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(ports.iter().map(|(from, to)| Move { from: *from, to: *to }))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<u16, u16>, D::Error> {
+        let moves = Vec::<Move>::deserialize(deserializer)?;
+        let mut ports = BTreeMap::new();
+        for Move { from, to } in moves {
+            if ports.insert(from, to).is_some() {
+                return Err(serde::de::Error::custom(format!(
+                    "port {from} is given a new port twice"
+                )));
+            }
+        }
+        Ok(ports)
+    }
 }
 
 impl Default for ContainerRestoreOptions {
@@ -1799,6 +1839,29 @@ impl<'a> Run<'a> {
             .watched(loading, &format!("image {reference}"), &read, total)
             .await?
             .map_err(|e| Stop::Failed(format!("The image {reference} could not be loaded: {e}")))?;
+        // An image archive names itself, and loading it gives it those
+        // names. A name the backup's own list does not have for this image
+        // is one the archive should not have carried: it cannot be taken
+        // back from here, and it is not kept quiet.
+        let listed = self.request.manifest.image(key).map(|i| i.references.as_slice());
+        let strangers: Vec<&str> = loaded
+            .iter()
+            .filter_map(|l| match l {
+                LoadedImage::Reference(name) => Some(name.as_str()),
+                LoadedImage::Id(_) => None,
+            })
+            .filter(|name| *name != reference)
+            .filter(|name| !listed.is_some_and(|listed| listed.iter().any(|l| l == name)))
+            .collect();
+        if !strangers.is_empty() {
+            self.done.warnings.push(format!(
+                "The backup's archive of the image {reference} also carried {}, which the \
+                 backup's list does not have for it. The engine now gives {} to what was \
+                 loaded; if you did not expect that, do not start anything from it.",
+                strangers.join(", "),
+                if strangers.len() == 1 { "that name" } else { "those names" }
+            ));
+        }
         self.loaded.insert(key.to_string(), loaded);
         self.done.images.push(reference.to_string());
         Ok(())

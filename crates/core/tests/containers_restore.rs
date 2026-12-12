@@ -1004,6 +1004,29 @@ async fn a_hostile_image_archive_is_not_loaded() {
     assert!(bench.fake.state(|s| s.loaded.is_empty()));
 }
 
+/// An image archive says what it is called, and an engine believes it. One
+/// that carries a name the backup's own list does not have for that image
+/// cannot be stopped from here — the name is given when it is loaded — and
+/// is not passed over in silence.
+#[tokio::test]
+async fn an_image_archive_that_names_more_than_the_backup_lists_is_said() {
+    let bench = Bench::new().await;
+    bench.moved();
+    std::fs::write(bench.image_tar(), saved_image(&["postgres:16", "nginx:latest"]))
+        .expect("an archive that carries a second name");
+    let done = bench.restore(&as_new(), &[]).await.expect("restored");
+    let said: Vec<&String> = done.warnings.iter().filter(|w| w.contains("nginx:latest")).collect();
+    assert_eq!(said.len(), 1, "{:?}", done.warnings);
+    assert!(said[0].contains("the image postgres:16 also carried"), "{}", said[0]);
+    assert!(!said[0].contains("postgres:16,"), "its own name is not a stranger: {}", said[0]);
+
+    // An honest archive says nothing of the kind.
+    let bench = Bench::new().await;
+    bench.moved();
+    let done = bench.restore(&as_new(), &[]).await.expect("restored");
+    assert!(!done.warnings.iter().any(|w| w.contains("also carried")), "{:?}", done.warnings);
+}
+
 #[tokio::test]
 async fn links_and_devices_are_the_engine_s_to_unpack_and_the_devices_are_mentioned() {
     let bench = Bench::new().await;

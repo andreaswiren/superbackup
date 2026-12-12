@@ -1350,6 +1350,81 @@ fn a_restore_takes_what_its_plan_takes_and_one_thing_more() {
     assert!(wsl.name.is_none() && wsl.safety_copy);
 }
 
+/// Every option of a restore survives the wire, inside the request it
+/// travels in — which is not the same as surviving on its own: a request is
+/// read through serde's buffer for tagged enums, where a map keyed by a
+/// number cannot be read back. `ports` was one, and a restore that moved a
+/// port was a request the daemon could not parse.
+#[test]
+fn every_option_of_a_restore_survives_the_wire_inside_its_request() {
+    use superbackup_core::containers::restore::{ContainerRestoreOptions, RestoreChoice};
+    use superbackup_core::containers::wsl_restore::{WslRestoreChoice, WslRestoreOptions};
+
+    let options = ContainerRestoreOptions {
+        choice: RestoreChoice::VolumesOnly,
+        container_suffix: "-copy".into(),
+        volume_suffix: "-old".into(),
+        start: true,
+        ports: [(5432, 5433), (80, 8080)].into_iter().collect(),
+        replace_volumes: true,
+        pull: true,
+        target: Some(std::path::PathBuf::from("/tmp/out")),
+    };
+    let request = Request::ContainersRestore {
+        job: Some("shop".into()),
+        destination: Some("offsite".into()),
+        snapshot: Some("k1".into()),
+        engine: Some("desktop-linux".into()),
+        only: Some(vec!["shop-db-1".into()]),
+        options: Some(Box::new(options.clone())),
+        replaces: Some(vec!["volume:shop_db".into()]),
+    };
+    let json = serde_json::to_value(&request).expect("serialise");
+    assert_eq!(
+        json["options"]["ports"],
+        serde_json::json!([{ "from": 80, "to": 8080 }, { "from": 5432, "to": 5433 }])
+    );
+    let back: Request = serde_json::from_value(json).expect("the request reads back");
+    let Request::ContainersRestore { options: read, replaces, only, .. } = back else {
+        panic!("a different request came back");
+    };
+    assert_eq!(read.as_deref(), Some(&options));
+    assert_eq!(replaces, Some(vec!["volume:shop_db".to_string()]));
+    assert_eq!(only, Some(vec!["shop-db-1".to_string()]));
+
+    // The same port moved twice is a request that says two things.
+    let twice = serde_json::json!({
+        "cmd": "containers.restore_plan",
+        "job": "shop",
+        "options": { "ports": [{ "from": 80, "to": 81 }, { "from": 80, "to": 82 }] },
+    });
+    assert!(serde_json::from_value::<Request>(twice).is_err());
+
+    let options = WslRestoreOptions {
+        choice: WslRestoreChoice::Replace,
+        name: Some("Ubuntu".into()),
+        location: Some(std::path::PathBuf::from("D:/wsl/Ubuntu")),
+        default_user: false,
+        start: true,
+        safety_copy: false,
+        target: None,
+    };
+    let request = Request::WslRestore {
+        job: Some("ubuntu".into()),
+        destination: None,
+        snapshot: None,
+        distro: Some("Ubuntu".into()),
+        options: Some(Box::new(options.clone())),
+        replaces: Some(vec!["distro:Ubuntu".into()]),
+    };
+    let json = serde_json::to_string(&request).expect("serialise");
+    let back: Request = serde_json::from_str(&json).expect("the request reads back");
+    let Request::WslRestore { options: read, .. } = back else {
+        panic!("a different request came back");
+    };
+    assert_eq!(read.as_deref(), Some(&options));
+}
+
 /// The rule the lifecycle commands exist under: one container, by id.
 ///
 /// Expressed on the schema, because that is what a client is written
