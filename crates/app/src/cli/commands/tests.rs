@@ -1286,14 +1286,16 @@ fn wsl_distributions_are_listed_and_there_is_nothing_to_do_to_them() {
     }
     assert!(result.stderr.contains("WSL 2.6.2"), "{}", result.stderr);
 
-    // The whole family is three commands, none of which changes anything.
-    // Backing a distribution up is a job, made with `job add --wsl`.
+    // The whole family is five commands, and one of them changes something:
+    // `restore`, which imports a backup. Backing a distribution up is a job,
+    // made with `job add --wsl`. There is no command that unregisters,
+    // exports or stops a distribution on its own.
     use clap::CommandFactory;
     let command = crate::cli::Cli::command();
     let wsl = command.find_subcommand("wsl").expect("the wsl family");
     let mut verbs: Vec<&str> = wsl.get_subcommands().map(|c| c.get_name()).collect();
     verbs.sort_unstable();
-    assert_eq!(verbs, ["list", "plan", "terminal"]);
+    assert_eq!(verbs, ["list", "plan", "restore", "restore-plan", "terminal"]);
     let containers = command.find_subcommand("containers").expect("the containers family");
     for forbidden in [
         "rm",
@@ -1642,4 +1644,377 @@ fn the_container_settings_are_read_and_written_like_any_other() {
 
     let wrong = run(&harness, &["config", "set", "containers.images", "everything"]);
     assert_eq!(wrong.code, exit::USAGE, "{}", wrong.stderr);
+}
+
+// ---------------------------------------------------------------------------
+// Restoring containers and a WSL distribution
+// ---------------------------------------------------------------------------
+
+/// A containers job called `shop` and a WSL job called `ubuntu`, each with a
+/// repository to read from.
+fn restore_fixture(tag: &str) -> Harness {
+    let harness = Harness::start(tag);
+    add_destination(&harness, "local-ssd");
+    for argv in [
+        ["job", "add", "--name", "shop", "--compose-project", "shop", "-d", "local-ssd"],
+        ["job", "add", "--name", "ubuntu", "--wsl", "Ubuntu", "-d", "local-ssd"],
+    ] {
+        let made = run(&harness, &argv);
+        assert_eq!(made.code, exit::OK, "{}{}", made.stdout, made.stderr);
+    }
+    add_job(&harness, "documents", Some("local-ssd"));
+    harness
+}
+
+/// The plan is printed in the style of `containers plan`, says a taken name
+/// gets a suffix, and offers what gets past each thing in the way as the
+/// option a person would type.
+#[test]
+fn a_containers_restore_is_planned_from_a_terminal_and_changes_nothing() {
+    let harness = restore_fixture("ct-restore-plan");
+
+    let plan = run(&harness, &["containers", "restore-plan", "shop"]);
+    assert_eq!(plan.code, exit::OK, "{}", plan.stderr);
+    for expected in [
+        "shop: its backup, onto Docker Desktop",
+        "Nothing has been changed",
+        "the same engine",
+        "shop-db-1-restored",
+        "shop_db-restored",
+        "created stopped",
+        "In this order",
+        "Checked",
+        "A container named shop-db-1 already exists, so this one is restored as",
+        "--replace: Replace what is there instead",
+        "--port OLD:NEW: Publish it on another port",
+        "leave out --start: Create it and leave it stopped",
+    ] {
+        assert!(plan.stdout.contains(expected), "missing {expected}:\n{}", plan.stdout);
+    }
+    // Nothing would be removed, so nothing says so.
+    assert!(!plan.stdout.contains("Removed first"), "{}", plan.stdout);
+    assert!(!plan.stderr.contains("removes"), "{}", plan.stderr);
+    assert_eq!(harness.handler.calls("containers.restore_plan"), 1);
+    assert_eq!(harness.handler.calls("containers.restore"), 0, "a plan restores nothing");
+
+    // With the option that removes, the plan says what, in red on a terminal
+    // and under its own heading everywhere — and still restores nothing.
+    let plan = run(&harness, &["containers", "restore-plan", "shop", "--replace"]);
+    assert_eq!(plan.code, exit::OK, "{}", plan.stderr);
+    for expected in ["Removed first, and not recoverable", "shop-db-1", "shop_db"] {
+        assert!(plan.stdout.contains(expected), "missing {expected}:\n{}", plan.stdout);
+    }
+    assert_eq!(harness.handler.calls("containers.restore"), 0);
+
+    let plan = run(&harness, &["containers", "restore-plan", "shop", "--json"]);
+    assert_clean_json(&plan);
+    let data = plan.data();
+    assert_eq!(data["choice"], "as_new");
+    assert_eq!(data["replaces"], serde_json::json!([]));
+    assert!(data["refusal"].is_null());
+    assert!(data["items"].as_array().is_some_and(|items| !items.is_empty()));
+
+    // The options are the request's, spelled for a terminal.
+    let plan = run(
+        &harness,
+        &["containers", "restore-plan", "shop", "--port", "5432:5433", "--start", "--json"],
+    );
+    assert_clean_json(&plan);
+    assert_eq!(plan.data()["starts"], serde_json::json!(["shop-db-1-restored"]));
+
+    // What cannot be meant is refused before anything is asked.
+    let asked = harness.handler.calls("containers.restore_plan");
+    for (argv, said) in [
+        (vec!["containers", "restore-plan", "shop", "--port", "5432"], "not two port numbers"),
+        (vec!["containers", "restore-plan", "shop", "--suffix", "a b"], "1 to 32 letters"),
+        (vec!["containers", "restore-plan", "documents"], "backs up files"),
+        (vec!["containers", "restore-plan", "ubuntu"], "backs up WSL distribution"),
+    ] {
+        let refused = run(&harness, &argv);
+        assert_eq!(refused.code, exit::USAGE, "{argv:?}: {}", refused.stderr);
+        assert!(refused.stderr.contains(said), "{argv:?}: {}", refused.stderr);
+    }
+    assert_eq!(harness.handler.calls("containers.restore_plan"), asked);
+
+    // And what contradicts itself does not parse at all.
+    use clap::Parser;
+    for argv in [
+        vec!["superbackup", "containers", "restore", "shop", "--replace", "--volumes-only"],
+        vec!["superbackup", "containers", "restore", "shop", "--replace-volumes"],
+        vec!["superbackup", "containers", "restore", "shop", "--extract", "x", "--replace"],
+        vec!["superbackup", "containers", "restore", "shop", "--extract", "x", "--start"],
+        vec!["superbackup", "wsl", "restore", "ubuntu", "--no-safety-copy"],
+        vec!["superbackup", "wsl", "restore", "ubuntu", "--save", "x.tar", "--replace"],
+        vec!["superbackup", "wsl", "restore", "ubuntu", "--save", "x.tar", "--as", "New"],
+    ] {
+        assert!(crate::cli::Cli::try_parse_from(&argv).is_err(), "{argv:?} must not parse");
+    }
+}
+
+/// Beside what is there: the plan is printed, then the restore is sent with
+/// nothing named as removable, followed to its end, and what it made is
+/// printed.
+#[test]
+fn a_containers_restore_beside_what_is_there_names_nothing_to_remove() {
+    let harness = restore_fixture("ct-restore");
+
+    let done = run(&harness, &["containers", "restore", "shop"]);
+    assert_eq!(done.code, exit::OK, "{}{}", done.stdout, done.stderr);
+    // The plan first, then the outcome.
+    let plan_at = done.stdout.find("Nothing has been changed").expect("the plan");
+    let done_at = done.stdout.find("The mock restored the containers backup.").expect("the end");
+    assert!(plan_at < done_at, "{}", done.stdout);
+    for expected in ["MADE", "container", "shop-db-1-restored", "333333333333", "shop_db-restored"]
+    {
+        assert!(done.stdout[done_at..].contains(expected), "missing {expected}:\n{}", done.stdout);
+    }
+    assert!(done.stderr.contains("Waiting for the restore of shop"), "{}", done.stderr);
+    assert!(!done.stderr.contains("removes"), "nothing is removed: {}", done.stderr);
+    // A note the plan carried is not said a second time when it is done.
+    assert_eq!(done.stderr.matches("Nothing is started.").count(), 1, "{}", done.stderr);
+    assert_eq!(
+        harness.handler.restores_asked(),
+        vec![("containers.restore".to_string(), Vec::<String>::new())]
+    );
+
+    let done = run(&harness, &["containers", "restore", "shop", "--only", "shop-db-1", "--json"]);
+    assert_clean_json(&done);
+    let data = done.data();
+    assert!(data["run_id"].is_string());
+    assert_eq!(data["plan"]["choice"], "as_new");
+    assert_eq!(data["result"]["made"][0]["name"], "shop_db-restored");
+    assert_eq!(data["result"]["removed"], serde_json::json!([]));
+
+    // A name the backup does not hold is the daemon's to refuse, and nothing
+    // is sent to be restored.
+    let before = harness.handler.calls("containers.restore");
+    let refused = run(&harness, &["containers", "restore", "shop", "--only", "never-there"]);
+    assert_ne!(refused.code, exit::OK);
+    assert!(refused.stderr.contains("never-there"), "{}", refused.stderr);
+    assert_eq!(harness.handler.calls("containers.restore"), before);
+}
+
+/// Replacing: said on the command line, printed before anything is sent, and
+/// sent back as the plan's own keys. Without the option nothing can be
+/// named, because the plan lists nothing.
+#[test]
+fn replacing_containers_is_said_before_it_is_done_and_sent_as_the_plan_showed_it() {
+    let harness = restore_fixture("ct-restore-replace");
+
+    let done = run(&harness, &["containers", "restore", "shop", "--replace"]);
+    assert_eq!(done.code, exit::OK, "{}{}", done.stdout, done.stderr);
+    let said = done
+        .stderr
+        .find("This restore removes, and what is removed cannot be brought back:")
+        .unwrap_or_else(|| panic!("what is removed was not said: {}", done.stderr));
+    let waiting = done.stderr.find("Waiting for the restore").expect("the wait");
+    assert!(said < waiting, "it is said before the restore is sent: {}", done.stderr);
+    for expected in ["shop-db-1", "shop_db"] {
+        assert!(done.stderr[said..waiting].contains(expected), "{expected}: {}", done.stderr);
+    }
+    assert!(done.stdout.contains("Removed"), "{}", done.stdout);
+    assert_eq!(
+        harness.handler.restores_asked(),
+        vec![(
+            "containers.restore".to_string(),
+            vec!["container:shop-db-1".to_string(), "volume:shop_db".to_string()]
+        )],
+        "the request names exactly what the plan showed"
+    );
+
+    // `--quiet` and `--json` do not silence the one line that matters.
+    for extra in ["--quiet", "--json"] {
+        let done = run(&harness, &["containers", "restore", "shop", "--replace", extra]);
+        assert_eq!(done.code, exit::OK, "{extra}: {}", done.stderr);
+        assert!(done.stderr.contains("This restore removes"), "{extra}: {}", done.stderr);
+        assert!(done.stderr.contains("shop_db"), "{extra}: {}", done.stderr);
+    }
+
+    // A plan that says it would refuse is not sent to be refused.
+    let before = harness.handler.calls("containers.restore");
+    let refused =
+        run(&harness, &["containers", "restore", "shop", "--volumes-only", "--replace-volumes"]);
+    assert_eq!(refused.code, exit::USAGE, "{}", refused.stderr);
+    assert!(refused.stderr.contains("in use by the container shop-db-1"), "{}", refused.stderr);
+    assert!(refused.stderr.contains("Nothing was sent"), "{}", refused.stderr);
+    assert_eq!(refused.stderr.matches("in use by the container").count(), 1, "said once");
+    assert!(!refused.stderr.contains("This restore removes"), "{}", refused.stderr);
+    assert_eq!(harness.handler.calls("containers.restore"), before);
+}
+
+/// Extracting touches no engine, and says what the folder now holds.
+#[test]
+fn extracting_a_containers_backup_says_what_the_folder_holds() {
+    let harness = restore_fixture("ct-restore-extract");
+    let folder = temp_path("extract");
+
+    let plan = run(&harness, &["containers", "restore-plan", "shop", "--extract", &folder]);
+    assert_eq!(plan.code, exit::OK, "{}", plan.stderr);
+    assert!(plan.stdout.contains("written into a folder"), "{}", plan.stdout);
+    assert!(!plan.stdout.contains("On the engine"), "{}", plan.stdout);
+
+    let done = run(&harness, &["containers", "restore", "shop", "--extract", &folder]);
+    assert_eq!(done.code, exit::OK, "{}{}", done.stdout, done.stderr);
+    for expected in ["The mock wrote the containers backup into a folder.", "shop_db", "1204"] {
+        assert!(done.stdout.contains(expected), "missing {expected}:\n{}", done.stdout);
+    }
+    assert!(done.stdout.contains("3 entries (links, devices, pipes)"), "{}", done.stdout);
+    // What the folder holds is said, and said once.
+    assert_eq!(
+        done.stderr.matches("which is where its passwords are").count(),
+        1,
+        "{}",
+        done.stderr
+    );
+
+    let done = run(&harness, &["containers", "restore", "shop", "--extract", &folder, "--json"]);
+    assert_clean_json(&done);
+    let data = done.data();
+    assert_eq!(data["extracted"]["volumes"][0]["files"], 1204);
+    assert!(data.get("result").is_none());
+    assert!(!std::path::Path::new(&folder).exists(), "the client writes nothing itself");
+}
+
+/// A restore that breaks half-way: the exit code says it failed, what it
+/// left is said, and `--json` carries it by name.
+#[test]
+fn a_restore_that_did_not_finish_says_what_it_left() {
+    let harness = restore_fixture("ct-restore-failed");
+    harness.handler.fail_restores(true);
+
+    let failed = run(&harness, &["containers", "restore", "shop"]);
+    assert_eq!(failed.code, exit::FAILED, "{}{}", failed.stdout, failed.stderr);
+    assert!(
+        failed.stdout.contains(
+            "The restore did not finish. The engine stopped answering while the volume was \
+             being filled."
+        ),
+        "{}",
+        failed.stdout
+    );
+    assert!(failed.stderr.contains("It made the volume"), "{}", failed.stderr);
+    assert!(failed.stderr.contains("which is still there"), "{}", failed.stderr);
+    // Said once: the failure is not also a warning.
+    assert_eq!(failed.stderr.matches("stopped answering").count(), 0, "{}", failed.stderr);
+
+    let failed = run(&harness, &["containers", "restore", "shop", "--json"]);
+    assert_eq!(failed.code, exit::FAILED);
+    assert_clean_json(&failed);
+    let data = failed.data();
+    assert_eq!(data["cancelled"], false);
+    assert_eq!(data["left"]["made"][0]["name"], "shop_db-restored");
+    assert!(data["failed"].as_str().is_some_and(|text| text.contains("stopped answering")));
+}
+
+/// A WSL backup: a new name by default, a taken name refused, replacing only
+/// with the option and said first, an engine's own distribution never, and a
+/// name that is not one refused before a request exists.
+#[test]
+fn a_wsl_backup_is_imported_under_a_new_name_and_replaces_only_when_told() {
+    let harness = restore_fixture("wsl-restore");
+
+    let plan = run(&harness, &["wsl", "restore-plan", "ubuntu"]);
+    assert_eq!(plan.code, exit::OK, "{}", plan.stderr);
+    for expected in [
+        "ubuntu: the backup of Ubuntu, as a new distribution Ubuntu-restored",
+        "Nothing has been changed",
+        "Registered as   Ubuntu-restored",
+        "Opens as        ada",
+        "an export of 3.2 GB",
+        "Import it as Ubuntu-restored",
+        "No distribution is called Ubuntu-restored.",
+    ] {
+        assert!(plan.stdout.contains(expected), "missing {expected}:\n{}", plan.stdout);
+    }
+    assert_eq!(harness.handler.calls("wsl.restore"), 0);
+
+    // `restore` wants the name said.
+    let unnamed = run(&harness, &["wsl", "restore", "ubuntu"]);
+    assert_eq!(unnamed.code, exit::USAGE, "{}", unnamed.stderr);
+    assert!(unnamed.stderr.contains("--as NEWNAME"), "{}", unnamed.stderr);
+    assert_eq!(harness.handler.calls("wsl.restore_plan"), 1, "nothing was even asked");
+
+    let done = run(&harness, &["wsl", "restore", "ubuntu", "--as", "Ubuntu-2"]);
+    assert_eq!(done.code, exit::OK, "{}{}", done.stdout, done.stderr);
+    for expected in ["The mock imported the distribution.", "Registered as   Ubuntu-2", "ada"] {
+        assert!(done.stdout.contains(expected), "missing {expected}:\n{}", done.stdout);
+    }
+    assert!(!done.stderr.contains("removes"), "{}", done.stderr);
+    assert_eq!(
+        harness.handler.restores_asked(),
+        vec![("wsl.restore".to_string(), Vec::<String>::new())]
+    );
+
+    // A name that is taken is refused, with the two ways past it, and
+    // nothing is sent.
+    let taken = run(&harness, &["wsl", "restore", "ubuntu", "--as", "Ubuntu"]);
+    assert_eq!(taken.code, exit::USAGE, "{}", taken.stderr);
+    assert!(taken.stderr.contains("already registered. It is not touched"), "{}", taken.stderr);
+    assert!(
+        taken.stdout.contains("--as NEWNAME: Import it under another name"),
+        "{}",
+        taken.stdout
+    );
+    assert!(taken.stdout.contains("--replace: Replace Ubuntu"), "{}", taken.stdout);
+    assert_eq!(harness.handler.calls("wsl.restore"), 1);
+
+    // Replacing: the option, the line that says what goes, and the key.
+    let replaced = run(&harness, &["wsl", "restore", "ubuntu", "--replace"]);
+    assert_eq!(replaced.code, exit::OK, "{}{}", replaced.stdout, replaced.stderr);
+    let said = replaced.stderr.find("This restore removes").expect("what goes is said");
+    let waiting = replaced.stderr.find("Waiting for the restore").expect("the wait");
+    assert!(said < waiting, "{}", replaced.stderr);
+    assert!(
+        replaced.stderr[said..waiting]
+            .contains("The distribution Ubuntu is unregistered and its disk deleted."),
+        "{}",
+        replaced.stderr
+    );
+    assert!(replaced.stdout.contains("Safety copy"), "{}", replaced.stdout);
+    assert!(replaced.stdout.contains("Ubuntu-before-restore.tar"), "{}", replaced.stdout);
+    assert_eq!(
+        harness.handler.restores_asked().last(),
+        Some(&("wsl.restore".to_string(), vec!["distro:Ubuntu".to_string()]))
+    );
+
+    // An engine's own distribution is never replaced, whatever is said.
+    let sent = harness.handler.calls("wsl.restore");
+    let engine =
+        run(&harness, &["wsl", "restore", "ubuntu", "--as", "docker-desktop", "--replace"]);
+    assert_eq!(engine.code, exit::USAGE, "{}", engine.stderr);
+    assert!(engine.stderr.contains("Docker Desktop"), "{}", engine.stderr);
+    assert_eq!(harness.handler.calls("wsl.restore"), sent);
+
+    // A name that is not a name never becomes a request.
+    let asked = harness.handler.calls("wsl.restore_plan");
+    for bad in ["--version", "..", "has space", "semi;colon", "Legacy"] {
+        let refused = run(&harness, &["wsl", "restore", "ubuntu", &format!("--as={bad}")]);
+        assert_eq!(refused.code, exit::USAGE, "{bad}: {}", refused.stderr);
+    }
+    assert_eq!(harness.handler.calls("wsl.restore_plan"), asked, "nothing was asked");
+    assert_eq!(harness.handler.calls("wsl.restore"), sent);
+
+    // Saving the export imports nothing and needs no name.
+    let file = temp_path("export.tar");
+    let saved = run(&harness, &["wsl", "restore", "ubuntu", "--save", &file, "--json"]);
+    assert_clean_json(&saved);
+    assert_eq!(saved.data()["plan"]["choice"], "save_export");
+    assert!(!std::path::Path::new(&file).exists(), "the client writes nothing itself");
+}
+
+/// `stop` reaches a restore by the id `restore` prints: a restore is not in
+/// the list of runs, and its id is not a job's.
+#[test]
+fn stop_takes_the_id_of_a_restore() {
+    let harness = restore_fixture("restore-stop");
+    let id = uuid::Uuid::new_v4().to_string();
+    let stopped = run(&harness, &["stop", &id, "--json"]);
+    assert_clean_json(&stopped);
+    assert_eq!(stopped.data()["stopped"], serde_json::json!([id]));
+    assert_eq!(harness.handler.calls("job.stop"), 1);
+
+    // Something that is neither a job nor an id is still an unknown job.
+    let unknown = run(&harness, &["stop", "never-there"]);
+    assert_eq!(unknown.code, exit::USAGE, "{}", unknown.stderr);
+    assert_eq!(harness.handler.calls("job.stop"), 1);
 }

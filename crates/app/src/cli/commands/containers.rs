@@ -76,10 +76,20 @@ pub fn containers(ctx: &mut Ctx, command: ContainersCommand) -> CliResult<Outcom
         ContainersCommand::Logs(_) => {
             ctx.global.timeout = ctx.global.timeout.max(LOG_WAIT_SECS);
         }
+        ContainersCommand::RestorePlan(_) | ContainersCommand::Restore(_) => {
+            ctx.global.timeout = ctx.global.timeout.max(super::container_restore::PLAN_WAIT_SECS);
+        }
         _ => {}
     }
 
-    let daemon = Daemon::connect(ctx, Start::Never)?;
+    // A restore is what somebody runs on a machine they are rebuilding, so
+    // it starts the background instance as `superbackup restore` does. The
+    // rest only look at an engine, and say so when nothing is running.
+    let start = match &command {
+        ContainersCommand::RestorePlan(_) | ContainersCommand::Restore(_) => Start::IfNeeded,
+        _ => Start::Never,
+    };
+    let daemon = Daemon::connect(ctx, start)?;
     match command {
         ContainersCommand::Engines => engines(ctx, &daemon),
         ContainersCommand::List(args) => list(ctx, &daemon, args),
@@ -109,12 +119,27 @@ pub fn containers(ctx: &mut Ctx, command: ContainersCommand) -> CliResult<Outcom
             terminal(ctx, reply!(daemon, request, Terminal)?)
         }
         ContainersCommand::Plan(args) => containers_plan(ctx, &daemon, args),
+        ContainersCommand::RestorePlan(args) => {
+            super::container_restore::containers_plan(ctx, &daemon, args)
+        }
+        ContainersCommand::Restore(args) => {
+            super::container_restore::containers_restore(ctx, &daemon, args)
+        }
     }
 }
 
 pub fn wsl(ctx: &mut Ctx, command: WslCommand) -> CliResult<Outcome> {
-    let daemon = Daemon::connect(ctx, Start::Never)?;
+    let start = match &command {
+        WslCommand::RestorePlan(_) | WslCommand::Restore(_) => {
+            ctx.global.timeout = ctx.global.timeout.max(super::container_restore::PLAN_WAIT_SECS);
+            Start::IfNeeded
+        }
+        _ => Start::Never,
+    };
+    let daemon = Daemon::connect(ctx, start)?;
     match command {
+        WslCommand::RestorePlan(args) => super::container_restore::wsl_plan(ctx, &daemon, args),
+        WslCommand::Restore(args) => super::container_restore::wsl_restore(ctx, &daemon, args),
         WslCommand::List => wsl_list(ctx, &daemon),
         WslCommand::Terminal(WslTerminalArgs { name, user }) => {
             terminal(ctx, reply!(daemon, Request::WslTerminal { name, user }, Terminal)?)

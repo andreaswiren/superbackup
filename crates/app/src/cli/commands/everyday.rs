@@ -747,8 +747,22 @@ pub fn stop(ctx: &mut Ctx, args: StopArgs) -> CliResult<Outcome> {
     let snapshot = *reply!(daemon, Request::Status {}, Status)?.snapshot;
     let run_id = match Uuid::parse_str(needle) {
         Ok(id) if snapshot.active_runs.iter().any(|r| r.run_id == id) => id,
-        _ => {
-            let job = resolve_job(&daemon, needle)?;
+        id => {
+            let job = match (resolve_job(&daemon, needle), id) {
+                (Ok(job), _) => job,
+                // An id that is no job's and no listed run's can still be a
+                // containers or WSL restore: a restore is not a run of a job
+                // and is not in that list, and its id is what `containers
+                // restore` prints when it is left to carry on. The daemon
+                // knows; stopping something that is not running is not an
+                // error there either.
+                (Err(_), Ok(id)) => {
+                    let stopped = reply!(daemon, Request::JobStop { run_id: id }, Stopped)?;
+                    report_stopped(ctx, &stopped.stopped);
+                    return Outcome::data(stopped);
+                }
+                (Err(e), Err(_)) => return Err(e),
+            };
             match snapshot.active_runs.iter().find(|r| r.job_id == job.id) {
                 Some(run) => run.run_id,
                 None => {

@@ -59,6 +59,7 @@ pub struct MockHandler {
     panic_on: Mutex<Option<String>>,
     /// Refuse to open new subscriptions.
     refuse_subscriptions: AtomicBool,
+    restores_fail: AtomicBool,
     /// Stalled handlers that were dropped before their sleep finished — i.e.
     /// tasks the transport actually aborted rather than merely stopped waiting
     /// for.
@@ -84,6 +85,9 @@ struct MockState {
     secret_refs: Vec<SecretRef>,
     /// The machine's display label, so a rename can be observed.
     machine_label: Option<String>,
+    /// Every restore that was accepted: the command, and what its request
+    /// named as allowed to be removed.
+    restores: Vec<(String, Vec<String>)>,
 }
 
 impl Default for MockHandler {
@@ -121,6 +125,7 @@ impl MockHandler {
             stall: Mutex::new(None),
             panic_on: Mutex::new(None),
             refuse_subscriptions: AtomicBool::new(false),
+            restores_fail: AtomicBool::new(false),
             aborted: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -136,6 +141,13 @@ impl MockHandler {
     /// How many times a command was dispatched.
     pub fn calls(&self, command: &str) -> u32 {
         self.state.lock().map(|s| s.calls.get(command).copied().unwrap_or(0)).unwrap_or(0)
+    }
+
+    /// Every containers and WSL restore that was accepted, in order: the
+    /// command, and the `replaces` its request carried. How a test sees that
+    /// a client sent back what the plan showed and nothing else.
+    pub fn restores_asked(&self) -> Vec<(String, Vec<String>)> {
+        self.state.lock().map(|s| s.restores.clone()).unwrap_or_default()
     }
 
     /// Every command that has been dispatched, with counts.
@@ -179,6 +191,13 @@ impl MockHandler {
     }
 
     /// Make `subscribe` fail.
+    /// Make every containers and WSL restore that is accepted from now on
+    /// end the way one that broke half-way does: a `containers.restore_left`
+    /// warning naming what it made, then `restore.failed`.
+    pub fn fail_restores(&self, fail: bool) {
+        self.restores_fail.store(fail, Ordering::Relaxed);
+    }
+
     pub fn refuse_subscriptions(&self, refuse: bool) {
         self.refuse_subscriptions.store(refuse, Ordering::Relaxed);
     }
@@ -339,16 +358,40 @@ impl MockHandler {
         run_id: Uuid,
         kind: &'static str,
         text: &'static str,
+        field: &'static str,
         result: serde_json::Value,
     ) {
         let events = self.events.clone();
+        let fails = self.restores_fail.load(Ordering::Relaxed);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(40)).await;
             let say = |event: crate::state::Event| {
                 let _ = events.send(StreamItem::Event { event: Box::new(event.with_run(run_id)) });
             };
             say(crate::state::Event::info("restore.started", "The mock began a restore."));
-            say(crate::state::Event::info(kind, text).with_field("result", result));
+            say(crate::state::Event::info("restore.phase", "Restoring the mock backup: fetching.")
+                .with_field("phase", "stage"));
+            if fails {
+                let left = serde_json::json!({
+                    "made": [{ "kind": "volume", "name": "shop_db-restored", "id": null, "from": "shop_db" }],
+                    "removed": [],
+                    "undone": false,
+                });
+                say(crate::state::Event::warn(
+                    "containers.restore_left",
+                    "The restore of the mock backup did not finish. It made the volume \
+                     shop_db-restored, which is still there.",
+                )
+                .with_field("left", left.clone()));
+                say(crate::state::Event::error(
+                    "restore.failed",
+                    "The engine stopped answering while the volume was being filled.",
+                )
+                .with_field("cancelled", false)
+                .with_field("left", left));
+                return;
+            }
+            say(crate::state::Event::info(kind, text).with_field(field, result));
             say(crate::state::Event::info("restore.finished", text));
         });
     }
@@ -2032,6 +2075,9 @@ impl Handler for MockHandler {
         ) {
             return Err(Error::Validation(refusal));
         }
+        if let Ok(mut s) = self.state.lock() {
+            s.restores.push(("containers.restore".into(), replaces.clone().unwrap_or_default()));
+        }
         let run_id = Uuid::new_v4();
         let made: Vec<crate::containers::restore::ThingRow> = plan
             .items
@@ -2064,12 +2110,38 @@ impl Handler for MockHandler {
             warnings: plan.warnings.clone(),
             notes: plan.notes.clone(),
         };
-        self.finish_restore_soon(
-            run_id,
-            "containers.restored",
-            "The mock restored the containers backup.",
-            serde_json::to_value(&result).unwrap_or_default(),
-        );
+        if options.choice == crate::containers::restore::RestoreChoice::Extract {
+            let folder =
+                options.target.as_ref().map(|t| t.display().to_string()).unwrap_or_default();
+            let extracted = crate::containers::restore::ExtractedReply {
+                folder,
+                volumes: vec![crate::containers::restore::ExtractedVolume {
+                    name: "shop_db".into(),
+                    path: "volumes/shop_db-4e5f6a7b".into(),
+                    files: 1204,
+                    bytes: 48 * 1024 * 1024,
+                    skipped: 3,
+                    unusable_names: 0,
+                }],
+                files: vec!["containers/shop-db-1-0a1b2c3d/inspect.json".into()],
+                warnings: Vec::new(),
+            };
+            self.finish_restore_soon(
+                run_id,
+                "containers.restored",
+                "The mock wrote the containers backup into a folder.",
+                "extracted",
+                serde_json::to_value(&extracted).unwrap_or_default(),
+            );
+        } else {
+            self.finish_restore_soon(
+                run_id,
+                "containers.restored",
+                "The mock restored the containers backup.",
+                "result",
+                serde_json::to_value(&result).unwrap_or_default(),
+            );
+        }
         Ok(StartedReply { run_id, started: true, note: None })
     }
 
@@ -2117,6 +2189,9 @@ impl Handler for MockHandler {
                 row.key.trim_start_matches("distro:")
             )));
         }
+        if let Ok(mut s) = self.state.lock() {
+            s.restores.push(("wsl.restore".into(), replaces.clone()));
+        }
         let run_id = Uuid::new_v4();
         let result = crate::containers::wsl_restore::WslRestored {
             distro: plan.distro.clone(),
@@ -2133,6 +2208,7 @@ impl Handler for MockHandler {
             run_id,
             "wsl.restored",
             "The mock imported the distribution.",
+            "result",
             serde_json::to_value(&result).unwrap_or_default(),
         );
         Ok(StartedReply { run_id, started: true, note: None })
