@@ -2065,13 +2065,13 @@ choosers.new_job.dev_found_in_job      = "Found {path} — already in the job {j
 choosers.new_job.dev_not_found         = "No source folder found. You pick it next."
 choosers.new_job.containers            = "Docker containers"
 choosers.new_job.containers_body       = "Whole containers or a Compose project: how each is made, its image and its volumes, restored together."
-choosers.new_job.containers_found      = "No containers on this engine yet." | "1 container found · {running} running · in no job." | "{n} containers found · {running} running · none is in a job."
+choosers.new_job.containers_found      = "No containers on this engine yet." | "1 container found · {running} running." | "{n} containers found · {running} running."
 choosers.new_job.volumes               = "Docker volumes"
 choosers.new_job.volumes_body          = "Only the data in named volumes, without the containers that use them."
-choosers.new_job.volumes_found         = "No named volumes on this engine yet." | "1 volume found · in no job." | "{n} volumes found · none is in a job."
+choosers.new_job.volumes_found         = "No named volumes on this engine yet." | "1 volume found." | "{n} volumes found."
 choosers.new_job.wsl                   = "WSL distribution"
 choosers.new_job.wsl_body              = "A whole Linux distribution that restores as a working system, or chosen folders inside one."
-choosers.new_job.wsl_found             = "WSL is installed, with no distribution yet." | "1 distribution found · {running} running · never backed up." | "{n} distributions found · {running} running · none has been backed up."
+choosers.new_job.wsl_found             = "WSL is installed, with no distribution yet." | "1 distribution found · {running} running." | "{n} distributions found · {running} running."
 choosers.new_job.engine_off            = "{engine} is not running — start it to choose from it."
 choosers.new_job.engine_denied         = "{engine} is running, and this account may not talk to it."
 choosers.new_job.no_engine             = "No Docker engine was found on this PC."
@@ -2291,13 +2291,20 @@ sections.state.off_retry               = "It is tried again every 5 seconds, and
 sections.state.denied_fix              = "Add your account to the docker-users group, then sign out and in again" | "Add your account to the docker group, then sign out and in again"
 ```
 
-#### Settings: Containers & WSL, what is not in use yet
+#### Settings: Containers & WSL, the backup settings
+
+These are the background service's settings (`settings.containers`), shown
+and changed here; the lines that said "Not in use yet" are gone.
 
 ```
-sections.containers.parked_backups     = "Not in use yet. These are the defaults a job will start from when it backs containers up, which this version cannot do. They cannot be changed until then."
-sections.containers.parked_wsl         = "Not in use yet. The two below are for backing a distribution up, which this version cannot do."
-sections.containers.parked_staging     = "Not in use yet. Nothing is exported, so nothing is staged; the folder is chosen when exports are."
-sections.containers.parked_tooltip     = "Not in use yet: this version does not back up containers or distributions"
+sections.containers.mode_body          = "What a new job starts from. Each job can choose its own."
+sections.containers.timeout_body       = "After that its engine kills it. A container that sets its own stop period keeps it."
+sections.containers.images_body        = "An image no registry has is always kept in full."
+sections.containers.images_none        = "Not at all"
+sections.containers.in_use_wait        = "Wait up to {minutes} min, then skip"
+sections.containers.staging_default    = "The default, in superbackup's data folder"
+sections.containers.staging_body       = "Volume copies, full image copies and whole-distribution exports are written here first, unencrypted, then backed up. It needs room for the largest run."
+sections.containers.staging_delete_body = "Off keeps the last run's files, unencrypted, until the same job runs again."
 ```
 
 #### The list pattern

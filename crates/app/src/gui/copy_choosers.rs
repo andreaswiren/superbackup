@@ -59,8 +59,10 @@ pub mod new_job {
     pub fn containers_found(count: usize, running: usize) -> String {
         match count {
             0 => "No containers on this engine yet.".to_string(),
-            1 => format!("1 container found · {running} running · in no job."),
-            n => format!("{n} containers found · {running} running · none is in a job."),
+            // What was found, and no more. The line used to end "none is in
+            // a job", written when no job could hold one; one can now.
+            1 => format!("1 container found · {running} running."),
+            n => format!("{n} containers found · {running} running."),
         }
     }
 
@@ -70,8 +72,8 @@ pub mod new_job {
     pub fn volumes_found(count: usize) -> String {
         match count {
             0 => "No named volumes on this engine yet.".to_string(),
-            1 => "1 volume found · in no job.".to_string(),
-            n => format!("{n} volumes found · none is in a job."),
+            1 => "1 volume found.".to_string(),
+            n => format!("{n} volumes found."),
         }
     }
 
@@ -81,8 +83,8 @@ pub mod new_job {
     pub fn wsl_found(count: usize, running: usize) -> String {
         match count {
             0 => "WSL is installed, with no distribution yet.".to_string(),
-            1 => format!("1 distribution found · {running} running · never backed up."),
-            n => format!("{n} distributions found · {running} running · none has been backed up."),
+            1 => format!("1 distribution found · {running} running."),
+            n => format!("{n} distributions found · {running} running."),
         }
     }
 

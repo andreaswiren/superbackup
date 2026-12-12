@@ -1731,10 +1731,10 @@ says something true.
 
 **For the backup engineer.**
 
-- Settings → Containers & WSL keeps every backup control drawn and disabled
-  behind one constant, `BACKUPS_LIVE` in `settings_integrations.rs`. The
-  preferences they edit already exist in `ContainerPrefs`; nothing reads
-  them.
+- Settings → Containers & WSL edits `settings.containers` for everything
+  about backing up (bound at the merge with 8.10; the window's
+  `ContainerPrefs` keeps only which engine is shown and what is listed).
+  `wsl_wait_minutes` is shown in the wait option and has no control.
 - `Found::staging` is `None`, so the staging card shows the folder and no
   largest-item or free-space line.
 - A `Last backed up` column, a `Never backed up` pill and the `Back up…`

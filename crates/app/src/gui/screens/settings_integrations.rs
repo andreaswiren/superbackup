@@ -22,14 +22,12 @@ use crate::gui::copy_sections as words;
 use crate::gui::format;
 use crate::gui::icons::Icon;
 use crate::gui::nav::SettingsAnchor;
-use crate::gui::sections::{
-    Consistency, DockerContext, EngineState, ImageKeep, Visibility, WslInUse, STOP_TIMEOUTS,
-    WSL_PLATFORM,
-};
+use crate::gui::sections::{DockerContext, EngineState, Visibility, STOP_TIMEOUTS, WSL_PLATFORM};
 use crate::gui::theme::{self, radius, size, space, Type};
 use crate::gui::widgets::{self, Button};
 
 use super::settings::{card_gap, card_note, switch_row};
+use superbackup_core::model::{Consistency, ContainerSettings, ImageMode, WhenRunning};
 
 /// The window width from which the page is two columns of cards.
 const TWO_COLUMNS: f32 = 1180.0;
@@ -77,23 +75,6 @@ fn elide_middle(ui: &Ui, text: &str, ty: Type, width: f32) -> String {
 
 /// One Docker context: a radio, its name, where it listens, how it is.
 /// Returns whether it was chosen this frame.
-/// Whether the settings that belong to backing containers and distributions
-/// up can be changed. They cannot: nothing reads them until that is built.
-/// The controls are drawn, disabled, under a line that says so — and this is
-/// the one word to change when they start to mean something.
-const BACKUPS_LIVE: bool = false;
-
-/// The line at the top of a card, or above the rows, that nothing reads yet.
-fn parked_note(ui: &mut Ui, text: &str) {
-    let t = theme::tokens(ui.ctx());
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-        Icon::Info.paint(ui.painter(), rect.translate(Vec2::new(0.0, 2.0)), t.text_muted);
-        card_note(ui, text, t.text_secondary);
-    });
-}
-
 fn context_row(ui: &mut Ui, context: &DockerContext, current: bool, choosable: bool) -> bool {
     let t = theme::tokens(ui.ctx());
     let sense = if choosable { Sense::click() } else { Sense::hover() };
@@ -255,37 +236,31 @@ impl App {
         self.sections.prefs = prefs;
     }
 
+    /// How a container is backed up, unless its job says otherwise. These
+    /// are the background service's settings, not the window's: a run reads
+    /// them with no window open, and `superbackup config set containers.…`
+    /// changes the same ones. A change is sent as it is made.
     fn container_backups_card(&mut self, ui: &mut Ui) {
-        let c = &mut self.sections.prefs.containers;
+        let before = self.data.settings.containers.clone();
+        let mut c = before.clone();
         SettingsCard::new(Icon::ShieldCheck, words::containers::CARD_BACKUPS).show(ui, |ui| {
-            // Nothing backs a container up yet, so nothing reads these. They
-            // are shown as what they will be, and cannot be changed: a
-            // switch that moves and does nothing is a lie about the program.
-            components::settings_block(ui, |ui| {
-                parked_note(ui, words::containers::PARKED_BACKUPS);
-            });
+            const MODES: [Consistency; 3] =
+                [Consistency::Stop, Consistency::Pause, Consistency::Live];
             let modes = [
                 words::containers::MODE_STOP,
                 words::containers::MODE_PAUSE,
                 words::containers::MODE_LIVE,
             ]
             .map(String::from);
-            let mut index = Consistency::ALL.iter().position(|m| *m == c.consistency).unwrap_or(0);
-            components::settings_row_enabled(
+            let mut index = MODES.iter().position(|m| *m == c.consistency).unwrap_or(0);
+            components::settings_row(
                 ui,
                 words::containers::MODE,
                 Some(words::containers::MODE_BODY),
-                BACKUPS_LIVE,
                 |ui| {
-                    if widgets::combo(
-                        ui,
-                        "container-consistency",
-                        &mut index,
-                        &modes,
-                        250.0,
-                        BACKUPS_LIVE,
-                    ) {
-                        c.consistency = Consistency::ALL[index];
+                    if widgets::combo(ui, "container-consistency", &mut index, &modes, 250.0, true)
+                    {
+                        c.consistency = MODES[index];
                     }
                 },
             );
@@ -293,18 +268,23 @@ impl App {
                 ui,
                 words::containers::DATABASES,
                 Some(words::containers::DATABASES_BODY),
-                &mut c.stop_databases,
-                BACKUPS_LIVE,
+                &mut c.always_stop_databases,
+                true,
             );
+            // The four the page offers, and whatever is set if it is none of
+            // them: a number chosen from a terminal is shown, not rounded.
+            let mut seconds = STOP_TIMEOUTS.to_vec();
+            if !seconds.contains(&c.stop_timeout_secs) {
+                seconds.push(c.stop_timeout_secs);
+                seconds.sort_unstable();
+            }
             let timeouts: Vec<String> =
-                STOP_TIMEOUTS.iter().map(|s| words::containers::timeout(*s)).collect();
-            let mut index =
-                STOP_TIMEOUTS.iter().position(|s| *s == c.stop_timeout_seconds).unwrap_or(1);
-            components::settings_row_enabled(
+                seconds.iter().map(|s| words::containers::timeout(*s)).collect();
+            let mut index = seconds.iter().position(|s| *s == c.stop_timeout_secs).unwrap_or(0);
+            components::settings_row(
                 ui,
                 words::containers::TIMEOUT,
                 Some(words::containers::TIMEOUT_BODY),
-                BACKUPS_LIVE,
                 |ui| {
                     if widgets::combo(
                         ui,
@@ -312,34 +292,42 @@ impl App {
                         &mut index,
                         &timeouts,
                         120.0,
-                        BACKUPS_LIVE,
+                        true,
                     ) {
-                        c.stop_timeout_seconds = STOP_TIMEOUTS[index];
+                        c.stop_timeout_secs = seconds[index];
                     }
                 },
             );
-            let keep = [words::containers::IMAGES_REFERENCE, words::containers::IMAGES_FULL]
-                .map(String::from);
-            let mut index = usize::from(c.images == ImageKeep::Full);
-            components::settings_row_enabled(
+            const KEEP: [ImageMode; 3] =
+                [ImageMode::ReferenceOnly, ImageMode::Full, ImageMode::None];
+            let keep = [
+                words::containers::IMAGES_REFERENCE,
+                words::containers::IMAGES_FULL,
+                words::containers::IMAGES_NONE,
+            ]
+            .map(String::from);
+            let mut index = KEEP.iter().position(|m| *m == c.images).unwrap_or(0);
+            components::settings_row(
                 ui,
                 words::containers::IMAGES,
                 Some(words::containers::IMAGES_BODY),
-                BACKUPS_LIVE,
                 |ui| {
-                    if widgets::combo(
-                        ui,
-                        "container-images",
-                        &mut index,
-                        &keep,
-                        160.0,
-                        BACKUPS_LIVE,
-                    ) {
-                        c.images = if index == 1 { ImageKeep::Full } else { ImageKeep::Reference };
+                    if widgets::combo(ui, "container-images", &mut index, &keep, 160.0, true) {
+                        c.images = KEEP[index];
                     }
                 },
             );
         });
+        self.keep_container_settings(before, c);
+    }
+
+    /// Send what a card changed of the background service's container
+    /// settings, if it changed anything.
+    fn keep_container_settings(&mut self, before: ContainerSettings, after: ContainerSettings) {
+        if after != before {
+            self.data.settings.containers = after;
+            self.save_settings();
+        }
     }
 
     fn wsl_card(&mut self, ui: &mut Ui) {
@@ -348,6 +336,8 @@ impl App {
             self.found.wsl.as_ref().map(|w| w.managed.as_slice()).unwrap_or(&[]),
         );
         let mut prefs = self.sections.prefs.clone();
+        let before = self.data.settings.containers.clone();
+        let mut c = before.clone();
         let card = SettingsCard::new(Icon::SquareTerminal, words::containers::CARD_WSL)
             .marked(marked)
             .show(ui, |ui| {
@@ -359,39 +349,30 @@ impl App {
                         visibility_control(ui, &mut prefs.show_wsl);
                     },
                 );
-                let c = &mut prefs.containers;
                 switch_row(
                     ui,
                     words::containers::MANAGED,
                     Some(managed.as_str()),
-                    &mut c.wsl_skip_managed,
+                    &mut prefs.containers.wsl_skip_managed,
                     true,
                 );
-                components::settings_block(ui, |ui| {
-                    parked_note(ui, words::containers::PARKED_WSL);
-                });
+                // The two below are the background service's, like the
+                // container ones: what a scheduled export does.
+                const WHEN: [WhenRunning; 3] =
+                    [WhenRunning::WaitThenSkip, WhenRunning::ExportAnyway, WhenRunning::Skip];
                 let choices = [
-                    words::containers::IN_USE_WAIT,
-                    words::containers::IN_USE_STOP,
-                    words::containers::IN_USE_SKIP,
-                ]
-                .map(String::from);
-                let mut index = WslInUse::ALL.iter().position(|m| *m == c.wsl_in_use).unwrap_or(0);
-                components::settings_row_enabled(
+                    words::containers::in_use_wait(c.wsl_wait_minutes),
+                    words::containers::IN_USE_STOP.to_string(),
+                    words::containers::IN_USE_SKIP.to_string(),
+                ];
+                let mut index = WHEN.iter().position(|m| *m == c.wsl_when_running).unwrap_or(0);
+                components::settings_row(
                     ui,
                     words::containers::IN_USE,
                     Some(words::containers::IN_USE_BODY),
-                    BACKUPS_LIVE,
                     |ui| {
-                        if widgets::combo(
-                            ui,
-                            "wsl-in-use",
-                            &mut index,
-                            &choices,
-                            230.0,
-                            BACKUPS_LIVE,
-                        ) {
-                            c.wsl_in_use = WslInUse::ALL[index];
+                        if widgets::combo(ui, "wsl-in-use", &mut index, &choices, 230.0, true) {
+                            c.wsl_when_running = WHEN[index];
                         }
                     },
                 );
@@ -399,30 +380,27 @@ impl App {
                     ui,
                     words::containers::RESTART,
                     Some(words::containers::RESTART_BODY),
-                    &mut c.wsl_restart,
-                    BACKUPS_LIVE,
+                    &mut c.wsl_start_again,
+                    true,
                 );
             });
         if marked {
             self.revealed(&card.response);
         }
         self.sections.prefs = prefs;
+        self.keep_container_settings(before, c);
     }
 
     fn staging_card(&mut self, ui: &mut Ui) {
         let t = theme::tokens(ui.ctx());
         let staging = self.found.staging.clone();
         let refused = self.screens.settings.staging_refused;
-        let chosen = self.sections.prefs.containers.staging_dir.clone();
-        let mut delete = self.sections.prefs.containers.staging_delete;
+        let chosen = self.data.settings.containers.staging_dir.clone();
+        let mut delete = self.data.settings.containers.delete_staging_after_run;
         let mut change = false;
 
         SettingsCard::new(Icon::FolderOpen, words::containers::CARD_STAGING).show(ui, |ui| {
             components::settings_block(ui, |ui| {
-                // Nothing is exported yet, so nothing is staged: the folder
-                // is shown and cannot be changed from here.
-                parked_note(ui, words::containers::PARKED_STAGING);
-                ui.add_space(space::S);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     let button_w = widgets::galley(
@@ -470,10 +448,8 @@ impl App {
                             egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &name)
                         });
                     }
-                    change = Button::secondary(words::containers::STAGING_CHANGE)
-                        .blocked_when(!BACKUPS_LIVE, words::containers::PARKED_TOOLTIP)
-                        .show(ui)
-                        .clicked();
+                    change =
+                        Button::secondary(words::containers::STAGING_CHANGE).show(ui).clicked();
                 });
                 if let Some(why) = refused {
                     card_note(ui, why, t.danger.tint_text);
@@ -554,10 +530,13 @@ impl App {
                 words::containers::STAGING_DELETE,
                 Some(words::containers::STAGING_DELETE_BODY),
                 &mut delete,
-                BACKUPS_LIVE,
+                true,
             );
         });
-        self.sections.prefs.containers.staging_delete = delete;
+        if delete != self.data.settings.containers.delete_staging_after_run {
+            self.data.settings.containers.delete_staging_after_run = delete;
+            self.save_settings();
+        }
 
         if change {
             if let Some(folder) = rfd::FileDialog::new().pick_folder() {
@@ -579,7 +558,8 @@ impl App {
             self.screens.settings.staging_refused = Some(words::containers::STAGING_INSIDE_JOB);
         } else {
             self.screens.settings.staging_refused = None;
-            self.sections.prefs.containers.staging_dir = Some(folder);
+            self.data.settings.containers.staging_dir = Some(folder);
+            self.save_settings();
         }
     }
 

@@ -2904,9 +2904,11 @@ a control for it would do nothing:
 | The list of contexts | Live: the engines the service found, which answer, and how many containers the one in use has. Anything odd the service noticed while looking is listed under it |
 | Show the WSL section | Live |
 | Leave out distributions managed by other apps | Live: it is what splits the Distributions list |
-| Container backups — mode while copying, always stop databases, stop timeout, keep images as | **Not in use.** Drawn disabled under a line that says so: they are defaults for jobs that back containers up, which this version cannot make |
-| WSL — if a distribution is in use, start it again afterwards | **Not in use**, the same way |
-| Staging folder — the folder, `Change…`, delete after every run | **Not in use**, the same way |
+| Container backups — mode while copying, always stop databases, stop timeout, keep images as | Live, and the background service's (`settings.containers`): what a new containers job starts from. A change is sent as it is made. A stop timeout set from a terminal to a number the list does not offer is shown as it is; images can also be kept "Not at all" |
+| WSL — if a distribution is in use, start it again afterwards | Live, the same way. The wait in "Wait up to N min, then skip" is the service's `wsl_wait_minutes`, shown and not changed here |
+| Staging folder — the folder, `Change…`, delete after every run | Live, the same way. A folder inside one a job backs up is refused |
 
-One constant in `settings_integrations.rs` (`BACKUPS_LIVE`) holds the three
-parked groups; the engineer who builds the backup turns it on.
+The first five are the window's own, kept per user in `window.json`; the
+last three groups are read and written with `settings.get` and
+`settings.update`, so the command line (`superbackup config set
+containers.…`) and this page change the same thing.

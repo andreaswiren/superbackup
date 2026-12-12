@@ -966,7 +966,7 @@ pub fn gallery() -> Vec<Shot> {
             refine: None,
             setup: |app| {
                 app.show_machine(fixtures::engines());
-                app.sections.prefs.containers.staging_dir =
+                app.data.settings.containers.staging_dir =
                     Some(std::path::PathBuf::from(r"D:\superbackup-staging"));
                 app.go(Route::Settings(SettingsSection::Containers));
             },

@@ -374,22 +374,17 @@ pub mod containers {
     pub const NO_CONTEXTS: &str =
         "No Docker engine was found on this PC, so there are no contexts to choose between.";
     /// Above the settings nothing reads yet.
-    pub const PARKED_BACKUPS: &str = "Not in use yet. These are the defaults a job will start from when it backs containers up, which this version cannot do. They cannot be changed until then.";
-    pub const PARKED_WSL: &str = "Not in use yet. The two below are for backing a distribution up, which this version cannot do.";
-    pub const PARKED_STAGING: &str = "Not in use yet. Nothing is exported, so nothing is staged; the folder is chosen when exports are.";
-    pub const PARKED_TOOLTIP: &str =
-        "Not in use yet: this version does not back up containers or distributions";
-
     pub const CARD_BACKUPS: &str = "Container backups";
     pub const MODE: &str = "While a container's volumes are copied";
-    pub const MODE_BODY: &str = "The default for new jobs. Each job can choose its own.";
+    pub const MODE_BODY: &str = "What a new job starts from. Each job can choose its own.";
     pub const MODE_STOP: &str = "Stop the container — safest";
     pub const MODE_PAUSE: &str = "Pause the container";
     pub const MODE_LIVE: &str = "Copy while it runs — may be inconsistent";
     pub const DATABASES: &str = "Always stop known databases";
     pub const DATABASES_BODY: &str = "postgres, mysql, mariadb, mongo, redis and 9 more.";
     pub const TIMEOUT: &str = "Give a container this long to stop";
-    pub const TIMEOUT_BODY: &str = "After that it is left running and the run reports it.";
+    pub const TIMEOUT_BODY: &str =
+        "After that its engine kills it. A container that sets its own stop period keeps it.";
     pub fn timeout(seconds: u32) -> String {
         match seconds {
             60 => "1 minute".to_string(),
@@ -398,9 +393,10 @@ pub mod containers {
         }
     }
     pub const IMAGES: &str = "In a backup, keep images as";
-    pub const IMAGES_BODY: &str = "Images built on this PC are always kept in full.";
+    pub const IMAGES_BODY: &str = "An image no registry has is always kept in full.";
     pub const IMAGES_REFERENCE: &str = "Reference only";
     pub const IMAGES_FULL: &str = "Full copy";
+    pub const IMAGES_NONE: &str = "Not at all";
 
     pub const CARD_WSL: &str = "WSL";
     pub const SHOW_WSL: &str = "Show the WSL section";
@@ -417,7 +413,11 @@ pub mod containers {
     }
     pub const IN_USE: &str = "If a distribution is in use when a scheduled backup starts";
     pub const IN_USE_BODY: &str = "A whole-distribution backup has to stop it.";
-    pub const IN_USE_WAIT: &str = "Wait up to 30 min, then skip";
+    /// The wait is the background service's number; the page shows it and
+    /// does not change it (`superbackup config set containers.wsl_wait_minutes`).
+    pub fn in_use_wait(minutes: u32) -> String {
+        format!("Wait up to {minutes} min, then skip")
+    }
     pub const IN_USE_STOP: &str = "Stop it anyway";
     pub const IN_USE_SKIP: &str = "Skip this run";
     pub const RESTART: &str = "Start it again afterwards";
@@ -425,8 +425,8 @@ pub mod containers {
 
     pub const CARD_STAGING: &str = "Staging folder";
     pub const STAGING_CHANGE: &str = "Change…";
-    pub const STAGING_DEFAULT: &str = "The default folder, in this account's cache";
-    pub const STAGING_BODY: &str = "Whole-distribution exports and full image copies are written here first, backed up, then deleted. It needs room for the largest one.";
+    pub const STAGING_DEFAULT: &str = "The default, in superbackup's data folder";
+    pub const STAGING_BODY: &str = "Volume copies, full image copies and whole-distribution exports are written here first, unencrypted, then backed up. It needs room for the largest run.";
     pub const STAGING_INSIDE_JOB: &str =
         "That folder is inside a folder a job backs up. Choose one that no job copies.";
     pub fn staging_largest(size: &str, name: &str) -> String {
@@ -440,7 +440,7 @@ pub mod containers {
     }
     pub const STAGING_DELETE: &str = "Delete staging files after every run";
     pub const STAGING_DELETE_BODY: &str =
-        "Off keeps the last export, which makes the next run faster to compare.";
+        "Off keeps the last run's files, unencrypted, until the same job runs again.";
 }
 
 /// Settings › Terminal (`SPEC.md` §8.12).

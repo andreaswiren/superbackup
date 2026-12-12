@@ -338,14 +338,16 @@ Nothing yet.
 - **The Containers and WSL groups have no Snapshots row.** The window has no
   page yet that lists what a containers or WSL job has stored, so the row
   could only ever open an empty one. `superbackup snapshots` lists them.
-- **Settings → Containers & WSL says what is in use.** Showing the two
-  groups, following `docker context`, choosing a context and leaving out
-  managed distributions work, and the context list is the engines actually
-  found. The settings for *backing up* containers and distributions — how a
-  container is held still, the stop timeout, how images are kept, what to do
-  with a distribution in use, the staging folder — are shown and cannot be
-  changed in the window yet. The background service has them and a backup
-  uses them; `superbackup config set containers.…` changes them.
+- **Settings → Containers & WSL changes what a backup uses.** How a
+  container is held still while it is copied, whether known databases are
+  always stopped, the stop timeout, how images are kept, what a scheduled
+  export does with a distribution in use, whether it is started again, the
+  staging folder and whether it is emptied after a run: these are the
+  background service's settings, the same ones `superbackup config set
+  containers.…` changes, and a change on the page is sent as it is made.
+  Showing the two groups, following `docker context`, choosing a context and
+  leaving out managed distributions are the window's own, and the context
+  list is the engines actually found.
 
 ### Fixed
 

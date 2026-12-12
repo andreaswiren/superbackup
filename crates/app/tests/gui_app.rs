@@ -4862,21 +4862,70 @@ mod containers_and_wsl {
         }
     }
 
+    /// The backup settings on Settings › Containers & WSL are the background
+    /// service's own: the page shows what it holds, whatever that is, and a
+    /// change goes to it. It once kept a copy in the window that nothing read.
     #[test]
-    fn the_backup_settings_are_shown_as_not_in_use_and_cannot_be_changed() {
-        let (mut app, ctx, _handler) = seeded_app();
+    fn the_backup_settings_are_the_services_and_a_change_goes_to_it() {
+        let script = Scripted::new();
+        let (mut app, ctx) = window(script.clone());
         app.show_machine(fixtures::engines());
         app.go(Route::Settings(SettingsSection::Containers));
-        let text = painted(&mut app, &ctx);
-        assert!(says(&text, words::containers::PARKED_BACKUPS), "{text:?}");
-        assert!(says(&text, words::containers::PARKED_STAGING), "{text:?}");
+        // Let what the window asks for at opening arrive first: the
+        // service's settings are among it, and would replace these.
+        pass(&mut app, &ctx, Duration::from_millis(300));
+        // Numbers the page does not offer, as a terminal can set them.
+        app.data.settings.containers.stop_timeout_secs = 45;
+        app.data.settings.containers.wsl_wait_minutes = 20;
+        // Tall enough that no card of the page has rows below the fold.
+        let tall = |app: &mut App| {
+            let size = egui::vec2(1280.0, 2400.0);
+            frame(app, &ctx, size);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| app.frame(ctx));
+            let mut text = Vec::new();
+            for clipped in &output.shapes {
+                collect(&clipped.shape, &mut text);
+            }
+            text
+        };
+        let text = tall(&mut app);
+        assert!(says(&text, &words::containers::timeout(45)), "what is set is shown: {text:?}");
         if gui::sections::WSL_PLATFORM {
-            assert!(says(&text, words::containers::PARKED_WSL), "{text:?}");
+            assert!(says(&text, &words::containers::in_use_wait(20)), "{text:?}");
         }
+        assert!(!text.iter().any(|t| t.contains("Not in use yet")), "{text:?}");
         // The engines listed are the ones that were found.
         for context in ["default", "desktop-linux", "podman"] {
             assert!(text.iter().any(|t| t == context), "{context}: {text:?}");
         }
+        assert_eq!(script.count("settings.update"), 0, "looking at the page changes nothing");
+
+        // A staging folder a job backs up is refused, and nothing is sent.
+        let inside = app.data.jobs.iter().find_map(|j| j.sources.first()).expect("a job");
+        let inside = inside.path.join("staging");
+        app.choose_staging_folder(inside);
+        assert!(app.screens.settings.staging_refused.is_some());
+        pass(&mut app, &ctx, Duration::from_millis(200));
+        assert_eq!(script.count("settings.update"), 0);
+
+        // One that no job copies is kept by the service, with everything
+        // else it holds left as it was.
+        let folder = std::env::temp_dir().join("sb-staging-not-made");
+        app.choose_staging_folder(folder.clone());
+        let asked = script.clone();
+        until(&mut app, &ctx, "the change reached the service", move |_| {
+            asked.count("settings.update") > 0
+        });
+        let sent = script.sent("settings.update");
+        let [Request::SettingsUpdate { settings }] = sent.as_slice() else {
+            panic!("one update: {sent:?}")
+        };
+        assert_eq!(settings.containers.staging_dir.as_ref(), Some(&folder));
+        assert_eq!(settings.containers.stop_timeout_secs, 45);
     }
 
     #[test]

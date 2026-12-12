@@ -189,53 +189,15 @@ impl Visibility {
     }
 }
 
-/// What happens to a container while its volumes are copied.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Consistency {
-    /// Stop it. The safe one, and the default.
-    #[default]
-    Stop,
-    Pause,
-    /// Copy while it runs: may be inconsistent.
-    Live,
-}
-
-impl Consistency {
-    pub const ALL: [Consistency; 3] = [Consistency::Stop, Consistency::Pause, Consistency::Live];
-}
-
-/// How an image is kept in a backup.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ImageKeep {
-    #[default]
-    Reference,
-    Full,
-}
-
-/// What a scheduled whole-distribution backup does when the distribution is
-/// in use.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum WslInUse {
-    #[default]
-    WaitThenSkip,
-    StopAnyway,
-    Skip,
-}
-
-impl WslInUse {
-    pub const ALL: [WslInUse; 3] = [WslInUse::WaitThenSkip, WslInUse::StopAnyway, WslInUse::Skip];
-}
-
 /// The seconds a container is given to stop: the four the page offers.
 pub const STOP_TIMEOUTS: [u32; 4] = [10, 30, 60, 300];
 
-/// The defaults of Settings › Containers & WSL.
+/// What the window itself remembers of Settings › Containers & WSL: which
+/// engine it shows and what it lists.
 ///
-/// They are the user's choices about jobs that do not exist yet, kept with
-/// the window's other choices until the daemon has somewhere to hold them.
+/// How a container or a distribution is backed up is not here. Those are
+/// the background service's settings (`Settings::containers`), because a run
+/// reads them whether or not a window is open.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ContainerPrefs {
@@ -243,32 +205,12 @@ pub struct ContainerPrefs {
     pub follow_context: bool,
     /// The context to use when not following.
     pub context: Option<String>,
-    pub consistency: Consistency,
-    pub stop_databases: bool,
-    pub stop_timeout_seconds: u32,
-    pub images: ImageKeep,
     pub wsl_skip_managed: bool,
-    pub wsl_in_use: WslInUse,
-    pub wsl_restart: bool,
-    pub staging_dir: Option<PathBuf>,
-    pub staging_delete: bool,
 }
 
 impl Default for ContainerPrefs {
     fn default() -> ContainerPrefs {
-        ContainerPrefs {
-            follow_context: true,
-            context: None,
-            consistency: Consistency::Stop,
-            stop_databases: true,
-            stop_timeout_seconds: 30,
-            images: ImageKeep::Reference,
-            wsl_skip_managed: true,
-            wsl_in_use: WslInUse::WaitThenSkip,
-            wsl_restart: true,
-            staging_dir: None,
-            staging_delete: true,
-        }
+        ContainerPrefs { follow_context: true, context: None, wsl_skip_managed: true }
     }
 }
 
@@ -306,9 +248,6 @@ impl Prefs {
         let known: Vec<&str> = Group::ALL.iter().map(|g| g.key()).collect();
         self.folded.retain(|k| known.contains(&k.as_str()));
         self.folded.dedup();
-        if !STOP_TIMEOUTS.contains(&self.containers.stop_timeout_seconds) {
-            self.containers.stop_timeout_seconds = 30;
-        }
         if self.containers.context.as_ref().is_some_and(|c| c.len() > 200 || c.contains('\0')) {
             self.containers.context = None;
         }
@@ -817,8 +756,8 @@ mod tests {
         prefs.set_folded(Group::Developer, true);
         prefs.sidebar_collapsed = Some(true);
         prefs.show_wsl = Visibility::Never;
-        prefs.containers.consistency = Consistency::Pause;
-        prefs.containers.stop_timeout_seconds = 300;
+        prefs.containers.follow_context = false;
+        prefs.containers.context = Some("podman".to_string());
         save(&dir.0, &prefs).expect("saved");
         assert_eq!(load(&dir.0), prefs);
     }
@@ -829,15 +768,17 @@ mod tests {
         assert_eq!(load(&dir.0), Prefs::default());
         std::fs::write(dir.0.join(FILE_NAME), b"{ not json").expect("written");
         assert_eq!(load(&dir.0), Prefs::default());
-        // Unknown groups and impossible numbers are dropped, not obeyed.
+        // Unknown groups are dropped, not obeyed. So is what an earlier
+        // build kept here and the background service keeps now: the file
+        // still loads, and the old keys are not read.
         std::fs::write(
             dir.0.join(FILE_NAME),
-            br#"{"folded":["developer","nonsense"],"containers":{"stop_timeout_seconds":7}}"#,
+            br#"{"folded":["developer","nonsense"],"containers":{"stop_timeout_seconds":7,"consistency":"pause","follow_context":false}}"#,
         )
         .expect("written");
         let loaded = load(&dir.0);
         assert_eq!(loaded.folded, ["developer"]);
-        assert_eq!(loaded.containers.stop_timeout_seconds, 30);
+        assert!(!loaded.containers.follow_context);
     }
 
     /// A store with no home is what tests and the gallery get: it must never
