@@ -1663,7 +1663,14 @@ impl Host for FakeHost {
                 if let Some(at) =
                     m.registered.iter().position(|r| r.name.eq_ignore_ascii_case(&name))
                 {
-                    disk = m.registered.remove(at).disk_path();
+                    // Not `disk_path()`: that joins with a backslash, as the
+                    // Windows path it is, and on any other system names a
+                    // file that is not the one in the folder.
+                    let gone = m.registered.remove(at);
+                    disk = gone.base_path.as_deref().map(|base| {
+                        std::path::Path::new(base)
+                            .join(gone.vhd_file_name.as_deref().unwrap_or("ext4.vhdx"))
+                    });
                 }
                 if let Some((_, listing)) = m.wsl_list.as_mut() {
                     let kept: Vec<&str> = listing
