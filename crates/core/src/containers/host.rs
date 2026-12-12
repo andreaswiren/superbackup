@@ -93,6 +93,43 @@ pub trait Host: Send + Sync + std::fmt::Debug + 'static {
     /// printed. Must refuse anything that is not [`Effect::ReadOnly`].
     fn run_wsl<'a>(&'a self, command: &'a WslCommand) -> Pending<'a, std::io::Result<WslOutput>>;
 
+    /// Export a distribution, which **stops it**: every terminal, server and
+    /// editor session in it ends.
+    ///
+    /// Its own entry point, apart from [`Host::run_wsl`], so that nothing
+    /// which only means to look can arrive here by accident, and so that the
+    /// one place an export is started can be found by name. Implementations
+    /// refuse any command that is not an export. Dropping the returned future
+    /// stops the export.
+    ///
+    /// The default refuses: a host that was not written to export does not.
+    fn export_distro<'a>(
+        &'a self,
+        _command: &'a WslCommand,
+    ) -> Pending<'a, std::io::Result<WslOutput>> {
+        Box::pin(async {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "this host cannot export a distribution",
+            ))
+        })
+    }
+
+    /// Start a distribution that a backup stopped, by running nothing in it.
+    ///
+    /// Implementations refuse any command that is not [`wsl::start`]'s.
+    fn start_distro<'a>(
+        &'a self,
+        _command: &'a WslCommand,
+    ) -> Pending<'a, std::io::Result<WslOutput>> {
+        Box::pin(async {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "this host cannot start a distribution",
+            ))
+        })
+    }
+
     /// The distributions registered for this account.
     fn registered_distros(&self) -> Vec<RegisteredDistro>;
 
@@ -188,6 +225,20 @@ impl Host for SystemHost {
         Box::pin(run_read_only(command))
     }
 
+    fn export_distro<'a>(
+        &'a self,
+        command: &'a WslCommand,
+    ) -> Pending<'a, std::io::Result<WslOutput>> {
+        Box::pin(run_export(command))
+    }
+
+    fn start_distro<'a>(
+        &'a self,
+        command: &'a WslCommand,
+    ) -> Pending<'a, std::io::Result<WslOutput>> {
+        Box::pin(run_start(command))
+    }
+
     fn registered_distros(&self) -> Vec<RegisteredDistro> {
         wsl::registered()
     }
@@ -260,8 +311,113 @@ fn wsl_program(program: &str) -> PathBuf {
 ///
 /// No window, no standard input, nothing inherited but the environment, and
 /// killed if it has not answered in [`WSL_READ_TIMEOUT`].
+/// How long a distribution is given to boot when it is started again.
+pub const WSL_START_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Whether [`run_read_only`] will run this: it says it changes nothing,
+/// **and** its verb is one of the three that list things. A command is
+/// judged by what is on its command line, not only by what it claims.
+pub fn is_read_only(command: &WslCommand) -> bool {
+    command.effect == Effect::ReadOnly
+        && matches!(
+            command.args.first().and_then(|a| a.to_str()),
+            Some("--list" | "--version" | "--status")
+        )
+}
+
+/// Whether [`run_export`] will run this: an export, by its declared effect
+/// and by its verb, with a distribution and a destination.
+pub fn is_export(command: &WslCommand) -> bool {
+    command.effect == Effect::StopsDistribution
+        && command.args.first().and_then(|a| a.to_str()) == Some("--export")
+        && command.args.len() >= 3
+}
+
+/// Whether [`run_start`] will run this: exactly what [`wsl::start`] builds,
+/// `--distribution <name> --exec true`, and no other program.
+pub fn is_start(command: &WslCommand) -> bool {
+    let args: Vec<Option<&str>> = command.args.iter().map(|a| a.to_str()).collect();
+    command.effect == Effect::RunsInside
+        && matches!(
+            args.as_slice(),
+            [Some("--distribution"), Some(_), Some("--exec"), Some("true")]
+        )
+}
+
+fn refuse(what: &str, command: &WslCommand) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!("refusing to run a wsl.exe command that is not {what} ({:?})", command.effect),
+    )
+}
+
+/// Run `wsl.exe --export`, and nothing else.
+///
+/// **This stops the distribution.** It is the only function in the
+/// application that does, it is reached only through
+/// [`Host::export_distro`], and it checks twice that what it was handed is an
+/// export: by the effect the builder declared, and by the verb actually on
+/// the command line. A `--terminate`, `--unregister` or `--shutdown` carries
+/// a different verb and is refused whatever effect it claims.
+///
+/// No time limit: a large distribution takes as long as its disk does. The
+/// caller stops it by dropping the future, which ends the process.
+pub async fn run_export(command: &WslCommand) -> std::io::Result<WslOutput> {
+    if !is_export(command) {
+        return Err(refuse("an export", command));
+    }
+    if !cfg!(windows) {
+        return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "WSL is part of Windows"));
+    }
+    let status = wsl_process(command).stdout(std::process::Stdio::null()).status().await?;
+    Ok(WslOutput { success: status.success(), stdout: Vec::new() })
+}
+
+/// Run the command [`wsl::start`] builds, and nothing else.
+///
+/// It boots the named distribution by executing `true` in it. Nothing is
+/// passed to a shell, and the only thing taken from outside is the name,
+/// which [`wsl::DistroName`] has already vetted.
+pub async fn run_start(command: &WslCommand) -> std::io::Result<WslOutput> {
+    if !is_start(command) {
+        return Err(refuse("a plain start", command));
+    }
+    if !cfg!(windows) {
+        return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "WSL is part of Windows"));
+    }
+    let status = tokio::time::timeout(
+        WSL_START_TIMEOUT,
+        wsl_process(command).stdout(std::process::Stdio::null()).status(),
+    )
+    .await
+    .map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("wsl.exe did not answer within {} seconds", WSL_START_TIMEOUT.as_secs()),
+        )
+    })??;
+    Ok(WslOutput { success: status.success(), stdout: Vec::new() })
+}
+
+/// A `wsl.exe` process for `command`, with no window and no input.
+fn wsl_process(command: &WslCommand) -> tokio::process::Command {
+    let mut process = tokio::process::Command::new(wsl_program(command.program));
+    process
+        .args(&command.args)
+        .envs(command.env.iter().copied())
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        process.creation_flags(CREATE_NO_WINDOW);
+    }
+    process
+}
+
 pub async fn run_read_only(command: &WslCommand) -> std::io::Result<WslOutput> {
-    if command.effect != Effect::ReadOnly {
+    if !is_read_only(command) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!(

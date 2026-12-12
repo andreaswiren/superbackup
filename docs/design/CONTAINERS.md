@@ -1307,7 +1307,9 @@ tier as starting a job, not the read-only tier.
    `wsl.list`, the events subscription, doctor checks, the two list screens,
    and start/stop/restart/logs. "Open terminal" once the terminal panel has
    its open-with-argv entry point. Nothing here can lose data.
-3. **Backup.** `model.rs` additions, the `ContentProvider` for containers,
+3. **Backup.** *Built, with whole-distribution WSL export brought forward
+   from 5 — see [8.10](#810-milestone-3-as-built).* `model.rs` additions, the
+   `ContentProvider` for containers,
    the journal recovery call at daemon start, stable source identity and
    splitter policy in the kopia driver, `containers.backup_plan`, the
    mirror-destination refusal, PRIVACY/THREAT_MODEL updates, SBOM.
@@ -1482,6 +1484,179 @@ transitive. This milestone added no dependency, so the SBOM is unchanged.
   entries of 8.6 are not written yet: nothing is backed up, so there is
   nothing at a destination. PRIVACY.md says so in as many words and must be
   changed when that stops being true.
+
+All five are answered in [8.10](#810-milestone-3-as-built).
+
+### 8.10 Milestone 3 as built
+
+Backing up, without restoring. Containers jobs, and — brought forward from
+milestone 5 — whole-distribution WSL export, because the journal, the staging
+path and the refusal rules are the same work.
+
+**How it was tested, so that nothing below is read as more than it is.**
+Everything ran on Windows against the pretend engine
+(`crates/core/tests/containers_support/`), the `Host` seam's pretend machine
+and the scripted stand-in for kopia. **No real `wsl --export` has been run by
+this code or by its tests; no test starts a `wsl.exe` process.** No real
+kopia repository was written through a containers job: the machine this was
+built on has no kopia on `PATH`, so the numbers in 4.2 remain the only
+measurement, and they were made with kopia directly. Nothing here was run on
+Linux or macOS.
+
+One test meets a real engine, and is `#[ignore]`d
+(`crates/core/tests/containers_backup_real.rs`). On Kiri 27.5.1 it created a
+volume and a container named `sbtest-…` from the local `alpine` image, ran
+the executor over them — stop, a never-started helper with the volume
+mounted read-only, the archive, removal of the helper, start — and found the
+file the container had written in `volumes/<key>.tar`, the container's
+environment in `inspect.json` and nowhere else, the container up again with
+a later start time, the journal empty and no helper left. It took four
+seconds. The state of the 29 other containers, volumes and images on the
+engine was recorded before and after and was identical. The helper was made
+from `alpine`, so the one thing that run did **not** exercise is building
+`superbackup/helper:1`.
+
+#### Where it lives
+
+| What | Where |
+|---|---|
+| The executor for containers: survey, plan, refuse, record, images, quiesce, volumes, resume, manifest | `crates/core/src/containers/backup.rs` |
+| The executor for a distribution | `crates/core/src/containers/wsl_backup.rs` |
+| Recovery (`recover`, `recover_except`) | `crates/core/src/containers/backup.rs` |
+| The export and start entry points, and the predicates that guard all three | `crates/core/src/containers/host.rs` |
+| The daemon side: staging path, events, plans, recovery at start, the doctor check | `crates/app/src/daemon/container_backup.rs` |
+| The runner's "prepare a payload that interrupts things" | `crates/core/src/engine/{protected,runner}.rs` |
+| Tests | `crates/core/tests/{containers_backup,containers_wsl_backup,config_containers,engine_staged}.rs`, `crates/app/tests/daemon_container_backup.rs` |
+
+#### Departures from the design, and why
+
+1. **The model (8.1).** As drawn, except: a selector is `all`,
+   `container`, `compose_project` or `compose_service { project, service }` —
+   there is no `label` selector, because nothing in the UX design offers one
+   and a label match is the easiest way to select a container nobody meant;
+   `WslSource` gained `wait_minutes` and `start_again`, and `WhenRunning` a
+   third value, `wait_then_skip`, which is the default (6.3 describes the
+   wait; 8.1 forgot it); `WslMode` has one value. **The schema version did
+   not change** (it is 2). The repository's rule, written at
+   `CONFIG_SCHEMA_VERSION`, is that a new enum value makes an older build
+   refuse the document, which is the behaviour wanted, and that a version
+   bump would lock an older build out of *every* configuration. A
+   configuration with no such job is byte-for-byte what it was.
+2. **Stable source identity (8.2): the staging path, not `--override-source`.**
+   A job stages at `<staging>/containers-<job id>` or `<staging>/wsl-<job
+   id>`, the same on every run. `--override-source` would have changed how
+   the keys and vault jobs are identified in repositories that already hold
+   them. Their sources still move every run; that is a few kilobytes and was
+   left alone.
+3. **A shared volume does not refuse the job (3.3).** The design says to
+   offer two choices. A job cannot ask a question at two in the morning, so
+   the rule is the conservative one, always: a container the job does not
+   select is never stopped or paused; the volume is copied as it is, recorded
+   as `live` in the manifest, and the run carries a warning naming the
+   container that was left running. Selecting that container too is how to
+   get a consistent copy, and the warning says so.
+4. **What fails the run and what does not.** An image that cannot be saved
+   fails the run *before anything is stopped*. A volume that cannot be read
+   is left out, with a warning, and the rest of the backup is made: the
+   containers are already stopped at that point and the other volumes are
+   worth having. A container that will not start again is an error on the
+   run and stays in the journal.
+5. **Too little room is a refusal before the first stop**, with both numbers
+   in the message. 4.4 says to check; it is the first thing checked after the
+   plan.
+6. **`dry_run` is refused** for both kinds with a pointer to the plan
+   request. The runner's rehearsal prepares the payload, and preparing this
+   payload is the stop.
+7. **A `before` hook runs before the payload is prepared** for these jobs,
+   not after as for keys and vault: a hook that drains a queue has to run
+   while the container is still up.
+8. **`when_running` applies to runs nobody is watching.** A run started from
+   the tray, the window or the command line exports, whatever the job says
+   about a running distribution: the person asking has just been told what
+   it does. A schedule, a catch-up after sleep, a retry and an on-change
+   trigger are unattended.
+9. **There is no `Interrupted` run status.** A run that a crash cut short is
+   recorded as `failed`, with a message that says what happened and what
+   became of what it had stopped, and a `job.interrupted` event. A new
+   status would have reached every match on `RunStatus`, including the
+   window's, which two other pieces of work were changing at the time.
+10. **Recovery is not only "at daemon start".** It runs at start before the
+    scheduler; then — because at login the daemon is usually up before Docker
+    Desktop is — every minute for up to an hour while something is still
+    owed; before every containers or WSL backup; and on `doctor --fix`.
+    Entries belonging to a run that is in progress *now* are never touched
+    (`recover_except` with the set of live run ids).
+11. **One containers backup stops things at a time.** Not in the design. Two
+    jobs over the same engine would otherwise interleave their stops and
+    starts. WSL jobs do not take the lock: one may sit in a thirty-minute
+    wait.
+12. **The helper image is built, never pulled.** `superbackup/helper:1` is
+    imported from an empty archive (`POST /images/create?fromSrc=-`), before
+    anything is stopped. It is left on the engine: there is no image removal.
+13. **Doctor (8.5)** gained the journal check (`containers.journal`, with a
+    fix). It did **not** gain "kopia: `policy set --splitter` available": a
+    run whose policy cannot be set says so as a warning on that run and
+    carries on with kopia's defaults.
+14. **Events (8.4).** As designed, plus the two the brief for this milestone
+    required: `containers.stopped_for_backup` / `containers.paused_for_backup`
+    and `wsl.stopped_for_backup`, carrying `by: "backup"` and naming the job
+    in the message, so a stop made by a backup cannot be read as one a person
+    made (`containers.stopped`). `wsl.resumed` and `wsl.left_stopped` mirror
+    the container pair. `job.phase` carries `phase` as one of `preflight`,
+    `record`, `images`, `quiesce`, `volumes`, `resume`, `manifest`, `export`.
+15. **Sizes in sentences are binary** (`48.0 MB` is 48 × 1024²), like every
+    other sentence the daemon writes; the command line's tables are decimal.
+    Both existed before this milestone; a plan now shows them side by side.
+
+#### Requests
+
+`PROTOCOL_VERSION` is unchanged: both are additions.
+
+| Request | Params | Reply |
+|---|---|---|
+| `containers.backup_plan` | exactly one of `job` (id or unique name prefix) and `source` (a `ContainerSource`) | `{ engine, engine_label, steps: [{ kind, target, text }], containers: [{ name, id, action: stop\|pause\|none, order?, stop_timeout_secs? }], volumes: [{ name, bytes?, consistency, used_by }], images: [{ reference, archived, bytes? }], staging_bytes, staging_free_bytes?, staging_dir, unknown_sizes, repository_bytes_estimate, downtime_low_secs, downtime_high_secs, warnings, notes, refusal? }` |
+| `wsl.backup_plan` | exactly one of `job` and `source` (a `WslSource`) | `{ distro, state, would_stop, starts_again, when_running, wait_minutes, scheduled, by_hand, disk_bytes?, staging_bytes?, staging_free_bytes?, staging_dir, downtime_low_secs?, downtime_high_secs?, warnings, refusal? }` |
+
+The design's `downtime_estimate_secs` became a range, as 8.7 asks. For
+containers: low is the time already known to be needed plus the volume bytes
+at 150 MiB/s; high is every container using its whole stop timeout plus the
+bytes at 100 MiB/s. For WSL it is the disk's size at 150 and at 60 MiB/s,
+**and those two speeds are guesses**: no export has been timed.
+`repository_bytes_estimate` is the staged bytes, an upper bound for a first
+run.
+
+Jobs are created and changed with the existing `job.create` / `job.update`;
+settings with the existing `settings.get` / `settings.update`
+(`settings.containers`: `consistency`, `always_stop_databases`,
+`stop_timeout_secs`, `images`, `wsl_when_running`, `wsl_wait_minutes`,
+`wsl_start_again`, `staging_dir`, `delete_staging_after_run`).
+
+#### What restore needs to know
+
+- A containers snapshot is the folder of 4.3: `manifest.json`, `RESTORE.txt`,
+  `containers/<key>/inspect.json`, `volumes/<key>.tar`, `images/<key>.tar`,
+  `networks/<key>.json`, `compose/<key>/…`. `<key>` is
+  `manifest::part_key(name)`: the readable part of the name and eight hex
+  digits, never the bare name. Read names from `manifest.json`, not from the
+  file names.
+- A WSL snapshot is `manifest.json`, `RESTORE.txt` and `distros/<key>.tar`,
+  the file `wsl --export` wrote.
+- Snapshots are tagged `superbackup-kind:containers` or `superbackup-kind:wsl`
+  beside the job and run tags every snapshot has; the description is
+  `superbackup: <job> (<manifest summary>)`.
+- A volume the manifest lists was copied; one that could not be read is
+  absent from it, not present and empty. Each carries the consistency it was
+  copied with.
+- `manifest.json` holds the label values of volumes and networks, and
+  `inspect.json` every environment value. Neither may be shown, logged or
+  returned over IPC by restore either.
+- The tar files were written as the engine sent them and have never been
+  opened. Restore is the first code to open them: entry names are hostile.
+- `Host::export_distro` and `Host::start_distro` exist. `--import` and
+  `--unregister` need entry points of their own, each with a predicate like
+  `host::is_export`; do not widen an existing one.
+- The journal has a `distro` entry kind. A restore that stops anything goes
+  through the same journal.
 
 ---
 
@@ -1676,7 +1851,15 @@ Collected, so none of it is mistaken for fact.
     read from source and help text, never executed. In particular export
     speed, export size, stdout with `--format vhd`, deduplication of real
     exports from day to day, and whether a distribution can be started while
-    it is being exported.
+    it is being exported. **This is still true now that the export path is
+    built (8.10):** the code that runs `wsl --export NAME FILE` and
+    `wsl --distribution NAME --exec true` has only ever been given a pretend
+    machine. Unverified on a real one, specifically: that the export's exit
+    status is zero on success and not otherwise; what a killed export leaves
+    in the file and whether the distribution is left stopped; that `--exec
+    true` boots a stopped distribution and returns; how long any of it
+    takes; and that `wsl --list` shows the distribution as stopped once the
+    export begins, which is what the "wait for it to stop" option reads.
 11. `tar` from inside a distribution as a whole-system backup: not run.
 12. The inbox (pre-Store) `wsl.exe`: its listing format, name rules and flags.
 13. The forced stop before export on WSL older than 2.6.2 (hard stop assumed).
@@ -1694,6 +1877,31 @@ Collected, so none of it is mistaken for fact.
     delete a volume a stopped container refers to (assumed by the restore
     planner, which blocks instead of trying); and the anonymous volume a
     `VOLUME`-declaring image gives a never-started helper.
+16. From building the backup (8.10): the executor on any real engine but
+    Kiri, and on Kiri anything but the one path the ignored test takes — one
+    container stopped, one small volume read through a helper, started
+    again. Still answered only by the pretend engine: pause and unpause;
+    several containers stopped in order; `GET /images/get` for an image of
+    real size, read to disk with a stall timeout; a volume of real size; a
+    cancel, a timeout or a crash in the middle; that a paused container's
+    volume reads through a helper while it is paused; and the
+    `POST /images/create?fromSrc=-` import through the Rust client (item 15).
+17. A containers or WSL job through a real kopia: that `policy set <path>
+    --splitter=DYNAMIC-128K-BUZHASH --compression=none` is accepted for the
+    staging path by the kopia version superbackup installs, and what a second
+    run of an unchanged job adds to a repository. The stand-in for kopia
+    records that the command was issued, before the snapshot, for the right
+    path; it cannot say what kopia does with it. 4.2's figures were measured
+    with kopia directly on volume archives, not through a job.
+18. The two download speeds behind a WSL plan's downtime range (60 and
+    150 MiB/s), and the two behind a containers plan's (100 and 150 MiB/s):
+    chosen, not measured.
+19. Recovery when the engine comes up late: the one-minute retry was tested
+    by calling the recovery pass again after the pretend engine appeared, not
+    by waiting on the timer.
+20. Anything in 8.10 on Linux or macOS. It was written to be portable — WSL
+    is behind `cfg(windows)` and the `Host` seam, paths are built with
+    `Path`, no test runs a shell — and was run on Windows only.
 
 ## 11. Evidence log
 

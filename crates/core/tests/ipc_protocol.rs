@@ -53,6 +53,8 @@ use uuid::Uuid;
 fn job() -> Job {
     Job {
         content: superbackup_core::model::JobContent::Files,
+        containers: None,
+        wsl: None,
         id: Uuid::nil(),
         name: "documents".into(),
         project_id: None,
@@ -361,6 +363,14 @@ fn sample_requests() -> Vec<Request> {
             timestamps: Some(true),
         },
         Request::ContainersTerminal { engine: None, id: MOCK_CONTAINER.into() },
+        Request::ContainersBackupPlan { job: Some("shop".into()), source: None },
+        Request::WslBackupPlan {
+            job: None,
+            source: Some(Box::new(superbackup_core::model::WslSource::with_defaults(
+                "Ubuntu",
+                &superbackup_core::model::ContainerSettings::default(),
+            ))),
+        },
         Request::WslList {},
         Request::WslTerminal { name: "Ubuntu".into(), user: Some("me".into()) },
         // transport-answered

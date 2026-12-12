@@ -180,9 +180,14 @@ fails. Everything written to a log passes through credential redaction first.
 
 superbackup can list the Docker containers and WSL distributions on this
 machine, show the end of a container's log, and start, stop and restart a
-container. All of it is local. Nothing described in this section leaves the
-machine, and **nothing from a container or a distribution is backed up in
-this release**, so none of it is at any destination either.
+container. All of that is local and none of it leaves the machine.
+
+It can also **back them up**, when you make a job that says so: chosen
+containers with their named volumes and, if you ask, their images; or one WSL
+distribution, whole. What such a backup holds, where it goes and what it does
+to what is running is under [What a container or WSL backup
+holds](#what-a-container-or-wsl-backup-holds) below. Without such a job,
+nothing from a container or a distribution is at any destination.
 
 ### What is looked at, and when
 
@@ -190,7 +195,10 @@ this release**, so none of it is at any destination either.
 |---|---|---|
 | `DOCKER_HOST`, `DOCKER_CONTEXT`, `DOCKER_CONFIG`, and Docker's configuration folder (`config.json` and the contexts beside it) | When something asks about containers, and by `doctor` | Read, the way the `docker` command reads them, to find where engines are. Never written |
 | A Docker engine's named pipe or socket | The same; and held open for as long as a window showing containers is, so that the list stays current | Local IPC with the engine. An engine on another machine is refused: only a named pipe, a Unix socket, or `tcp://` on the loopback interface is spoken to, and a context that needs TLS keys is refused rather than used |
-| `wsl.exe --list --verbose` and `wsl.exe --version` | When WSL is listed, and by `doctor` | Run as child processes, with no window. No other `wsl.exe` command is run in this release: the function that runs them refuses any command not marked read-only before a process is started |
+| `wsl.exe --list --verbose` and `wsl.exe --version` | When WSL is listed, by `doctor`, and when a WSL backup is planned or run | Run as child processes, with no window. The function that runs them refuses any command that is not one of these before a process is started |
+| `wsl.exe --export DISTRO FILE` | Only by a run of a WSL job | **Stops the distribution and everything running in it**, and writes its whole filesystem to a file in the staging folder. It has its own entry point, which runs an export and nothing else |
+| `wsl.exe --distribution DISTRO --exec true` | After an export, when the distribution was running before it and the job says to start it again; and when a run that died during an export is cleaned up after | Boots the distribution. It runs `true` in it and nothing else: what was running inside before is not brought back |
+| A container's stop, pause, start and unpause; a volume's contents; an image | Only by a run of a containers job, for what the job selects | See below |
 | The registry under `HKCU\Software\Microsoft\Windows\CurrentVersion\Lxss`, and the size of each distribution's disk file | When WSL is listed | Read. Nothing is written, and no distribution is started by being looked at |
 | `PATH`, for a `docker` command | With the above | Looked up. Not run |
 
@@ -222,13 +230,72 @@ the list is short enough to state in full:
   the credential redaction pass. superbackup writes none of it to a file:
   not to its own log, not to the activity log.
 
+### What a container or WSL backup holds
+
+A containers job copies, for each container it selects:
+
+- **The container as the engine describes it** (`docker inspect`), whole.
+  That includes **the value of every environment variable and every label**,
+  which is where a container's passwords usually are. This is the one place
+  superbackup keeps them, and it is deliberate: a container cannot be made
+  again without them.
+- **Its named volumes**, each as one archive, unless the job says "without
+  volumes". Folders of yours that a container mounts are *not* copied: they
+  are named in the backup, and backing them up is a folder job's work.
+- **Its image**, if the job says to keep images whole; otherwise the image's
+  name and digest. An image no registry has is kept whole either way.
+- **Its Compose files**, where the project says they are and they can be
+  read, with the environment files the project records having been started
+  with.
+
+A WSL job copies **one distribution's entire filesystem**: everything
+installed in it and every user's files, including whatever keys and
+credentials are kept there.
+
+Where it goes, and what protects it:
+
+| Where | What is there | Protected by |
+|---|---|---|
+| The staging folder — `staging/` in the data directory, or the folder set under Settings › Containers & WSL | Everything above, **unencrypted**, from the moment it is copied until the run ends | Filesystem permissions. Deleted at the end of every run, whether it succeeded or not, unless "delete staged files after each run" is switched off. A run that is killed outright leaves it behind; the next run of the same job clears it before it starts |
+| The destination | The same, inside a Kopia repository | The repository's encryption. **A destination that is a plain folder copy is refused for these jobs**, when the job is saved and again when it runs, because nothing written to one is encrypted |
+| `containers/journal.jsonl` in the data directory | While a run is in progress: the name and id of each container it has stopped or paused and of each distribution it is exporting, the engine's address, the job's name. Emptied as each is started again | Filesystem permissions. No environment value or label is ever written to it |
+| `events.ndjson` and `state.json` | That a backup stopped and started a container or a distribution, by name; byte counts; warnings | Filesystem permissions |
+
+Environment values and label values go to the staging folder and from there
+into the encrypted repository, and nowhere else: not to a log, not to the
+activity log, not into a reply to the window or the command line, not onto
+Kopia's command line. A snapshot's description and tags carry counts and
+names — "2 containers (shop), 1 volume", a distribution's name — and no
+values. Tests hold each of these.
+
+**What a backup does to what is running.** A containers job stops or pauses
+the containers that write to a volume while that volume is copied, and starts
+them again before anything is uploaded. A WSL export stops the distribution.
+`superbackup containers plan JOB` and `superbackup wsl plan JOB` say what a
+run would stop, and for roughly how long, without touching anything. Before
+each stop superbackup writes down what it is about to stop; if it or the
+computer dies mid-run, the next start reads that and starts them again.
+
+**What a backup leaves on the engine.** To read a volume, superbackup creates
+a container that is never started, with the volume mounted read-only, and
+removes it when the copy is done. It is labelled `com.superbackup.role=helper`
+and removed only after the engine confirms that label. The image that
+container is made from is an empty one superbackup builds on the engine
+itself, with no registry involved, named `superbackup/helper:1`. That image
+stays: superbackup removes no image. A backup contacts no registry and never
+asks the engine to pull anything; the only thing it talks to is the engine's
+own pipe or socket.
+
 ### What is written down
 
 Starting, stopping or restarting a container *through superbackup* adds one
 line to the activity log (`events.ndjson`) with the container's name and the
 first twelve characters of its id, and one line to superbackup's own log with
 the engine's address, the short id and what was asked. Listing and inspecting
-write nothing.
+write nothing. A container or distribution stopped *by a backup* is recorded
+under a different kind (`containers.stopped_for_backup`,
+`wsl.stopped_for_backup`), naming the job, so the two can be told apart
+afterwards.
 
 ### As a service
 

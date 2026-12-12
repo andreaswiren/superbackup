@@ -579,6 +579,14 @@ async fn every_command_answers_or_refuses_cleanly() {
         }
     );
     run!("containers.terminal", Request::ContainersTerminal { engine: None, id: some_id });
+    run!(
+        "containers.backup_plan",
+        Request::ContainersBackupPlan { job: Some("no-such-job".into()), source: None }
+    );
+    run!(
+        "wsl.backup_plan",
+        Request::WslBackupPlan { job: Some("no-such-job".into()), source: None }
+    );
     run!("wsl.list", Request::WslList {});
     run!("wsl.terminal", Request::WslTerminal { name: "Ubuntu".into(), user: None });
 

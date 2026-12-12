@@ -1286,19 +1286,360 @@ fn wsl_distributions_are_listed_and_there_is_nothing_to_do_to_them() {
     }
     assert!(result.stderr.contains("WSL 2.6.2"), "{}", result.stderr);
 
-    // The whole family is two commands, neither of which changes anything.
+    // The whole family is three commands, none of which changes anything.
+    // Backing a distribution up is a job, made with `job add --wsl`.
     use clap::CommandFactory;
     let command = crate::cli::Cli::command();
     let wsl = command.find_subcommand("wsl").expect("the wsl family");
     let mut verbs: Vec<&str> = wsl.get_subcommands().map(|c| c.get_name()).collect();
     verbs.sort_unstable();
-    assert_eq!(verbs, ["list", "terminal"]);
+    assert_eq!(verbs, ["list", "plan", "terminal"]);
     let containers = command.find_subcommand("containers").expect("the containers family");
-    for forbidden in ["rm", "remove", "prune", "kill", "exec", "pull", "pause", "unregister"] {
+    for forbidden in [
+        "rm",
+        "remove",
+        "prune",
+        "kill",
+        "exec",
+        "pull",
+        "pause",
+        "unregister",
+        "export",
+        "import",
+        "terminate",
+        "shutdown",
+    ] {
         assert!(
             containers.find_subcommand(forbidden).is_none()
                 && wsl.find_subcommand(forbidden).is_none(),
             "`{forbidden}` is not something this release does"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Backing up containers and a WSL distribution
+// ---------------------------------------------------------------------------
+
+/// The whole path from a terminal: make the job, ask what it would stop,
+/// read it back. Running and watching it are `run` and `watch`, which do not
+/// care what a job backs up.
+#[test]
+fn a_containers_job_is_made_shown_and_planned_from_a_terminal() {
+    let harness = Harness::start("ct-job");
+    add_destination(&harness, "local-ssd");
+
+    let made = run(
+        &harness,
+        &[
+            "job",
+            "add",
+            "--name",
+            "shop",
+            "--compose-project",
+            "shop",
+            "--container",
+            "scratch",
+            "--images",
+            "reference",
+            "--stop-timeout",
+            "45",
+            "-d",
+            "local-ssd",
+        ],
+    );
+    assert_eq!(made.code, exit::OK, "{}{}", made.stdout, made.stderr);
+    assert!(made.stdout.contains("Created shop."), "{}", made.stdout);
+    assert!(made.stdout.contains("project shop, scratch on mock"), "{}", made.stdout);
+    assert!(made.stdout.contains("Writes to     local-ssd"), "{}", made.stdout);
+    // The next thing to do is said, because it is the thing to do before a
+    // job that stops a database is left to a schedule.
+    assert!(made.stderr.contains("superbackup containers plan shop"), "{}", made.stderr);
+
+    let json = run(&harness, &["job", "show", "shop", "--json"]);
+    assert_clean_json(&json);
+    let job = json.data();
+    assert_eq!(job["content"], "containers");
+    assert_eq!(job["sources"], serde_json::json!([]));
+    // The engine is stored by the address the daemon found it at.
+    assert_eq!(job["containers"]["engine"]["endpoint"], MOCK_ENGINE);
+    assert_eq!(job["containers"]["engine"]["context"], "mock");
+    assert_eq!(
+        job["containers"]["select"],
+        serde_json::json!([{ "compose_project": "shop" }, { "container": "scratch" }])
+    );
+    assert_eq!(job["containers"]["images"], "reference_only");
+    assert_eq!(job["containers"]["stop_timeout_secs"], 45);
+    // What was not said comes from Settings.
+    assert_eq!(job["containers"]["consistency"], "stop");
+    assert_eq!(job["containers"]["volumes"], "all");
+    // A folder template's exclusions mean nothing here and are not stored.
+    assert_eq!(job["exclusions"]["presets"], serde_json::json!([]));
+
+    let shown = run(&harness, &["job", "show", "shop"]);
+    assert_eq!(shown.code, exit::OK, "{}", shown.stderr);
+    for expected in [
+        "project shop, scratch",
+        MOCK_ENGINE,
+        "every named volume the chosen containers use",
+        "name and digest only",
+        "stopped, then started again",
+        "45 seconds",
+        "superbackup containers plan shop",
+    ] {
+        assert!(shown.stdout.contains(expected), "missing {expected}:\n{}", shown.stdout);
+    }
+    let listed = run(&harness, &["job", "list"]);
+    assert!(listed.stdout.contains("Containers"), "{}", listed.stdout);
+
+    let plan = run(&harness, &["containers", "plan", "shop"]);
+    assert_eq!(plan.code, exit::OK, "{}", plan.stderr);
+    for expected in [
+        "shop on Docker Desktop",
+        "Nothing has been changed",
+        "between 5s and 36s",
+        "shop-db-1",
+        "stopped (up to 30 s to exit), then started again",
+        "shop_db",
+        "50.3 MB",
+        "nothing writes to it",
+        "postgres:16",
+        "name and digest",
+        "1. Stop shop-db-1",
+        "3. Start shop-db-1 again",
+    ] {
+        assert!(plan.stdout.contains(expected), "missing {expected}:\n{}", plan.stdout);
+    }
+    assert!(plan.stderr.contains("PostgreSQL database"), "the note: {}", plan.stderr);
+
+    let plan = run(&harness, &["containers", "plan", "shop", "--json"]);
+    assert_clean_json(&plan);
+    let data = plan.data();
+    assert_eq!(data["containers"][0]["action"], "stop");
+    assert_eq!(data["containers"][0]["order"], 1);
+    assert_eq!(data["downtime_low_secs"], 5);
+    assert_eq!(data["downtime_high_secs"], 36);
+    assert_eq!(data["steps"][0]["kind"], "stop");
+    assert!(data["refusal"].is_null());
+
+    // Changing it says what changed, in the words `show` uses.
+    let edited = run(
+        &harness,
+        &[
+            "job",
+            "edit",
+            "shop",
+            "--remove-container",
+            "scratch",
+            "--add-compose-project",
+            "blog",
+            "--volumes",
+            "none",
+        ],
+    );
+    assert_eq!(edited.code, exit::OK, "{}", edited.stderr);
+    assert!(edited.stdout.contains("removed container scratch"), "{}", edited.stdout);
+    assert!(edited.stdout.contains("added Compose project blog"), "{}", edited.stdout);
+    assert!(edited.stdout.contains("volumes: none"), "{}", edited.stdout);
+    let job = run(&harness, &["job", "show", "shop", "--json"]).data();
+    assert_eq!(
+        job["containers"]["select"],
+        serde_json::json!([{ "compose_project": "shop" }, { "compose_project": "blog" }])
+    );
+    assert_eq!(job["containers"]["volumes"], "none");
+
+    let gone = run(&harness, &["job", "edit", "shop", "--remove-container", "never-there"]);
+    assert_eq!(gone.code, exit::USAGE);
+    assert!(gone.stderr.contains("It selects: project shop, project blog"), "{}", gone.stderr);
+}
+
+#[test]
+fn a_wsl_job_is_made_shown_and_planned_from_a_terminal() {
+    let harness = Harness::start("wsl-job");
+    add_destination(&harness, "local-ssd");
+
+    let made = run(
+        &harness,
+        &[
+            "job",
+            "add",
+            "--name",
+            "ubuntu",
+            "--wsl",
+            "Ubuntu",
+            "--when-running",
+            "skip",
+            "-d",
+            "local-ssd",
+        ],
+    );
+    assert_eq!(made.code, exit::OK, "{}{}", made.stdout, made.stderr);
+    assert!(made.stdout.contains("the WSL distribution Ubuntu, whole"), "{}", made.stdout);
+    // Said when the job is made, not discovered at two in the morning.
+    assert!(made.stderr.contains("stops it and everything running in it"), "{}", made.stderr);
+    assert!(made.stderr.contains("superbackup wsl plan ubuntu"), "{}", made.stderr);
+
+    let job = run(&harness, &["job", "show", "ubuntu", "--json"]).data();
+    assert_eq!(job["content"], "wsl");
+    assert_eq!(job["wsl"]["distro"], "Ubuntu");
+    assert_eq!(job["wsl"]["when_running"], "skip");
+    assert_eq!(job["wsl"]["start_again"], true);
+
+    let shown = run(&harness, &["job", "show", "ubuntu"]);
+    for expected in ["Ubuntu", "if it is running: skip the run", "started again after the export"] {
+        assert!(shown.stdout.contains(expected), "missing {expected}:\n{}", shown.stdout);
+    }
+
+    let plan = run(&harness, &["wsl", "plan", "ubuntu"]);
+    assert_eq!(plan.code, exit::OK, "{}", plan.stderr);
+    for expected in [
+        "the WSL distribution Ubuntu",
+        "Nothing has been changed",
+        "running - an export stops it and everything running in it",
+        "A scheduled run waits up to 30 minutes",
+        "A run you start yourself exports it now",
+        "between 55s and 2m 17s",
+        "8.6 GB",
+    ] {
+        assert!(plan.stdout.contains(expected), "missing {expected}:\n{}", plan.stdout);
+    }
+    let plan = run(&harness, &["wsl", "plan", "ubuntu", "--json"]);
+    assert_clean_json(&plan);
+    assert_eq!(plan.data()["would_stop"], true);
+    assert_eq!(plan.data()["distro"], "Ubuntu");
+
+    let edited = run(
+        &harness,
+        &[
+            "job",
+            "edit",
+            "ubuntu",
+            "--when-running",
+            "wait",
+            "--wait-minutes",
+            "5",
+            "--start-again",
+            "false",
+        ],
+    );
+    assert_eq!(edited.code, exit::OK, "{}", edited.stderr);
+    assert!(edited.stdout.contains("wait up to 5 minutes"), "{}", edited.stdout);
+    assert!(edited.stdout.contains("left stopped after the export"), "{}", edited.stdout);
+    let job = run(&harness, &["job", "show", "ubuntu", "--json"]).data();
+    assert_eq!(job["wsl"]["when_running"], "wait_then_skip");
+    assert_eq!(job["wsl"]["wait_minutes"], 5);
+    assert_eq!(job["wsl"]["start_again"], false);
+}
+
+/// A job is one kind of thing. Every way of asking for a mixture, or of
+/// giving one kind's option to another, is refused before anything is sent.
+#[test]
+fn a_job_is_folders_or_containers_or_a_distribution_and_never_a_mixture() {
+    let harness = Harness::start("ct-mix");
+    add_job(&harness, "docs", None);
+    let source = temp_path("src");
+
+    // The parser refuses a job with nothing to back up, and two kinds at
+    // once.
+    {
+        use clap::Parser;
+        for argv in [
+            vec!["superbackup", "job", "add", "--name", "x"],
+            vec!["superbackup", "job", "add", "--name", "x", "--source", "p", "--container", "db"],
+            vec!["superbackup", "job", "add", "--name", "x", "--source", "p", "--wsl", "Ubuntu"],
+            vec!["superbackup", "job", "add", "--name", "x", "--source", "p", "--all-containers"],
+            vec!["superbackup", "job", "add", "--name", "x", "--wsl", "Ubuntu", "--all-containers"],
+            vec![
+                "superbackup",
+                "job",
+                "add",
+                "--name",
+                "x",
+                "--wsl",
+                "U",
+                "--compose-project",
+                "p",
+            ],
+            vec![
+                "superbackup",
+                "job",
+                "add",
+                "--name",
+                "x",
+                "--container",
+                "db",
+                "--images",
+                "all",
+            ],
+        ] {
+            assert!(crate::cli::Cli::try_parse_from(&argv).is_err(), "{argv:?} was accepted");
+        }
+        // And accepts each kind on its own.
+        for argv in [
+            vec!["superbackup", "job", "add", "--name", "x", "--source", "p"],
+            vec!["superbackup", "job", "add", "--name", "x", "--container", "db"],
+            vec!["superbackup", "job", "add", "--name", "x", "--compose-service", "shop/db"],
+            vec!["superbackup", "job", "add", "--name", "x", "--all-containers", "--engine", "e"],
+            vec!["superbackup", "job", "add", "--name", "x", "--wsl", "Ubuntu"],
+        ] {
+            if let Err(e) = crate::cli::Cli::try_parse_from(&argv) {
+                panic!("{argv:?} was refused: {e}");
+            }
+        }
+    }
+
+    for argv in [
+        // One kind's options on another.
+        vec!["job", "add", "--name", "x", "--source", &source, "--images", "full"],
+        vec!["job", "add", "--name", "x", "--source", &source, "--engine", "mock"],
+        vec!["job", "add", "--name", "x", "--source", &source, "--when-running", "skip"],
+        vec!["job", "add", "--name", "x", "--wsl", "Ubuntu", "--volumes", "none"],
+        vec!["job", "add", "--name", "x", "--container", "db", "--start-again", "false"],
+        vec!["job", "add", "--name", "x", "--container", "db", "--exclude", "*.log"],
+        // Things that are not what they claim to be.
+        vec!["job", "add", "--name", "x", "--compose-service", "no-slash"],
+        vec!["job", "add", "--name", "x", "--container", "db", "--engine", "nowhere"],
+        vec!["job", "edit", "docs", "--add-container", "db"],
+        vec!["job", "edit", "docs", "--while-copying", "live"],
+        vec!["job", "edit", "docs", "--when-running", "export"],
+    ] {
+        let result = run(&harness, &argv);
+        assert_eq!(result.code, exit::USAGE, "{argv:?}\n{}{}", result.stdout, result.stderr);
+    }
+    let jobs = run(&harness, &["job", "list", "--json"]).data();
+    assert_eq!(jobs.as_array().map(Vec::len), Some(1), "a refused job was created: {jobs}");
+    assert_eq!(harness.handler.calls("job.create"), 1, "a refused job reached the daemon");
+
+    // And a containers job has no folders to add.
+    let made = run(&harness, &["job", "add", "--name", "shop", "--all-containers"]);
+    assert_eq!(made.code, exit::OK, "{}", made.stderr);
+    let refused = run(&harness, &["job", "edit", "shop", "--add-source", &source]);
+    assert_eq!(refused.code, exit::USAGE);
+    assert!(refused.stderr.contains("shop is a containers backup"), "{}", refused.stderr);
+
+    let wrong =
+        run(&harness, &["job", "add", "--name", "y", "--container", "db", "--engine", "nowhere"]);
+    assert!(wrong.stderr.contains("superbackup containers engines"), "{}", wrong.stderr);
+}
+
+/// Settings > Containers & WSL are ordinary settings, under `containers.`.
+#[test]
+fn the_container_settings_are_read_and_written_like_any_other() {
+    let harness = Harness::start("ct-config");
+    let read = run(&harness, &["config", "get", "containers.stop_timeout_secs"]);
+    assert_eq!(read.code, exit::OK, "{}", read.stderr);
+    assert_eq!(read.stdout.trim(), "30");
+
+    let written = run(&harness, &["config", "set", "containers.wsl_when_running", "skip"]);
+    assert_eq!(written.code, exit::OK, "{}", written.stderr);
+    assert!(written.stdout.contains("wait_then_skip -> skip"), "{}", written.stdout);
+
+    // A job made afterwards starts from what was set.
+    let made = run(&harness, &["job", "add", "--name", "ubuntu", "--wsl", "Ubuntu"]);
+    assert_eq!(made.code, exit::OK, "{}", made.stderr);
+    let job = run(&harness, &["job", "show", "ubuntu", "--json"]).data();
+    assert_eq!(job["wsl"]["when_running"], "skip");
+
+    let wrong = run(&harness, &["config", "set", "containers.images", "everything"]);
+    assert_eq!(wrong.code, exit::USAGE, "{}", wrong.stderr);
 }

@@ -216,6 +216,13 @@ impl State {
             JobContent::Keys => words::CHIP_KEYS.to_string(),
             JobContent::Files if draft.sources.is_empty() => words::NO_FOLDERS.to_string(),
             JobContent::Files => words::folders(draft.sources.len()),
+            JobContent::Containers => draft
+                .containers
+                .as_ref()
+                .map_or_else(|| words::CHIP_CONTAINERS.to_string(), |c| c.engine.label.clone()),
+            JobContent::Wsl => {
+                draft.wsl.as_ref().map_or_else(|| words::CHIP_WSL.to_string(), |w| w.distro.clone())
+            }
         };
         let names: Vec<String> =
             draft.destination_ids.iter().map(|id| data.destination_name(id)).collect();
@@ -327,6 +334,8 @@ pub fn content_chip(job: &Job) -> (Icon, &'static str) {
         JobContent::Vault => (Icon::Shield, words::CHIP_VAULT),
         JobContent::Keys => (Icon::KeyRound, words::CHIP_KEYS),
         JobContent::Files => (Icon::Folder, words::CHIP_FOLDERS),
+        JobContent::Containers => (Icon::Container, words::CHIP_CONTAINERS),
+        JobContent::Wsl => (Icon::SquareTerminal, words::CHIP_WSL),
     }
 }
 
@@ -1176,10 +1185,39 @@ impl App {
             return;
         };
         widgets::form_group(ui, copy::protected::CONTENTS_TITLE, None);
+        // A containers or WSL job is made and changed from the command line
+        // until the window has the page for it. Opened here it is shown for
+        // what it is, and where to change it, and everything else about it
+        // (where it goes, when, how long it is kept) is edited as for any job.
+        // What it covers is carried through a save untouched.
+        if matches!(content, JobContent::Containers | JobContent::Wsl) {
+            let (name, detail) = self.screens.job_editor.draft.as_ref().map_or_else(
+                || (String::new(), None),
+                |d| {
+                    let detail = match content {
+                        JobContent::Containers => {
+                            d.containers.as_ref().map(|c| words::on_engine(&c.engine.label))
+                        }
+                        _ => d.wsl.as_ref().map(|w| format!("{}.", w.distro)),
+                    };
+                    (d.name.clone(), detail)
+                },
+            );
+            widgets::paragraph_at(ui, content.summary(), Type::Small, t.text_secondary, 640.0);
+            if let Some(detail) = detail {
+                ui.add_space(space::M);
+                widgets::paragraph_at(ui, &detail, Type::Small, t.text_secondary, 640.0);
+            }
+            ui.add_space(space::L);
+            let family = if content == JobContent::Wsl { "wsl" } else { "containers" };
+            let how = words::covered_from_a_terminal(&name, family);
+            widgets::paragraph_at(ui, &how, Type::Small, t.text_muted, 640.0);
+            return;
+        }
         let (what, also) = match content {
             JobContent::Vault => (copy::protected::VAULT_WHAT, Some(copy::protected::VAULT_ALSO)),
             JobContent::Keys => (copy::protected::KEYS_WHAT, None),
-            JobContent::Files => ("", None),
+            JobContent::Files | JobContent::Containers | JobContent::Wsl => ("", None),
         };
         widgets::paragraph_at(ui, what, Type::Small, t.text_secondary, 640.0);
         if let Some(also) = also {

@@ -55,7 +55,7 @@ impl ContentProvider for TestContent {
                 JobContent::Vault => {
                     protected::stage_vault(staging.dir(), &self.home.join("config.sbvault"))?
                 }
-                JobContent::Files => unreachable!("the runner must not stage a files job"),
+                other => unreachable!("the runner must not stage a {other:?} job here"),
             };
             *self.last.lock().expect("lock") = Some(staging.dir().to_path_buf());
             Ok(StagedContent {

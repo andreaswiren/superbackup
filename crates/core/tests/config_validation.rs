@@ -81,6 +81,8 @@ fn s3_destination(name: &str, provider_id: Uuid, prefix: &str) -> Destination {
 fn job(name: &str, sources: Vec<PathBuf>, destinations: Vec<Uuid>) -> Job {
     Job {
         content: superbackup_core::model::JobContent::Files,
+        containers: None,
+        wsl: None,
         id: Uuid::new_v4(),
         name: name.into(),
         project_id: None,

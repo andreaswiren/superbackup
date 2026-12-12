@@ -41,7 +41,7 @@
 //! [`RECONNECT`] and [`REDISCOVER`] for the three intervals that exist while
 //! somebody *is* watching, and why each is what it is.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -159,6 +159,37 @@ pub struct Containers {
     wake: Notify,
     /// Keyed by the engine's address.
     sizes: Mutex<BTreeMap<String, Measurement>>,
+    /// The run ids of backups that are working now. What tells recovery a
+    /// journal entry is a run's own, in use, and not something a crash left.
+    live_backups: Mutex<BTreeSet<String>>,
+    /// Held by a containers backup from before it stops anything until
+    /// everything is started again, so that two of them never take turns
+    /// stopping and starting the same container under each other.
+    interrupting: Arc<tokio::sync::Mutex<()>>,
+    /// Held while the journal is being acted on, so two recoveries do not
+    /// both start the same container.
+    recovering: tokio::sync::Mutex<()>,
+}
+
+/// What became of looking for the engine a job names.
+pub(super) enum Sought {
+    Engine(Box<superbackup_core::containers::backup::Engine>),
+    /// It is where it was, and nothing answers there.
+    NotRunning,
+    /// Nothing this computer has now is at that address or has that context.
+    Missing,
+}
+
+/// A backup that is working. Dropping it says the run is over.
+pub(super) struct LiveBackup {
+    containers: Arc<Containers>,
+    run_id: String,
+}
+
+impl Drop for LiveBackup {
+    fn drop(&mut self) {
+        recover(&self.containers.live_backups).remove(&self.run_id);
+    }
 }
 
 impl std::fmt::Debug for Containers {
@@ -188,7 +219,101 @@ impl Containers {
             watchers,
             wake: Notify::new(),
             sizes: Mutex::new(BTreeMap::new()),
+            live_backups: Mutex::new(BTreeSet::new()),
+            interrupting: Arc::new(tokio::sync::Mutex::new(())),
+            recovering: tokio::sync::Mutex::new(()),
         })
+    }
+
+    // ------------------------------------------------------------------
+    // What a backup needs of this
+    // ------------------------------------------------------------------
+
+    /// The machine being looked at.
+    pub(super) fn machine(&self) -> Arc<dyn Host> {
+        self.host()
+    }
+
+    /// Whether this is a service account, which sees none of a person's
+    /// engines or distributions.
+    pub(super) fn is_service(&self) -> bool {
+        self.host().account() == Account::Service
+    }
+
+    /// The engine a job names, connected.
+    ///
+    /// By address among the engines found here, then by the context it was
+    /// chosen under — a context can be pointed somewhere new, and the job
+    /// meant "my Docker", not a pipe's name. Like every other request, this
+    /// only ever matches: the job's address is never dialled.
+    pub(super) async fn engine_for(
+        &self,
+        wanted: &superbackup_core::model::EngineRef,
+    ) -> Result<Sought> {
+        let discovery = self.host().discover();
+        let at_address = |c: &&Candidate| {
+            c.address == wanted.endpoint
+                || c.endpoint.as_ref().is_ok_and(|endpoint| endpoint.url() == wanted.endpoint)
+        };
+        let by_context = |c: &&Candidate| {
+            wanted.context.as_deref().is_some_and(|name| c.context.as_deref() == Some(name))
+        };
+        let Some(candidate) = discovery
+            .candidates
+            .iter()
+            .find(at_address)
+            .or_else(|| discovery.candidates.iter().find(by_context))
+        else {
+            return Ok(Sought::Missing);
+        };
+        match connect(candidate).await {
+            Ok(resolved) => {
+                Ok(Sought::Engine(Box::new(superbackup_core::containers::backup::Engine {
+                    client: resolved.client,
+                    url: resolved.url,
+                    context: candidate.context.clone(),
+                    product: candidate.product,
+                    label: if wanted.label.trim().is_empty() {
+                        candidate.label.clone()
+                    } else {
+                        shown(&wanted.label)
+                    },
+                })))
+            }
+            Err(e) if e.is_not_running() => Ok(Sought::NotRunning),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// A connection to the engine at exactly this address, when one of the
+    /// engines found here is there and answers. For recovery, whose
+    /// addresses come out of a file: they are matched, never dialled.
+    pub(super) async fn client_at(&self, url: &str) -> Option<Client> {
+        let discovery = self.host().discover();
+        let candidate = discovery
+            .candidates
+            .iter()
+            .find(|c| c.endpoint.as_ref().is_ok_and(|endpoint| endpoint.url() == url))?;
+        connect(candidate).await.ok().map(|resolved| resolved.client)
+    }
+
+    /// Say a backup is working, until what this returns is dropped.
+    pub(super) fn begin_backup(self: &Arc<Self>, run_id: &str) -> LiveBackup {
+        recover(&self.live_backups).insert(run_id.to_string());
+        LiveBackup { containers: Arc::clone(self), run_id: run_id.to_string() }
+    }
+
+    pub(super) fn is_live(&self, run_id: &str) -> bool {
+        recover(&self.live_backups).contains(run_id)
+    }
+
+    /// The turn to stop things. See the field.
+    pub(super) fn interrupting(&self) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(&self.interrupting)
+    }
+
+    pub(super) async fn recovering(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.recovering.lock().await
     }
 
     /// Point the daemon at a machine. Production gives it the real one once,

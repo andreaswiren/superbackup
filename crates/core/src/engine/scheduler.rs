@@ -880,6 +880,8 @@ mod tests {
     fn job(enabled: bool) -> Job {
         Job {
             content: crate::model::JobContent::Files,
+            containers: None,
+            wsl: None,
             id: Uuid::new_v4(),
             name: "test".into(),
             project_id: None,

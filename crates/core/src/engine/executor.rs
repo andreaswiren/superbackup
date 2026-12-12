@@ -353,6 +353,10 @@ pub struct SnapshotRequest {
     /// quietly performing the real thing: a dry run that writes is worse than
     /// one that refuses, because the user believed nothing would happen.
     pub dry_run: bool,
+    /// How the snapshot is to be chunked and described. The default — files,
+    /// described by the job's name — is right for everything that is not a
+    /// staged container or distribution backup.
+    pub label: crate::engine::protected::SnapshotLabel,
 }
 
 /// The result of a successful snapshot.

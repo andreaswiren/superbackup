@@ -180,7 +180,10 @@ pub enum Command {
     #[command(subcommand, visible_alias = "container")]
     Containers(ContainersCommand),
 
-    /// WSL distributions on this machine. Read-only.
+    /// WSL distributions on this machine. Nothing here changes one.
+    ///
+    /// Backing one up is a job: `superbackup job add --name NAME --wsl
+    /// DISTRO`, and `wsl plan` says what running it would do.
     #[command(subcommand)]
     Wsl(WslCommand),
 
@@ -446,8 +449,43 @@ pub struct JobAddArgs {
     pub name: String,
 
     /// Folder to back up. Repeatable.
-    #[arg(long = "source", short = 's', value_name = "PATH", required = true)]
+    ///
+    /// Required unless the job backs up containers (`--compose-project`,
+    /// `--compose-service`, `--container`, `--all-containers`) or a WSL
+    /// distribution (`--wsl`) instead.
+    #[arg(
+        long = "source",
+        short = 's',
+        value_name = "PATH",
+        required_unless_present_any = [
+            "compose_projects", "compose_services", "containers", "all_containers", "wsl"
+        ]
+    )]
     pub sources: Vec<PathBuf>,
+
+    #[command(flatten)]
+    pub select: ContainerSelectArgs,
+
+    #[command(flatten)]
+    pub how: ContainerHowArgs,
+
+    /// Back up this WSL distribution, whole, instead of folders. Its name as
+    /// `wsl list` prints it.
+    ///
+    /// Exporting a distribution stops it and everything running in it.
+    /// `superbackup wsl plan JOB` says what a run would do before one is made.
+    #[arg(
+        long,
+        value_name = "DISTRO",
+        help_heading = "A WSL distribution instead of folders",
+        conflicts_with_all = [
+            "sources", "compose_projects", "compose_services", "containers", "all_containers"
+        ]
+    )]
+    pub wsl: Option<String>,
+
+    #[command(flatten)]
+    pub wsl_how: WslHowArgs,
 
     /// Where to write, by destination name or id. Repeatable.
     ///
@@ -455,7 +493,7 @@ pub struct JobAddArgs {
     #[arg(long = "destination", short = 'd', value_name = "DEST")]
     pub destinations: Vec<String>,
 
-    /// A starting point for exclusions and schedule.
+    /// A starting point for exclusions and schedule. Folders only.
     #[arg(long, value_enum, default_value = "developer")]
     pub template: JobTemplate,
 
@@ -481,6 +519,115 @@ pub struct JobAddArgs {
     pub disabled: bool,
 }
 
+/// Which containers a job backs up. Any of these makes it a containers job.
+///
+/// Containers are chosen by name, Compose project or Compose service and
+/// never by id: an id changes every time a container is recreated.
+#[derive(Debug, Args, Clone, Default)]
+#[command(next_help_heading = "Containers instead of folders")]
+pub struct ContainerSelectArgs {
+    /// Back up every container of this Compose project, including services
+    /// added to it later. Repeatable.
+    #[arg(long = "compose-project", value_name = "PROJECT", conflicts_with = "sources")]
+    pub compose_projects: Vec<String>,
+
+    /// Back up one Compose service, as PROJECT/SERVICE. Repeatable.
+    #[arg(long = "compose-service", value_name = "PROJECT/SERVICE", conflicts_with = "sources")]
+    pub compose_services: Vec<String>,
+
+    /// Back up one container, by name. Repeatable.
+    #[arg(long = "container", value_name = "NAME", conflicts_with = "sources")]
+    pub containers: Vec<String>,
+
+    /// Back up every container the engine has, including ones made later.
+    #[arg(long, conflicts_with = "sources")]
+    pub all_containers: bool,
+
+    /// The Docker engine, by context name or address, as `containers
+    /// engines` lists them. Default: the one the `docker` command would use.
+    #[arg(long, value_name = "ENGINE")]
+    pub engine: Option<String>,
+}
+
+/// How a containers job copies what it selected. Each one left out takes its
+/// value from Settings (`superbackup config show`, the `containers.` keys).
+#[derive(Debug, Args, Clone, Default)]
+#[command(next_help_heading = "Containers instead of folders")]
+pub struct ContainerHowArgs {
+    /// Which named volumes are copied: `all` of those the chosen containers
+    /// use, or `none`, which keeps how each container is made and nothing it
+    /// stored.
+    #[arg(long, value_enum, value_name = "WHICH")]
+    pub volumes: Option<VolumesChoice>,
+
+    /// What is kept of each image: `full` is the image itself, so a restore
+    /// needs no network; `reference` is its name and digest, so a restore
+    /// pulls it; `none` is nothing.
+    #[arg(long, value_enum, value_name = "HOW")]
+    pub images: Option<ImagesChoice>,
+
+    /// What happens to a container while its volumes are copied: `stop` it
+    /// and start it again, `pause` it, or copy it `live`. Only `stop` gives a
+    /// copy that is certain to open. A recognised database is stopped
+    /// whatever this says.
+    #[arg(long, value_enum, value_name = "HOW")]
+    pub while_copying: Option<ConsistencyChoice>,
+
+    /// Seconds a container is given to stop before its engine kills it,
+    /// unless the container declares its own.
+    #[arg(long, value_name = "SECONDS")]
+    pub stop_timeout: Option<u32>,
+}
+
+/// How a WSL job behaves around the export, which stops the distribution.
+#[derive(Debug, Args, Clone, Default)]
+#[command(next_help_heading = "A WSL distribution instead of folders")]
+pub struct WslHowArgs {
+    /// What a scheduled run does when it finds the distribution running:
+    /// `wait` for it to stop and then skip the run, `skip` at once, or
+    /// `export` it anyway, closing everything running in it. A run asked for
+    /// by hand always exports.
+    #[arg(long, value_enum, value_name = "WHAT")]
+    pub when_running: Option<WhenRunningChoice>,
+
+    /// How long `--when-running wait` waits.
+    #[arg(long, value_name = "MINUTES")]
+    pub wait_minutes: Option<u32>,
+
+    /// Whether a distribution that was running is started again after the
+    /// export. Starting it boots it; what was running inside does not come
+    /// back.
+    #[arg(long, value_name = "true|false", action = clap::ArgAction::Set)]
+    pub start_again: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum VolumesChoice {
+    All,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ImagesChoice {
+    Full,
+    Reference,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ConsistencyChoice {
+    Stop,
+    Pause,
+    Live,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum WhenRunningChoice {
+    Wait,
+    Skip,
+    Export,
+}
+
 /// Starting points offered by `job add`, matching the wizard in the interface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum JobTemplate {
@@ -504,6 +651,32 @@ pub struct JobEditArgs {
     /// Add a source folder. Repeatable.
     #[arg(long = "add-source", value_name = "PATH")]
     pub add_sources: Vec<PathBuf>,
+
+    /// Containers job: also back up this container, by name. Repeatable.
+    #[arg(long = "add-container", value_name = "NAME", help_heading = "Containers jobs")]
+    pub add_containers: Vec<String>,
+
+    /// Containers job: stop backing up this container. Repeatable.
+    #[arg(long = "remove-container", value_name = "NAME", help_heading = "Containers jobs")]
+    pub remove_containers: Vec<String>,
+
+    /// Containers job: also back up this Compose project. Repeatable.
+    #[arg(long = "add-compose-project", value_name = "PROJECT", help_heading = "Containers jobs")]
+    pub add_compose_projects: Vec<String>,
+
+    /// Containers job: stop backing up this Compose project. Repeatable.
+    #[arg(
+        long = "remove-compose-project",
+        value_name = "PROJECT",
+        help_heading = "Containers jobs"
+    )]
+    pub remove_compose_projects: Vec<String>,
+
+    #[command(flatten)]
+    pub how: ContainerHowArgs,
+
+    #[command(flatten)]
+    pub wsl_how: WslHowArgs,
 
     /// Remove a source folder. Repeatable.
     #[arg(long = "remove-source", value_name = "PATH")]
@@ -1240,6 +1413,27 @@ pub enum ContainersCommand {
     /// stands with no shell in between; `--json` gives the same list as
     /// `argv`.
     Terminal(ContainerIdArgs),
+
+    /// Say what backing up a containers job would do, and do none of it.
+    ///
+    /// Which containers would be stopped or paused and in what order, which
+    /// volumes and images would be copied, how much local disk that needs,
+    /// and for roughly how long things would be down. Reads the engine;
+    /// changes nothing. This is the rehearsal for a containers job: `run
+    /// --dry-run` is refused for one, because preparing it is the part that
+    /// stops things.
+    ///
+    /// Make the job with `superbackup job add --name NAME --compose-project
+    /// PROJECT -d DEST`, run it with `superbackup run NAME`.
+    Plan(BackupPlanArgs),
+}
+
+/// The job a plan is for.
+#[derive(Debug, Args)]
+pub struct BackupPlanArgs {
+    /// The job, by name, unique prefix or id.
+    #[arg(value_name = "JOB")]
+    pub job: String,
 }
 
 #[derive(Debug, Args)]
@@ -1329,6 +1523,17 @@ pub enum WslCommand {
     /// Prints it; does not run it. One argument per line; `--json` gives the
     /// same list as `argv`.
     Terminal(WslTerminalArgs),
+
+    /// Say what backing up a WSL job would do, and do none of it.
+    ///
+    /// Whether the distribution is running now, what a scheduled run and a
+    /// run by hand would each do about that, how much local disk the export
+    /// needs, and for roughly how long it would be down. Runs `wsl --list`
+    /// and nothing else.
+    ///
+    /// Make the job with `superbackup job add --name NAME --wsl DISTRO -d
+    /// DEST`, run it with `superbackup run NAME`.
+    Plan(BackupPlanArgs),
 }
 
 #[derive(Debug, Args)]

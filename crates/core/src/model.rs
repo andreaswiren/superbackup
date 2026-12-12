@@ -68,6 +68,16 @@ use uuid::Uuid;
 /// refusal at the price of locking every older build out of every
 /// configuration this one saves, including the ones with no Google Drive in
 /// them.
+///
+/// [`JobContent::Containers`] and [`JobContent::Wsl`] are the same case again
+/// and get the same answer. A job of either kind carries a variant an older
+/// build does not know, so that build refuses the whole document rather than
+/// loading the job as an empty files job. The two fields that came with them,
+/// [`Job::containers`] and [`Job::wsl`], are `None` for every other job and
+/// are not written at all when they are, so a configuration with no such job
+/// is what it was and still opens in an older build.
+/// [`Settings::containers`] is defaults and a folder: an older build that
+/// drops it backs up exactly as before, because it backs up no containers.
 pub const CONFIG_SCHEMA_VERSION: u32 = 2;
 
 /// How many `replicate_from` hops a chain may have.
@@ -454,7 +464,84 @@ pub struct Settings {
     /// be switched off.
     #[serde(default = "default_true")]
     pub write_machine_manifest: bool,
+    /// Backing up containers and WSL distributions: what a new job starts
+    /// out with, and where a run puts things before they are uploaded.
+    #[serde(default)]
+    pub containers: ContainerSettings,
 }
+
+/// Settings › Containers & WSL.
+///
+/// Two kinds of thing live here, and the difference matters to whoever reads
+/// them:
+///
+/// - **Defaults for jobs that do not exist yet.** `consistency`,
+///   `always_stop_databases`, `stop_timeout_secs`, `images`,
+///   `wsl_when_running`, `wsl_wait_minutes` and `wsl_start_again` are what
+///   the window's sheets and `superbackup job create` start a new job with.
+///   A job that exists carries its own values ([`ContainerSource`],
+///   [`WslSource`]) and changing these does not change it.
+/// - **What every run uses.** `staging_dir` and `delete_staging_after_run`
+///   are read by the run itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContainerSettings {
+    /// What happens to a container while its volumes are copied.
+    pub consistency: Consistency,
+    /// Stop recognised database images whatever `consistency` says.
+    pub always_stop_databases: bool,
+    /// Seconds a container is given to stop before its engine kills it. A
+    /// container that declares its own (`stop_grace_period`) keeps it.
+    pub stop_timeout_secs: u32,
+    /// How images are kept. An image no registry has is kept in full
+    /// whatever this says.
+    pub images: ImageMode,
+    /// What a scheduled whole-distribution backup does when the distribution
+    /// is running. An export force-stops it; see [`WhenRunning`].
+    pub wsl_when_running: WhenRunning,
+    /// How long [`WhenRunning::WaitThenSkip`] waits.
+    pub wsl_wait_minutes: u32,
+    /// Start a distribution again after its export, if it was running.
+    pub wsl_start_again: bool,
+    /// Where a run writes volume copies, image archives and distribution
+    /// exports before they are backed up. `None` is a folder under
+    /// superbackup's own data directory.
+    ///
+    /// It holds what a snapshot will hold — a container's environment, a
+    /// distribution's whole disk — unencrypted, for the length of a run. The
+    /// folder a run makes inside it is private to this account.
+    pub staging_dir: Option<PathBuf>,
+    /// Remove what was staged as soon as the run ends. Off keeps the last
+    /// run's files until the next run of the same job replaces them.
+    pub delete_staging_after_run: bool,
+}
+
+impl Default for ContainerSettings {
+    fn default() -> Self {
+        ContainerSettings {
+            consistency: Consistency::Stop,
+            always_stop_databases: true,
+            stop_timeout_secs: DEFAULT_STOP_TIMEOUT_SECS,
+            images: ImageMode::ReferenceOnly,
+            wsl_when_running: WhenRunning::WaitThenSkip,
+            wsl_wait_minutes: DEFAULT_WSL_WAIT_MINUTES,
+            wsl_start_again: true,
+            staging_dir: None,
+            delete_staging_after_run: true,
+        }
+    }
+}
+
+/// Seconds a container gets to stop when nothing says otherwise. More
+/// generous than Docker's own ten.
+pub const DEFAULT_STOP_TIMEOUT_SECS: u32 = 30;
+/// The longest a job may ask a container to be waited for. Past an hour the
+/// setting is a mistake, not a preference.
+pub const MAX_STOP_TIMEOUT_SECS: u32 = 3600;
+/// Minutes a scheduled export waits for a distribution to stop being used.
+pub const DEFAULT_WSL_WAIT_MINUTES: u32 = 30;
+/// The longest that wait may be set to: a day.
+pub const MAX_WSL_WAIT_MINUTES: u32 = 24 * 60;
 
 /// How often, and how hard, to check that the backups can still be read.
 ///
@@ -561,6 +648,7 @@ impl Default for Settings {
             log_retention_days: 30,
             max_parallel_jobs: 1,
             write_machine_manifest: true,
+            containers: ContainerSettings::default(),
         }
     }
 }
@@ -1702,6 +1790,17 @@ pub enum JobContent {
     /// The vault file, which is already sealed under the master passphrase,
     /// plus a written restore procedure.
     Vault,
+    /// Docker containers, with their configuration and, as chosen, their
+    /// images and named volumes. What exactly is in [`Job::containers`].
+    ///
+    /// Staged like the two above, and unlike them in one way that matters:
+    /// **making the payload interrupts things.** Containers are stopped or
+    /// paused while their volumes are copied, and started again before
+    /// anything is uploaded. See `docs/design/CONTAINERS.md`.
+    Containers,
+    /// One WSL distribution, exported whole. What exactly is in
+    /// [`Job::wsl`]. Windows only; an export force-stops the distribution.
+    Wsl,
 }
 
 impl JobContent {
@@ -1711,7 +1810,46 @@ impl JobContent {
             Self::Files => "Files",
             Self::Keys => "SSH keys",
             Self::Vault => "Vault",
+            Self::Containers => "Containers",
+            Self::Wsl => "WSL distribution",
         }
+    }
+
+    /// The same, for the middle of a sentence: "a containers backup", "a WSL
+    /// distribution backup". Not the label lower-cased, which would write
+    /// "wsl".
+    pub fn noun(self) -> &'static str {
+        match self {
+            Self::Files => "files",
+            Self::Keys => "SSH keys",
+            Self::Vault => "vault",
+            Self::Containers => "containers",
+            Self::Wsl => "WSL distribution",
+        }
+    }
+
+    /// True when preparing this job's payload stops or pauses something of
+    /// the user's.
+    ///
+    /// The runner asks, for two things: a `before` hook runs ahead of the
+    /// staging rather than after it (a hook that puts a service into
+    /// maintenance mode is no use once the service has been stopped and
+    /// started again), and a rehearsal is refused, because there is no way
+    /// to rehearse a stop.
+    pub fn interrupts_services(self) -> bool {
+        matches!(self, Self::Containers | Self::Wsl)
+    }
+
+    /// True when the staged payload must only ever go into an encrypted
+    /// repository.
+    ///
+    /// A keys or vault payload is sealed before it is staged, so a plain
+    /// folder mirror of it gives nothing away. A container's inspect document
+    /// holds its environment variables — where its passwords are — and a
+    /// distribution's export holds every file in it; both are staged as they
+    /// are, and encryption is the repository's.
+    pub fn needs_encrypted_destination(self) -> bool {
+        matches!(self, Self::Containers | Self::Wsl)
     }
 
     /// True when the run builds its own payload instead of reading
@@ -1736,6 +1874,220 @@ impl JobContent {
                  It is already encrypted; the backup carries the file as-is, plus the steps to \
                  put it back."
             }
+            Self::Containers => {
+                "The chosen containers: how each is made, and, as chosen, its image and its \
+                 named volumes. Folders on this computer that a container uses are not \
+                 included; back those up with a folder job."
+            }
+            Self::Wsl => {
+                "One WSL distribution, exported whole: everything installed in it and every \
+                 user's files."
+            }
+        }
+    }
+}
+
+pub use crate::containers::plan::{
+    Consistency, ContainerOverride, Grouping, ImageMode, Selector, VolumeMode,
+};
+
+/// Which Docker engine a containers job is about.
+///
+/// The address, not the context name: a context is an entry in one account's
+/// Docker configuration, it can be re-pointed, and the daemon may run as an
+/// account that has no such file. The name and label are kept for showing.
+///
+/// The address is **matched, never dialled**. A run looks for the engine the
+/// way `containers.engines` does and uses the one whose address this is; an
+/// address nothing on this machine was found at is "the engine is not here",
+/// and the run is skipped. A job cannot make the daemon open a pipe or port
+/// of the job's choosing.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct EngineRef {
+    /// As `containers.engines` reports it.
+    pub endpoint: String,
+    /// The Docker context it was found through, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    /// What the engine was called when the job was made.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+}
+
+impl EngineRef {
+    /// How to name this engine to a person.
+    pub fn display(&self) -> &str {
+        if !self.label.is_empty() {
+            &self.label
+        } else if let Some(context) = self.context.as_deref().filter(|c| !c.is_empty()) {
+            context
+        } else {
+            &self.endpoint
+        }
+    }
+}
+
+/// What a [`JobContent::Containers`] job backs up, and how.
+///
+/// Containers are chosen by **name**, compose project or compose service,
+/// never by id: an id changes every time a container is recreated. A selector
+/// that matches nothing when the job runs is a warning on that run, and a run
+/// whose whole selection is gone fails rather than making an empty snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainerSource {
+    pub engine: EngineRef,
+    pub select: Vec<Selector>,
+    /// What to keep of each image.
+    #[serde(default)]
+    pub images: ImageMode,
+    /// Which named volumes to copy. [`VolumeMode::None`] is "without their
+    /// volumes": how each container is made, and nothing it stored.
+    #[serde(default)]
+    pub volumes: VolumeMode,
+    /// Volumes to copy that no selected container mounts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_volumes: Vec<String>,
+    /// What happens to a container while its volumes are copied.
+    #[serde(default)]
+    pub consistency: Consistency,
+    /// Stop recognised database images whatever `consistency` says.
+    #[serde(default = "default_true")]
+    pub always_stop_databases: bool,
+    /// Which containers are interrupted together.
+    #[serde(default)]
+    pub grouping: Grouping,
+    /// Seconds a container gets to stop before its engine kills it, unless
+    /// the container declares its own.
+    #[serde(default = "default_stop_timeout")]
+    pub stop_timeout_secs: u32,
+    #[serde(default = "default_true")]
+    pub include_compose_files: bool,
+    /// Different choices for single containers, keyed by compose identity
+    /// (`project/service/1`) or name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub overrides: BTreeMap<String, ContainerOverride>,
+}
+
+fn default_stop_timeout() -> u32 {
+    DEFAULT_STOP_TIMEOUT_SECS
+}
+
+impl ContainerSource {
+    /// A source with the given defaults and nothing selected yet.
+    pub fn with_defaults(engine: EngineRef, defaults: &ContainerSettings) -> ContainerSource {
+        ContainerSource {
+            engine,
+            select: Vec::new(),
+            images: defaults.images,
+            volumes: VolumeMode::All,
+            extra_volumes: Vec::new(),
+            consistency: defaults.consistency,
+            always_stop_databases: defaults.always_stop_databases,
+            grouping: Grouping::default(),
+            stop_timeout_secs: defaults.stop_timeout_secs,
+            include_compose_files: true,
+            overrides: BTreeMap::new(),
+        }
+    }
+
+    /// A job's settings as the planner takes them.
+    pub fn options(&self) -> crate::containers::plan::BackupOptions {
+        crate::containers::plan::BackupOptions {
+            select: self.select.clone(),
+            extra_volumes: self.extra_volumes.clone(),
+            images: self.images,
+            volumes: self.volumes.clone(),
+            consistency: self.consistency,
+            always_stop_databases: self.always_stop_databases,
+            grouping: self.grouping,
+            stop_timeout_secs: self.stop_timeout_secs,
+            include_compose_files: self.include_compose_files,
+            overrides: self.overrides.clone(),
+            ..crate::containers::plan::BackupOptions::default()
+        }
+    }
+
+    /// One line saying what is selected, for a list.
+    pub fn subject(&self) -> String {
+        let mut parts: Vec<String> = self
+            .select
+            .iter()
+            .map(|selector| match selector {
+                Selector::All => "every container".to_string(),
+                Selector::Container(name) => name.clone(),
+                Selector::ComposeProject(project) => format!("project {project}"),
+                Selector::ComposeService { project, service } => format!("{project}/{service}"),
+            })
+            .collect();
+        parts.extend(self.extra_volumes.iter().map(|v| format!("volume {v}")));
+        if parts.is_empty() {
+            "nothing".to_string()
+        } else {
+            parts.join(", ")
+        }
+    }
+}
+
+/// What a scheduled whole-distribution backup does when the distribution is
+/// running.
+///
+/// `wsl --export` **force-stops the distribution**: every terminal, server
+/// and editor session in it ends. So a run that starts at two in the morning
+/// has to decide what to do about one that is in use, and that decision is
+/// the job's. A run a person started by hand has made it already and exports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WhenRunning {
+    /// Wait for it to stop, up to [`WslSource::wait_minutes`], then skip the
+    /// run.
+    #[default]
+    WaitThenSkip,
+    /// Skip the run at once.
+    Skip,
+    /// Export it, closing everything running in it.
+    ExportAnyway,
+}
+
+/// How a distribution is captured. One way so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WslMode {
+    /// `wsl --export` to an uncompressed tar: the whole distribution, in the
+    /// form `wsl --import` takes back. Stops the distribution.
+    #[default]
+    FullExport,
+}
+
+/// What a [`JobContent::Wsl`] job backs up, and how.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WslSource {
+    /// The distribution's name, as `wsl --list` gives it.
+    pub distro: String,
+    #[serde(default)]
+    pub mode: WslMode,
+    #[serde(default)]
+    pub when_running: WhenRunning,
+    #[serde(default = "default_wsl_wait")]
+    pub wait_minutes: u32,
+    /// Start the distribution again after the export, if it was running
+    /// before. That boots it; whatever was running inside is not brought
+    /// back.
+    #[serde(default = "default_true")]
+    pub start_again: bool,
+}
+
+fn default_wsl_wait() -> u32 {
+    DEFAULT_WSL_WAIT_MINUTES
+}
+
+impl WslSource {
+    pub fn with_defaults(distro: impl Into<String>, defaults: &ContainerSettings) -> WslSource {
+        WslSource {
+            distro: distro.into(),
+            mode: WslMode::default(),
+            when_running: defaults.wsl_when_running,
+            wait_minutes: defaults.wsl_wait_minutes,
+            start_again: defaults.wsl_start_again,
         }
     }
 }
@@ -1755,6 +2107,14 @@ pub struct Job {
     /// The folders this job protects. Empty for a job whose
     /// [`content`](Job::content) is prepared at run time instead.
     pub sources: Vec<Source>,
+    /// Which containers, and how. Present exactly when `content` is
+    /// [`JobContent::Containers`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub containers: Option<ContainerSource>,
+    /// Which distribution, and how. Present exactly when `content` is
+    /// [`JobContent::Wsl`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wsl: Option<WslSource>,
     /// One job fans out to every destination listed here — typically a fast
     /// local repo, a OneDrive repo, and an offsite S3 bucket.
     pub destination_ids: Vec<Uuid>,
@@ -2279,6 +2639,8 @@ mod tests {
     fn job(name: &str) -> Job {
         Job {
             content: crate::model::JobContent::Files,
+            containers: None,
+            wsl: None,
             id: Uuid::new_v4(),
             name: name.into(),
             project_id: None,

@@ -288,6 +288,8 @@ fn offer_first_job(ctx: &mut Ctx, daemon: &Daemon) -> CliResult<()> {
     let all_destinations = destinations(daemon)?;
     let job = superbackup_core::model::Job {
         content: superbackup_core::model::JobContent::Files,
+        containers: None,
+        wsl: None,
         id: uuid::Uuid::new_v4(),
         name: name.clone(),
         project_id: None,

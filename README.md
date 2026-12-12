@@ -71,7 +71,14 @@ in S3. It knows what a build cache is and skips it.
 - **Docker containers and WSL distributions, in view** — every engine on the
   machine and what is in it: containers, Compose projects, volumes, images,
   networks, the end of a log; and start, stop and restart for one container
-  at a time. Backing them up comes next and is not in this release.
+  at a time.
+- **Containers and WSL distributions, backed up** — a job can be chosen
+  containers, with or without their volumes and images, or one WSL
+  distribution whole. A backup that copies a volume stops what writes to it,
+  starts it again before anything is uploaded, and starts it again after a
+  crash too. `containers plan` says what a run would stop, and for how long,
+  before one is made. From the command line in this release; restoring them
+  is not in it yet.
 - **A CLI built for automation** — `--json` everywhere, meaningful exit codes,
   and a self-describing command schema.
 
@@ -139,7 +146,27 @@ superbackup wsl list            # WSL distributions
 nothing, they never show the value of an environment variable, and there is no
 way to name more than one container at a time. `superbackup containers --help`
 lists the rest: `engines`, `projects`, `volumes`, `images`, `networks`,
-`sizes`, `terminal`.
+`sizes`, `terminal`, `plan`.
+
+Backing containers or a WSL distribution up is a job like any other, made with
+`job add` and run with `run`:
+
+```bash
+superbackup job add --name shop --compose-project shop -d nas   # also --container, --compose-service, --all-containers
+superbackup containers plan shop    # which containers stop, in what order, for how long; changes nothing
+superbackup run shop --wait
+superbackup job add --name ubuntu --wsl Ubuntu -d nas
+superbackup wsl plan ubuntu         # an export stops the distribution: what a run would do about that
+```
+
+`--volumes none` keeps how each container is made and nothing it stored;
+`--images full` keeps each image itself, so a restore needs no registry;
+`--while-copying pause|live` trades certainty for less interruption. A job of
+either kind goes to a repository destination: a plain folder copy is refused,
+because nothing written to one is encrypted and a container's description
+holds its passwords. `run --dry-run` is refused for these jobs — the plan is
+the rehearsal. The defaults a new job starts from are settings:
+`superbackup config show` lists them under `containers.`.
 
 **For agents:** every command takes `--json` and returns a stable envelope with
 a machine-readable `error.code`. `superbackup schema --json` emits the entire

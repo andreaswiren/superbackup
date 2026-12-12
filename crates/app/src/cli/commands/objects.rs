@@ -7,8 +7,9 @@ use superbackup_core::error::ErrorCode;
 use superbackup_core::ipc::protocol::{Request, SecretString};
 use superbackup_core::model::{
     default_s3_prefix, normalise_prefix, Destination, DestinationKind, EncryptionAlgorithm,
-    EncryptionSettings, ExclusionSet, HashAlgorithm, Job, PassphraseSource, ProviderKind,
-    RetentionPolicy, S3Credentials, S3Flavour, SecretRef, Source, Splitter, StorageProvider,
+    EncryptionSettings, ExclusionSet, HashAlgorithm, Job, JobContent, PassphraseSource,
+    ProviderKind, RetentionPolicy, S3Credentials, S3Flavour, SecretRef, Selector, Source, Splitter,
+    StorageProvider,
 };
 
 use crate::cli::args::{
@@ -24,7 +25,9 @@ use crate::cli::format::{self, Cell, Colour, Column, Table};
 use crate::cli::output::{CliError, CliResult, Outcome};
 use crate::cli::{prompt, resolve, schedule};
 
-use super::{destinations, jobs, providers, resolve_destination, resolve_job, resolve_provider};
+use super::{
+    containers, destinations, jobs, providers, resolve_destination, resolve_job, resolve_provider,
+};
 
 // ---------------------------------------------------------------------------
 // Shared helpers
@@ -179,6 +182,17 @@ fn job_show(ctx: &mut Ctx, daemon: &Daemon, needle: &str) -> CliResult<Outcome> 
     } else if job.sources.is_empty() {
         ctx.ui.line("  none - this job would back up nothing");
     }
+    if let Some(source) = &job.containers {
+        containers::describe_container_source(ctx, source, pad);
+        ctx.ui.line(format!(
+            "  `superbackup containers plan {}` says what a run would stop, and for how long.",
+            job.name
+        ));
+    }
+    if let Some(source) = &job.wsl {
+        containers::describe_wsl_source(ctx, source, pad);
+        ctx.ui.line(format!("  `superbackup wsl plan {}` says what a run would do now.", job.name));
+    }
 
     ctx.ui.blank();
     ctx.ui.heading("Destinations");
@@ -226,7 +240,56 @@ fn job_add(ctx: &mut Ctx, daemon: &Daemon, args: JobAddArgs) -> CliResult<Outcom
         None => superbackup_core::model::Schedule::default(),
     };
 
-    let mut exclusions = template_exclusions(args.template);
+    // What the job backs up. Folders unless it was told containers or a
+    // distribution, and then never a mixture: the parser has already refused
+    // `--source` beside either.
+    let content = if args.wsl.is_some() {
+        JobContent::Wsl
+    } else if containers::selects_containers(&args.select) {
+        JobContent::Containers
+    } else {
+        JobContent::Files
+    };
+    if content != JobContent::Containers {
+        if let Some(flag) = containers::given_container_option(&args.how) {
+            return Err(CliError::usage(format!("{flag} is for a job that backs up containers"))
+                .with_hint("Say which with --compose-project, --container or --all-containers."));
+        }
+        if args.select.engine.is_some() {
+            return Err(CliError::usage("--engine is for a job that backs up containers")
+                .with_hint("Say which with --compose-project, --container or --all-containers."));
+        }
+    }
+    if content != JobContent::Wsl {
+        if let Some(flag) = containers::given_wsl_option(&args.wsl_how) {
+            return Err(CliError::usage(format!(
+                "{flag} is for a job that backs up a WSL distribution"
+            ))
+            .with_hint("Say which with --wsl DISTRO."));
+        }
+    }
+    if content != JobContent::Files && !args.excludes.is_empty() {
+        return Err(CliError::usage(format!(
+            "--exclude is for folders; a {} backup has no files to leave out",
+            content.noun()
+        )));
+    }
+    let container_source = match content {
+        JobContent::Containers => {
+            Some(containers::container_source(daemon, &args.select, &args.how)?)
+        }
+        _ => None,
+    };
+    let wsl_source = match &args.wsl {
+        Some(distro) => Some(containers::wsl_source(daemon, distro, &args.wsl_how)?),
+        None => None,
+    };
+
+    let mut exclusions = if content == JobContent::Files {
+        template_exclusions(args.template)
+    } else {
+        ExclusionSet::default()
+    };
     exclusions.patterns.extend(args.excludes.iter().cloned());
 
     let project_id = match &args.project {
@@ -240,7 +303,9 @@ fn job_add(ctx: &mut Ctx, daemon: &Daemon, args: JobAddArgs) -> CliResult<Outcom
     };
 
     let job = Job {
-        content: superbackup_core::model::JobContent::Files,
+        content,
+        containers: container_source,
+        wsl: wsl_source,
         // Replaced by the daemon; sent so the object is complete.
         id: Uuid::new_v4(),
         name: args.name.clone(),
@@ -266,6 +331,25 @@ fn job_add(ctx: &mut Ctx, daemon: &Daemon, args: JobAddArgs) -> CliResult<Outcom
     ctx.ui.line(format!("  Schedule      {}", schedule::describe(&created.schedule)));
     for source in &created.sources {
         ctx.ui.line(format!("  Backs up      {}", source.path.display()));
+    }
+    if let Some(source) = &created.containers {
+        ctx.ui.line(format!("  Backs up      {} on {}", source.subject(), source.engine.display()));
+    }
+    if let Some(source) = &created.wsl {
+        ctx.ui.line(format!("  Backs up      the WSL distribution {}, whole", source.distro));
+    }
+    match created.content {
+        JobContent::Containers => ctx.ui.note(format!(
+            "`superbackup containers plan {}` says what a run would stop, and for how long, \
+             before one is made.",
+            created.name
+        )),
+        JobContent::Wsl => ctx.ui.note(format!(
+            "Exporting a distribution stops it and everything running in it. `superbackup wsl \
+             plan {}` says what a run would do now.",
+            created.name
+        )),
+        _ => {}
     }
     if created.destination_ids.is_empty() {
         // Silence here would let somebody believe they are protected.
@@ -303,6 +387,84 @@ fn job_edit(ctx: &mut Ctx, daemon: &Daemon, args: JobEditArgs) -> CliResult<Outc
     if let Some(name) = &args.name {
         changes.push(format!("renamed to {name}"));
         job.name = name.clone();
+    }
+
+    // Options that belong to one kind of job are refused on another, rather
+    // than stored where nothing would ever read them.
+    let selecting = !(args.add_containers.is_empty()
+        && args.remove_containers.is_empty()
+        && args.add_compose_projects.is_empty()
+        && args.remove_compose_projects.is_empty());
+    let container_flag =
+        containers::given_container_option(&args.how).or(selecting.then_some("--add-container"));
+    match (job.containers.as_mut(), container_flag) {
+        (None, Some(flag)) => {
+            return Err(CliError::usage(format!(
+                "{} does not back up containers, so {flag} means nothing to it",
+                job.name
+            )));
+        }
+        (Some(source), _) => {
+            for name in &args.add_containers {
+                let selector = Selector::Container(name.clone());
+                if !source.select.contains(&selector) {
+                    changes.push(format!("added container {name}"));
+                    source.select.push(selector);
+                }
+            }
+            for project in &args.add_compose_projects {
+                let selector = Selector::ComposeProject(project.clone());
+                if !source.select.contains(&selector) {
+                    changes.push(format!("added Compose project {project}"));
+                    source.select.push(selector);
+                }
+            }
+            let removals = args
+                .remove_containers
+                .iter()
+                .map(|name| (Selector::Container(name.clone()), format!("container {name}")))
+                .chain(args.remove_compose_projects.iter().map(|project| {
+                    (
+                        Selector::ComposeProject(project.clone()),
+                        format!("Compose project {project}"),
+                    )
+                }));
+            for (selector, what) in removals {
+                let before = source.select.len();
+                source.select.retain(|s| *s != selector);
+                if source.select.len() == before {
+                    return Err(CliError::usage(format!(
+                        "{what} is not something {} selects",
+                        job.name
+                    ))
+                    .with_hint(format!("It selects: {}.", source.subject())));
+                }
+                changes.push(format!("removed {what}"));
+            }
+            containers::apply_container_options(source, &args.how, &mut changes);
+        }
+        (None, None) => {}
+    }
+    match (job.wsl.as_mut(), containers::given_wsl_option(&args.wsl_how)) {
+        (None, Some(flag)) => {
+            return Err(CliError::usage(format!(
+                "{} does not back up a WSL distribution, so {flag} means nothing to it",
+                job.name
+            )));
+        }
+        (Some(source), _) => containers::apply_wsl_options(source, &args.wsl_how, &mut changes),
+        (None, None) => {}
+    }
+    if job.content.is_prepared() && !(args.add_sources.is_empty() && args.remove_sources.is_empty())
+    {
+        return Err(CliError::usage(format!(
+            "{} is a {} backup and has no source folders",
+            job.name,
+            job.content.noun()
+        ))
+        .with_hint(
+            "Folders are backed up by a job of their own: `superbackup job add --source`.",
+        ));
     }
     for path in &args.add_sources {
         let path = absolute(path);

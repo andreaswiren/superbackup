@@ -125,6 +125,8 @@ fn drive_destination(name: &str, provider_id: Uuid, folder_id: &str) -> Destinat
 fn job(destinations: Vec<Uuid>) -> Job {
     Job {
         content: JobContent::Files,
+        containers: None,
+        wsl: None,
         id: Uuid::new_v4(),
         name: "dev-code".into(),
         project_id: None,

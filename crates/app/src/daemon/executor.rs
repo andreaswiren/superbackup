@@ -416,6 +416,28 @@ impl KopiaExecutor {
                 ));
             }
 
+            // Volume tars, image tars and distribution exports are a few very
+            // large files that change a little between runs. They need a
+            // small splitter and no compression, or every run uploads most of
+            // them again. A failure is a warning for the same reason the one
+            // above is — and it says what it costs, because "the backup
+            // worked" and "the backup is growing by the size of the volume
+            // every night" are both true at once when this did not take.
+            if request.label.profile == superbackup_core::engine::SourceProfile::Archives {
+                if let Err(e) = driver.apply_archive_policy(&source.path, &policy_ctx).await {
+                    if e.failure == KopiaFailure::Cancelled {
+                        request.progress.finish(total.clone());
+                        return Err(ExecutorError::cancelled());
+                    }
+                    warnings.push(format!(
+                        "The repository could not be told how to store large archives ({}). The \
+                         backup is complete, but what did not change since the last run may be \
+                         uploaded again.",
+                        e.message
+                    ));
+                }
+            }
+
             let (events, rx) = EventSink::channel(PROGRESS_BUFFER);
             let pump = spawn_progress_pump(rx, request.progress.clone());
             let ctx = RunContext::new()
@@ -423,12 +445,17 @@ impl KopiaExecutor {
                 .with_events(events)
                 .with_current_path(source.path.display().to_string());
 
+            let mut tags = vec![
+                ("superbackup-job".to_string(), request.job_id.to_string()),
+                ("superbackup-run".to_string(), request.run_id.to_string()),
+            ];
+            tags.extend(request.label.tags.iter().cloned());
             let options = SnapshotOptions {
-                description: Some(format!("superbackup: {}", request.job_name)),
-                tags: vec![
-                    ("superbackup-job".to_string(), request.job_id.to_string()),
-                    ("superbackup-run".to_string(), request.run_id.to_string()),
-                ],
+                description: Some(match &request.label.description {
+                    Some(description) => description.clone(),
+                    None => format!("superbackup: {}", request.job_name),
+                }),
+                tags,
                 // A source tree the user cannot read in full is a warning, not
                 // a reason to abandon the other nine sources.
                 fail_fast: false,

@@ -128,9 +128,8 @@ Nothing yet.
   superbackup wsl list | terminal NAME
   ```
 
-  **Nothing is backed up yet, and nothing can be removed.** There is no
-  delete, no prune, no pull and no exec. `terminal` prints the command that
-  opens a shell and does not run it.
+  **Nothing can be removed.** There is no delete, no prune, no pull and no
+  exec. `terminal` prints the command that opens a shell and does not run it.
 
   **A container is named by its id and never by its name**, one at a time. A
   name can pass to a different container between looking at a list and
@@ -154,6 +153,89 @@ Nothing yet.
   service under the system account it says that it cannot see that user's
   Docker contexts or WSL distributions from there, instead of reporting that
   there are none.
+
+- **Containers and a WSL distribution can be backed up.** A job can now be
+  "these containers" or "this WSL distribution" instead of folders. It is
+  made and run from the command line in this version; the window does not
+  yet have a page for making one. A job made here is listed there, and its
+  editor keeps what the job selects exactly as it is.
+
+  ```
+  superbackup job add --name shop --compose-project shop -d nas
+  superbackup job add --name db   --container shop-db-1 --images full -d nas
+  superbackup job add --name ubuntu --wsl Ubuntu --when-running skip -d nas
+  superbackup containers plan shop      # what a run would stop, for how long
+  superbackup wsl plan ubuntu
+  superbackup run shop --wait
+  ```
+
+  *A containers job* keeps, for each container it selects — by name, Compose
+  project or Compose service, never by id — the container exactly as the
+  engine describes it, its named volumes, its Compose files where they can be
+  read, and either its image or the image's name and digest. Folders of yours
+  that a container mounts are named in the backup and not copied; a folder
+  job backs those up.
+
+  **A backup that copies a volume stops what writes to it.** Containers are
+  stopped, whatever depends on another first; each volume is copied to a
+  staging folder on this computer; and the containers are started again in
+  the reverse order *before anything is uploaded*, so they are down for the
+  copy and not for the upload. `--while-copying pause` freezes them instead.
+  `--while-copying live` copies while they run: such a copy may not open,
+  and both the plan and the backup's own record say which volumes were
+  copied that way. A recognised database is stopped regardless, unless that
+  is switched off in Settings. A container the job does not select is never
+  stopped, even when it shares a volume with one that is: that volume is
+  copied as it is and the run carries a warning.
+
+  **`containers plan` is the rehearsal.** It reads the engine and says which
+  containers would be stopped and in what order, how long each is given to
+  exit, which volumes and images would be copied, how much local disk that
+  needs and how much is free, and a range for how long things would be down.
+  It changes nothing. `run --dry-run` is refused for these jobs and points
+  here, because preparing the backup is the part that stops things.
+
+  **What a backup stopped, it starts again — including after a crash.**
+  Before each stop superbackup writes down what it is about to stop. A
+  cancelled run, a run that hits its time limit and a run whose copy fails
+  all start their containers again before they end. If superbackup or the
+  computer dies mid-run, the next start reads what was written down — before
+  any scheduled job runs — starts what is still stopped, and records the run
+  as one that did not finish. When the engine is not up yet (superbackup
+  usually starts before Docker Desktop at login) it tries again every minute
+  for an hour, and before every containers backup. A container somebody has
+  started or removed in the meantime is left alone. `doctor` shows anything
+  still owed, and `doctor --fix` tries again.
+
+  In the activity log a stop made by a backup reads "shop-db-1 was stopped by
+  the backup shop" (`containers.stopped_for_backup`), and is a different kind
+  from one you made yourself.
+
+  *A WSL job* exports one distribution whole. **An export stops the
+  distribution and everything running in it** — every terminal, server and
+  editor session. So a scheduled run that finds it running waits for it to
+  stop (thirty minutes unless told otherwise) and then skips; `--when-running
+  skip` skips at once and `--when-running export` exports regardless. A run
+  you start by hand exports. A distribution that was running is started
+  again afterwards unless the job says not to — which boots it, and does not
+  bring back what was running inside. Docker Desktop's and Rancher Desktop's
+  own distributions are refused: exporting one would stop the engine.
+
+  **A plain folder copy is refused as a destination** for both kinds of job.
+  A container's description holds its environment variables, which is where
+  its passwords are, and a distribution holds a whole home directory; a
+  folder mirror encrypts nothing. These backups go to a repository.
+
+  Volumes and exports are stored so that an unchanged one costs almost
+  nothing the second time: each job stages at the same path on every run, and
+  Kopia is told to cut these archives into small pieces and not to compress
+  them. A run refuses to start, before stopping anything, when the staging
+  folder's disk has less room than the copy needs, and says how much it needs
+  and how much there is.
+
+  Settings › Containers & WSL are now real settings of the background
+  service — `superbackup config show` lists them under `containers.` — and a
+  new job starts from them.
 
 - **Starting a job begins with one question.** `New job`, `Ctrl+N` and every
   other way of starting one open a page that asks what you want to back up:
@@ -272,7 +354,9 @@ Nothing yet.
 - The Containers and WSL groups, the engine card and Settings → Containers &
   WSL are drawn but not yet connected to the background service: on a real
   machine the two groups stay hidden, and what is chosen on that page is
-  remembered by the window and acted on by nothing yet.
+  remembered by the window only. The settings themselves now exist in the
+  background service and are what a backup uses; until the page is bound to
+  them, change them with `superbackup config set containers.…`.
 - Kopia lists its Google Drive backend as not actively maintained. It works
   with the version superbackup installs; the Drive app's folder is the other
   route if that ever changes. Nobody has yet signed in to a real Google
@@ -280,11 +364,32 @@ Nothing yet.
   tested against a stand-in for Google, and the first real sign-in is the
   owner's.
 
-- **Backing up a container or a WSL distribution is not in this version
-  yet.** They can be listed, and a container started and stopped, from the
-  command line. The part that copies them — the plan for stopping and
-  copying, the journal that restarts whatever a crash left stopped — is in
-  the source tree and tested, and nothing reaches it yet.
+- **What has and has not been tried of container and WSL backups.** The whole
+  path — plan, stop, copy, start, crash recovery, the export of a
+  distribution — is tested against stand-ins for the engine and for
+  `wsl.exe`, on Windows. On a real engine it has backed up one container and
+  one small volume, both made for the purpose: stopped, copied, started
+  again, with everything else on the engine checked to be untouched. Pausing,
+  several containers at once, large volumes, saving an image, and a crash in
+  the middle have been tried against the stand-in only. **No real WSL
+  distribution has been exported by this
+  code.** `wsl --export` is known from Microsoft's documentation and from
+  what `wsl --help` prints; how long a real export takes, what a cancelled
+  one leaves behind, and whether a distribution always boots again
+  afterwards are not known from experience. The downtime `wsl plan` prints is
+  an estimate from the size of the distribution's disk. Try a WSL job first
+  on a distribution you can afford to have stopped. The sizes a second
+  backup adds to a repository were measured for the design, with Kopia
+  directly, and have not been measured through a job.
+- **Restoring a container or a distribution is not in this version.** A
+  backup made now is complete and documented from the inside: each snapshot
+  carries a `RESTORE.txt` saying what each file is and which `docker` and
+  `wsl` commands put it back by hand.
+- A containers backup leaves one thing on the engine: an empty image named
+  `superbackup/helper:1`, which it builds there itself (nothing is
+  downloaded) to make the never-started container it reads a volume
+  through. That container is removed after each volume; the image is left,
+  because superbackup removes no image.
 
 ## [0.11.1] - 2026-12-10
 

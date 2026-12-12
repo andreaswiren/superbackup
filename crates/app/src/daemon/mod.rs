@@ -37,6 +37,7 @@
 //! **Shutdown unwinds in the reverse order.** Stop accepting, stop the engine,
 //! let in-flight runs unwind (or cancel them), flush state, drop the lock.
 
+pub mod container_backup;
 pub mod containers;
 pub mod content;
 pub mod dryrun;
@@ -305,6 +306,13 @@ pub async fn run(
 
     // 6. kopia, in the background. A failure here must not stop the daemon.
     let kopia_task = spawn_kopia_setup(Arc::clone(&runtime));
+
+    // 6b. Whatever a backup that never finished left stopped is started
+    //     again, before there is a scheduler to start another. A crash in
+    //     the middle of a containers backup leaves somebody's database down,
+    //     and the journal is the only thing that remembers. An engine that
+    //     is not up yet is looked for again for a while.
+    container_backup::recover_at_start(&runtime).await;
 
     // 7. The engine.
     let clock = Arc::new(SystemClock::new());

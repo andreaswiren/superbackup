@@ -39,8 +39,8 @@ use superbackup_core::kopia::{
     cancellation, EventSink, KopiaEvent, RestoreOptions, RunContext, MINIMUM_KOPIA_VERSION,
 };
 use superbackup_core::model::{
-    Destination, DestinationKind, EncryptionSettings, Job, PauseState, ProviderKind, SecretRef,
-    Settings, StorageProvider,
+    ContainerSource, Destination, DestinationKind, EncryptionSettings, Job, JobContent, PauseState,
+    ProviderKind, SecretRef, Settings, StorageProvider, WslSource,
 };
 use superbackup_core::platform::{self, ServiceScope};
 use superbackup_core::secret::Secret;
@@ -1313,6 +1313,13 @@ impl Handler for DaemonHandler {
         // when this is a service account that cannot see the user's — that.
         // None of these can fail the run.
         checks.extend(self.runtime.containers.doctor_checks().await);
+        // And whether a backup that never finished still owes something a
+        // start. The fix is the same recovery the daemon runs when it starts.
+        let (journal, repaired) = super::container_backup::doctor_check(&self.runtime, fix).await;
+        if repaired {
+            fixed.push(journal.id.clone());
+        }
+        checks.push(journal);
 
         // Warnings do not clear `ok`; only failures do.
         let ok = !checks.iter().any(|c| c.status == CheckStatus::Fail);
@@ -1541,6 +1548,22 @@ impl Handler for DaemonHandler {
             return Err(Error::Locked);
         }
 
+        if dry_run && target.content.interrupts_services() {
+            // Said here, before a run exists, so the person asking gets the
+            // answer and the way forward as the reply and not as a failed
+            // run to go and read.
+            let plan = match target.content {
+                JobContent::Wsl => "wsl plan",
+                _ => "containers plan",
+            };
+            return Err(Error::Validation(format!(
+                "A {} backup cannot be rehearsed: preparing it is the part that stops things. \
+                 Ask for its plan instead (`superbackup {plan} {}`), which says what would be \
+                 stopped and for how long without touching anything.",
+                target.content.noun(),
+                target.name
+            )));
+        }
         if dry_run {
             return super::dryrun::start(&self.runtime, target).await;
         }
@@ -4535,6 +4558,24 @@ impl Handler for DaemonHandler {
 
     async fn list_wsl(&self, _ctx: &RequestContext) -> Result<WslDistrosReply> {
         Ok(self.runtime.containers.wsl().await)
+    }
+
+    async fn container_backup_plan(
+        &self,
+        _ctx: &RequestContext,
+        job: Option<String>,
+        source: Option<Box<ContainerSource>>,
+    ) -> Result<ContainerBackupPlanReply> {
+        super::container_backup::container_plan(&self.runtime, job, source).await
+    }
+
+    async fn wsl_backup_plan(
+        &self,
+        _ctx: &RequestContext,
+        job: Option<String>,
+        source: Option<Box<WslSource>>,
+    ) -> Result<WslBackupPlanReply> {
+        super::container_backup::wsl_plan(&self.runtime, job, source).await
     }
 
     async fn wsl_terminal(

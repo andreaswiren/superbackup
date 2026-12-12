@@ -180,6 +180,8 @@ pub fn destinations() -> Vec<Destination> {
 pub fn jobs() -> Vec<Job> {
     let base = |id: Uuid, name: &str| Job {
         content: superbackup_core::model::JobContent::Files,
+        containers: None,
+        wsl: None,
         id,
         name: name.into(),
         project_id: None,

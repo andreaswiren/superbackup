@@ -20,16 +20,23 @@
 
 use std::time::Duration;
 
+use superbackup_core::containers::manifest::VolumeConsistency;
 use superbackup_core::containers::view::{
     ContainerRow, DistroKind, DistroRunState, EngineStatus, LogStreamKind, PortRow, WslAvailability,
 };
 use superbackup_core::ipc::protocol::{
     ContainerActionReply, ContainerVerb, Request, TerminalReply,
 };
+use superbackup_core::model::{
+    Consistency, ContainerSettings, ContainerSource, EngineRef, ImageMode, Selector, VolumeMode,
+    WhenRunning, WslSource,
+};
 
 use crate::cli::args::{
-    ContainerIdArgs, ContainerLogsArgs, ContainerStopArgs, ContainersCommand, ContainersListArgs,
-    ContainersSizesArgs, EngineArg, WslCommand, WslTerminalArgs,
+    BackupPlanArgs, ConsistencyChoice, ContainerHowArgs, ContainerIdArgs, ContainerLogsArgs,
+    ContainerSelectArgs, ContainerStopArgs, ContainersCommand, ContainersListArgs,
+    ContainersSizesArgs, EngineArg, ImagesChoice, VolumesChoice, WhenRunningChoice, WslCommand,
+    WslHowArgs, WslTerminalArgs,
 };
 use crate::cli::client::{reply, Daemon, Start};
 use crate::cli::context::Ctx;
@@ -101,6 +108,7 @@ pub fn containers(ctx: &mut Ctx, command: ContainersCommand) -> CliResult<Outcom
             let request = Request::ContainersTerminal { engine: args.engine.engine, id: args.id };
             terminal(ctx, reply!(daemon, request, Terminal)?)
         }
+        ContainersCommand::Plan(args) => containers_plan(ctx, &daemon, args),
     }
 }
 
@@ -111,6 +119,7 @@ pub fn wsl(ctx: &mut Ctx, command: WslCommand) -> CliResult<Outcome> {
         WslCommand::Terminal(WslTerminalArgs { name, user }) => {
             terminal(ctx, reply!(daemon, Request::WslTerminal { name, user }, Terminal)?)
         }
+        WslCommand::Plan(args) => wsl_plan(ctx, &daemon, args),
     }
 }
 
@@ -732,6 +741,496 @@ fn wsl_list(ctx: &mut Ctx, daemon: &Daemon) -> CliResult<Outcome> {
     }
     truncated_warning(ctx, found.truncated, "distributions");
     Outcome::data(found)
+}
+
+// ---------------------------------------------------------------------------
+// Backup jobs: what one selects, and what running it would do
+// ---------------------------------------------------------------------------
+
+/// Whether `job add` was asked for a containers job.
+pub(super) fn selects_containers(select: &ContainerSelectArgs) -> bool {
+    select.all_containers
+        || !select.compose_projects.is_empty()
+        || !select.compose_services.is_empty()
+        || !select.containers.is_empty()
+}
+
+/// The first of the containers-only options that was given, for refusing it
+/// on a job it means nothing to.
+pub(super) fn given_container_option(how: &ContainerHowArgs) -> Option<&'static str> {
+    if how.volumes.is_some() {
+        Some("--volumes")
+    } else if how.images.is_some() {
+        Some("--images")
+    } else if how.while_copying.is_some() {
+        Some("--while-copying")
+    } else if how.stop_timeout.is_some() {
+        Some("--stop-timeout")
+    } else {
+        None
+    }
+}
+
+/// The same for the WSL-only options.
+pub(super) fn given_wsl_option(how: &WslHowArgs) -> Option<&'static str> {
+    if how.when_running.is_some() {
+        Some("--when-running")
+    } else if how.wait_minutes.is_some() {
+        Some("--wait-minutes")
+    } else if how.start_again.is_some() {
+        Some("--start-again")
+    } else {
+        None
+    }
+}
+
+/// The engine a new job is about: the one named, else the one `docker` uses.
+///
+/// Chosen here from what the daemon found, and stored by address. A name
+/// that matches nothing is a mistake to report now, not a job that skips
+/// every night.
+fn engine_for_job(daemon: &Daemon, wanted: Option<&str>) -> CliResult<EngineRef> {
+    let found = reply!(daemon, Request::ContainersEngines {}, ContainerEngines)?;
+    let chosen = match wanted {
+        Some(wanted) => found.engines.iter().find(|e| {
+            e.endpoint == wanted || e.context.as_deref() == Some(wanted) || e.label == wanted
+        }),
+        None => found
+            .engines
+            .iter()
+            .find(|e| e.current)
+            .or_else(|| (found.engines.len() == 1).then(|| &found.engines[0])),
+    };
+    let hint = "`superbackup containers engines` lists the engines found on this machine.";
+    match (chosen, wanted) {
+        (Some(engine), _) => Ok(EngineRef {
+            endpoint: engine.endpoint.clone(),
+            context: engine.context.clone(),
+            label: engine.label.clone(),
+        }),
+        (None, Some(wanted)) => Err(CliError::usage(format!(
+            "no Docker engine called `{}` was found on this machine",
+            plain(&wanted.chars().take(120).collect::<String>())
+        ))
+        .with_hint(hint)),
+        (None, None) if found.engines.is_empty() => Err(CliError::usage(
+            "no Docker engine was found on this machine, so there is nothing a containers job \
+             could back up",
+        )
+        .with_hint(hint)),
+        (None, None) => Err(CliError::usage(
+            "more than one Docker engine was found and none of them is the one `docker` uses; \
+             say which with --engine",
+        )
+        .with_hint(hint)),
+    }
+}
+
+/// The settings a new job starts from: Settings > Containers & WSL.
+fn container_defaults(daemon: &Daemon) -> CliResult<ContainerSettings> {
+    Ok(reply!(daemon, Request::SettingsGet {}, Settings)?.settings.containers)
+}
+
+/// What `job add` was asked to select, as the job stores it.
+pub(super) fn container_source(
+    daemon: &Daemon,
+    select: &ContainerSelectArgs,
+    how: &ContainerHowArgs,
+) -> CliResult<ContainerSource> {
+    let engine = engine_for_job(daemon, select.engine.as_deref())?;
+    let mut source = ContainerSource::with_defaults(engine, &container_defaults(daemon)?);
+    if select.all_containers {
+        source.select.push(Selector::All);
+    }
+    for project in &select.compose_projects {
+        source.select.push(Selector::ComposeProject(project.clone()));
+    }
+    for service in &select.compose_services {
+        let Some((project, service)) =
+            service.split_once('/').filter(|(p, s)| !p.is_empty() && !s.is_empty())
+        else {
+            return Err(CliError::usage(format!(
+                "`{}` is not a Compose service: it is written PROJECT/SERVICE",
+                plain(service)
+            ))
+            .with_hint("`superbackup containers projects` lists each project and its services."));
+        };
+        source
+            .select
+            .push(Selector::ComposeService { project: project.into(), service: service.into() });
+    }
+    for name in &select.containers {
+        source.select.push(Selector::Container(name.clone()));
+    }
+    apply_container_options(&mut source, how, &mut Vec::new());
+    Ok(source)
+}
+
+/// Apply the "how" options that were given, and say what each changed.
+pub(super) fn apply_container_options(
+    source: &mut ContainerSource,
+    how: &ContainerHowArgs,
+    changes: &mut Vec<String>,
+) {
+    if let Some(volumes) = how.volumes {
+        source.volumes = match volumes {
+            VolumesChoice::All => VolumeMode::All,
+            VolumesChoice::None => VolumeMode::None,
+        };
+        changes.push(format!("volumes: {}", volumes_text(&source.volumes)));
+    }
+    if let Some(images) = how.images {
+        source.images = match images {
+            ImagesChoice::Full => ImageMode::Full,
+            ImagesChoice::Reference => ImageMode::ReferenceOnly,
+            ImagesChoice::None => ImageMode::None,
+        };
+        changes.push(format!("images: {}", images_text(source.images)));
+    }
+    if let Some(consistency) = how.while_copying {
+        source.consistency = match consistency {
+            ConsistencyChoice::Stop => Consistency::Stop,
+            ConsistencyChoice::Pause => Consistency::Pause,
+            ConsistencyChoice::Live => Consistency::Live,
+        };
+        changes.push(format!("while copying: {}", consistency_text(source)));
+    }
+    if let Some(seconds) = how.stop_timeout {
+        source.stop_timeout_secs = seconds;
+        changes.push(format!("a container gets {seconds} seconds to stop"));
+    }
+}
+
+/// What `job add --wsl` was asked for, as the job stores it.
+pub(super) fn wsl_source(daemon: &Daemon, distro: &str, how: &WslHowArgs) -> CliResult<WslSource> {
+    let mut source = WslSource::with_defaults(distro, &container_defaults(daemon)?);
+    apply_wsl_options(&mut source, how, &mut Vec::new());
+    Ok(source)
+}
+
+pub(super) fn apply_wsl_options(
+    source: &mut WslSource,
+    how: &WslHowArgs,
+    changes: &mut Vec<String>,
+) {
+    if let Some(when) = how.when_running {
+        source.when_running = match when {
+            WhenRunningChoice::Wait => WhenRunning::WaitThenSkip,
+            WhenRunningChoice::Skip => WhenRunning::Skip,
+            WhenRunningChoice::Export => WhenRunning::ExportAnyway,
+        };
+    }
+    if let Some(minutes) = how.wait_minutes {
+        source.wait_minutes = minutes;
+    }
+    if how.when_running.is_some() || how.wait_minutes.is_some() {
+        changes.push(format!("on a schedule, when it is running: {}", when_running_text(source)));
+    }
+    if let Some(start_again) = how.start_again {
+        source.start_again = start_again;
+        changes.push(start_again_text(source).to_string());
+    }
+}
+
+fn volumes_text(volumes: &VolumeMode) -> String {
+    match volumes {
+        VolumeMode::All => "every named volume the chosen containers use".into(),
+        VolumeMode::Only(names) => format!("only {}", joined(names)),
+        VolumeMode::None => "none - how each container is made, and nothing it stored".into(),
+    }
+}
+
+fn images_text(images: ImageMode) -> &'static str {
+    match images {
+        ImageMode::Full => "the image itself, so a restore needs no network",
+        ImageMode::ReferenceOnly => {
+            "name and digest only, so a restore pulls it; an image no registry has is kept whole"
+        }
+        ImageMode::None => "not kept",
+    }
+}
+
+fn consistency_text(source: &ContainerSource) -> String {
+    let base = match source.consistency {
+        Consistency::Stop => "stopped, then started again",
+        Consistency::Pause => "paused, then resumed",
+        Consistency::Live => "left running - the copy may not open",
+    };
+    if source.always_stop_databases && source.consistency != Consistency::Stop {
+        format!("{base}; a recognised database is stopped regardless")
+    } else {
+        base.to_string()
+    }
+}
+
+fn when_running_text(source: &WslSource) -> String {
+    match source.when_running {
+        WhenRunning::WaitThenSkip => format!(
+            "wait up to {} for it to stop, then skip the run",
+            format::plural(source.wait_minutes as usize, "minute", "minutes")
+        ),
+        WhenRunning::Skip => "skip the run".into(),
+        WhenRunning::ExportAnyway => "export it anyway, closing everything running in it".into(),
+    }
+}
+
+fn start_again_text(source: &WslSource) -> &'static str {
+    if source.start_again {
+        "started again after the export, if it was running"
+    } else {
+        "left stopped after the export"
+    }
+}
+
+/// What a containers job backs up, as fields.
+pub(super) fn describe_container_source(ctx: &mut Ctx, source: &ContainerSource, pad: usize) {
+    ctx.ui.field("Containers", plain(&source.subject()), pad);
+    ctx.ui.field(
+        "Engine",
+        format!("{} ({})", plain(source.engine.display()), plain(&source.engine.endpoint)),
+        pad,
+    );
+    ctx.ui.field("Volumes", volumes_text(&source.volumes), pad);
+    if !source.extra_volumes.is_empty() {
+        ctx.ui.field("Also volumes", joined(&source.extra_volumes), pad);
+    }
+    ctx.ui.field("Images", images_text(source.images), pad);
+    ctx.ui.field("While copying", consistency_text(source), pad);
+    ctx.ui.field(
+        "Time to stop",
+        format!("{} seconds, unless a container declares its own", source.stop_timeout_secs),
+        pad,
+    );
+}
+
+/// What a WSL job backs up, as fields.
+pub(super) fn describe_wsl_source(ctx: &mut Ctx, source: &WslSource, pad: usize) {
+    ctx.ui.field("Distribution", plain(&source.distro), pad);
+    ctx.ui.field("Captured", "whole, by export - which stops it while it is exported", pad);
+    ctx.ui.field("On a schedule", format!("if it is running: {}", when_running_text(source)), pad);
+    ctx.ui.field("By hand", "it is exported whether it is running or not", pad);
+    ctx.ui.field("Afterwards", start_again_text(source), pad);
+}
+
+fn seconds_range(low: u64, high: u64) -> String {
+    let text = |s: u64| format::duration_secs(i64::try_from(s).unwrap_or(i64::MAX));
+    if low == high {
+        format!("about {}", text(low))
+    } else {
+        format!("between {} and {}", text(low), text(high))
+    }
+}
+
+fn free_text(free: Option<u64>) -> String {
+    match free {
+        Some(free) => format!("{} is free there", format::bytes(free)),
+        None => "how much is free there could not be read".to_string(),
+    }
+}
+
+fn containers_plan(ctx: &mut Ctx, daemon: &Daemon, args: BackupPlanArgs) -> CliResult<Outcome> {
+    let job = super::resolve_job(daemon, &args.job)?;
+    let plan = reply!(
+        daemon,
+        Request::ContainersBackupPlan { job: Some(job.id.to_string()), source: None },
+        ContainerBackupPlan
+    )?;
+    let pad = 14;
+
+    ctx.ui.heading(&format!("{} on {}", job.name, plain(&plan.engine_label)));
+    ctx.ui.line("  What a run started now would do. Nothing has been changed.");
+    ctx.ui.blank();
+
+    if plan.containers.iter().any(|c| c.order.is_some()) {
+        ctx.ui.field(
+            "Down for",
+            format!(
+                "{}, while {} copied to this computer's disk",
+                seconds_range(plan.downtime_low_secs, plan.downtime_high_secs),
+                if plan.volumes.len() == 1 { "the volume is" } else { "the volumes are" }
+            ),
+            pad,
+        );
+        ctx.ui.field("", "The upload comes afterwards, with everything running again.", pad);
+    } else {
+        ctx.ui.field("Down for", "nothing would be stopped or paused", pad);
+    }
+    ctx.ui.field(
+        "Local disk",
+        format!(
+            "{}{} needed in {}; {}",
+            if plan.unknown_sizes > 0 { "at least " } else { "" },
+            format::bytes(plan.staging_bytes),
+            plain(&plan.staging_dir),
+            free_text(plan.staging_free_bytes)
+        ),
+        pad,
+    );
+    ctx.ui.field(
+        "Repository",
+        format!(
+            "at most {} on a first run; later runs add what changed",
+            format::bytes(plan.repository_bytes_estimate)
+        ),
+        pad,
+    );
+
+    ctx.ui.blank();
+    let mut table = Table::new(vec![
+        Column::new("order").right(),
+        Column::new("container").flex(),
+        Column::new("id"),
+        Column::new("what happens").flex(),
+    ])
+    .empty_note("Nothing of this job's selection is on the engine now.");
+    for c in &plan.containers {
+        let what = match (c.action.as_str(), c.stop_timeout_secs) {
+            ("stop", Some(secs)) => {
+                format!("stopped (up to {secs} s to exit), then started again")
+            }
+            ("stop", None) => "stopped, then started again".to_string(),
+            ("pause", _) => "paused, then resumed".to_string(),
+            _ => "left as it is".to_string(),
+        };
+        table.push(vec![
+            Cell::new(c.order.map(|o| o.to_string()).unwrap_or_else(|| format::MISSING.into())),
+            Cell::new(plain(&c.name)),
+            Cell::new(short(&c.id)),
+            Cell::new(what),
+        ]);
+    }
+    ctx.ui.table(&table);
+
+    if !plan.volumes.is_empty() {
+        ctx.ui.blank();
+        let mut table = Table::new(vec![
+            Column::new("volume").flex(),
+            Column::new("size").right(),
+            Column::new("copied while").flex(),
+            Column::new("used by").flex(),
+        ]);
+        for v in &plan.volumes {
+            table.push(vec![
+                Cell::new(plain(&v.name)),
+                Cell::new(format::opt_bytes(v.bytes)),
+                match v.consistency {
+                    VolumeConsistency::Stopped => Cell::new("nothing writes to it"),
+                    VolumeConsistency::Paused => Cell::new("its containers are paused"),
+                    _ => Cell::coloured("something is writing to it", Colour::Yellow),
+                },
+                Cell::new(joined(&v.used_by)),
+            ]);
+        }
+        ctx.ui.table(&table);
+    }
+
+    if !plan.images.is_empty() {
+        ctx.ui.blank();
+        let mut table = Table::new(vec![
+            Column::new("image").flex(),
+            Column::new("kept as"),
+            Column::new("size").right(),
+        ]);
+        for i in &plan.images {
+            table.push(vec![
+                Cell::new(plain(&i.reference)),
+                Cell::new(if i.archived { "the image itself" } else { "name and digest" }),
+                Cell::new(format::opt_bytes(i.bytes)),
+            ]);
+        }
+        ctx.ui.table(&table);
+    }
+
+    if !plan.steps.is_empty() {
+        ctx.ui.blank();
+        ctx.ui.heading("In this order");
+        for (n, step) in plan.steps.iter().enumerate() {
+            ctx.ui.line(format!("  {:>2}. {}", n + 1, plain(&step.text)));
+        }
+    }
+
+    for note in &plan.notes {
+        ctx.ui.note(plain(note));
+    }
+    for warning in &plan.warnings {
+        ctx.ui.warn(plain(warning));
+    }
+    if let Some(refusal) = &plan.refusal {
+        ctx.ui.warn(format!(
+            "a run started now would stop before touching anything: {}",
+            plain(refusal)
+        ));
+    }
+    Outcome::data(plan)
+}
+
+fn wsl_plan(ctx: &mut Ctx, daemon: &Daemon, args: BackupPlanArgs) -> CliResult<Outcome> {
+    let job = super::resolve_job(daemon, &args.job)?;
+    let plan = reply!(
+        daemon,
+        Request::WslBackupPlan { job: Some(job.id.to_string()), source: None },
+        WslBackupPlan
+    )?;
+    let pad = 14;
+
+    ctx.ui.heading(&format!("{}: the WSL distribution {}", job.name, plain(&plan.distro)));
+    ctx.ui.line("  What a run started now would do. Nothing has been changed.");
+    ctx.ui.blank();
+    ctx.ui.field(
+        "Now",
+        if plan.would_stop {
+            format!("{} - an export stops it and everything running in it", plain(&plan.state))
+        } else {
+            plain(&plan.state)
+        },
+        pad,
+    );
+    ctx.ui.field("On a schedule", plain(&plan.scheduled), pad);
+    ctx.ui.field("By hand", plain(&plan.by_hand), pad);
+    ctx.ui.field(
+        "Afterwards",
+        if plan.starts_again {
+            "started again, if it was running. What was running inside does not come back."
+        } else {
+            "left stopped"
+        },
+        pad,
+    );
+    if let (Some(low), Some(high)) = (plan.downtime_low_secs, plan.downtime_high_secs) {
+        ctx.ui.field(
+            "Down for",
+            format!("{} - an estimate from its size", seconds_range(low, high)),
+            pad,
+        );
+    }
+    ctx.ui.field("Its disk", format::opt_bytes(plan.disk_bytes), pad);
+    ctx.ui.field(
+        "Local disk",
+        match plan.staging_bytes {
+            Some(bytes) => format!(
+                "{} needed in {}; {}",
+                format::bytes(bytes),
+                plain(&plan.staging_dir),
+                free_text(plan.staging_free_bytes)
+            ),
+            None => format!(
+                "its size is not known, so neither is what {} needs; {}",
+                plain(&plan.staging_dir),
+                free_text(plan.staging_free_bytes)
+            ),
+        },
+        pad,
+    );
+    for warning in &plan.warnings {
+        ctx.ui.warn(plain(warning));
+    }
+    if let Some(refusal) = &plan.refusal {
+        ctx.ui.warn(format!(
+            "a run started now would stop before touching anything: {}",
+            plain(refusal)
+        ));
+    }
+    Outcome::data(plan)
 }
 
 #[cfg(test)]

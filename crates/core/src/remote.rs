@@ -1147,6 +1147,8 @@ mod tests {
         let mut local = Config::default();
         let mut job = crate::model::Job {
             content: crate::model::JobContent::Files,
+            containers: None,
+            wsl: None,
             id: Uuid::from_u128(1),
             name: "nightly".into(),
             project_id: None,

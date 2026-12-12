@@ -58,6 +58,10 @@ pub fn default_path(data_dir: &Path) -> PathBuf {
     data_dir.join("containers").join(FILE_NAME)
 }
 
+/// What stands where an engine's address would, in an entry about a WSL
+/// distribution. Not an address anything can be connected to.
+pub const WSL_ENDPOINT: &str = "wsl";
+
 /// What an entry records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -68,6 +72,13 @@ pub enum EntryKind {
     Paused,
     /// A helper container of ours exists. Undo: remove it.
     Helper,
+    /// We are about to export this WSL distribution, which stops it, and it
+    /// was running. Undo: start it. The entry's `endpoint` is
+    /// [`WSL_ENDPOINT`] and its `container_id` is the distribution's name.
+    ///
+    /// A version that does not know this kind reads it as `Unknown` and
+    /// leaves it in the file, which is right: it could not have made it.
+    Distro,
     /// Written by a newer version. Kept, never acted on.
     #[serde(other)]
     Unknown,
@@ -150,6 +161,8 @@ pub struct Recovery {
     pub resume: Vec<Entry>,
     /// Helper containers to remove.
     pub helpers: Vec<Entry>,
+    /// WSL distributions to start again.
+    pub distros: Vec<Entry>,
     /// Entries of a kind this version does not know. Left in the file.
     pub unknown: usize,
     pub damage: Option<Damage>,
@@ -157,7 +170,10 @@ pub struct Recovery {
 
 impl Recovery {
     pub fn is_empty(&self) -> bool {
-        self.resume.is_empty() && self.helpers.is_empty() && self.damage.is_none()
+        self.resume.is_empty()
+            && self.helpers.is_empty()
+            && self.distros.is_empty()
+            && self.damage.is_none()
     }
 }
 
@@ -316,6 +332,7 @@ impl Journal {
             match entry.kind {
                 EntryKind::Stopped | EntryKind::Paused => recovery.resume.push(entry),
                 EntryKind::Helper => recovery.helpers.push(entry),
+                EntryKind::Distro => recovery.distros.push(entry),
                 EntryKind::Unknown => recovery.unknown += 1,
             }
         }

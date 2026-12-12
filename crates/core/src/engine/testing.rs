@@ -59,6 +59,7 @@ pub struct MockCall {
     pub attempt: u32,
     pub sources: Vec<PathBuf>,
     pub bandwidth: ResolvedBandwidth,
+    pub label: crate::engine::protected::SnapshotLabel,
 }
 
 /// One recorded replication call.
@@ -224,6 +225,7 @@ impl BackupExecutor for MockExecutor {
                     attempt: request.attempt,
                     sources: request.sources.iter().map(|s| s.path.clone()).collect(),
                     bandwidth: request.bandwidth,
+                    label: request.label.clone(),
                 });
             }
             match self.next_behaviour(request.destination.id) {
@@ -357,6 +359,8 @@ impl BackupExecutor for MockExecutor {
 pub fn test_job(name: &str) -> Job {
     Job {
         content: crate::model::JobContent::Files,
+        containers: None,
+        wsl: None,
         id: Uuid::new_v4(),
         name: name.to_string(),
         project_id: None,

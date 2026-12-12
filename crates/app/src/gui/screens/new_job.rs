@@ -189,6 +189,8 @@ impl Template {
 pub(crate) fn blank_job() -> Job {
     Job {
         content: superbackup_core::model::JobContent::Files,
+        containers: None,
+        wsl: None,
         id: Uuid::new_v4(),
         name: String::new(),
         project_id: None,

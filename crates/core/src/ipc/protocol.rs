@@ -141,7 +141,8 @@ use crate::containers::view::{
 };
 use crate::error::{Error, ErrorCode, Result};
 use crate::model::{
-    BandwidthSettings, Destination, EncryptionSettings, Job, SecretRef, Settings, StorageProvider,
+    BandwidthSettings, ContainerSource, Destination, EncryptionSettings, Job, SecretRef, Settings,
+    StorageProvider, WslSource,
 };
 use crate::state::{Event, Health, JobRun, Progress, RunStatus, StatusSnapshot};
 use chrono::{DateTime, Utc};
@@ -1838,6 +1839,157 @@ pub struct WslDistrosReply {
     pub truncated: bool,
 }
 
+/// One thing a containers backup would do, in the order it would do it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanStepRow {
+    /// `record`, `compose_files`, `export_image`, `stop`, `pause`,
+    /// `copy_volume`, `start`, `unpause` or `manifest`. Branch on this.
+    pub kind: String,
+    /// The container, volume, image, network or compose project it is about.
+    #[serde(default)]
+    pub target: String,
+    /// The same thing as a sentence.
+    pub text: String,
+}
+
+/// What a containers backup would do to one container.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanContainerRow {
+    pub name: String,
+    /// The first twelve digits of its id, as `docker ps` shows it.
+    pub id: String,
+    /// `stop`, `pause`, or `none` when it is left exactly as it is.
+    pub action: String,
+    /// Its place in the order things are stopped, from 1; they are started
+    /// again in the reverse order. `None` when `action` is `none`.
+    #[serde(default)]
+    pub order: Option<u32>,
+    /// How long it is given to exit before the engine kills it.
+    #[serde(default)]
+    pub stop_timeout_secs: Option<u32>,
+}
+
+/// One volume a containers backup would copy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanVolumeRow {
+    pub name: String,
+    /// `None` when the engine has not said; the totals are then a floor.
+    #[serde(default)]
+    pub bytes: Option<u64>,
+    /// How trustworthy the copy would be: `stopped`, `paused` or `live`.
+    pub consistency: crate::containers::manifest::VolumeConsistency,
+    /// The containers in this backup that use it.
+    #[serde(default)]
+    pub used_by: Vec<String>,
+}
+
+/// One image a containers backup would record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanImageRow {
+    pub reference: String,
+    /// The image itself goes into the backup, not only its name.
+    pub archived: bool,
+    #[serde(default)]
+    pub bytes: Option<u64>,
+}
+
+/// What a containers backup would do, worked out by reading the engine and
+/// changing nothing.
+///
+/// This is the answer to "what will stop, and for how long" — which a person
+/// is owed before a job that stops their database is created, and again
+/// before it is run by hand. A `job.run` with `dry_run` is refused for these
+/// jobs and points here, because rehearsing a stop is stopping.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContainerBackupPlanReply {
+    /// The engine, as `containers.engines` gives its address.
+    pub engine: String,
+    pub engine_label: String,
+    pub steps: Vec<PlanStepRow>,
+    /// Every container in the backup, and what would be done to it. The
+    /// ones with an `order` are the ones that would be interrupted.
+    pub containers: Vec<PlanContainerRow>,
+    pub volumes: Vec<PlanVolumeRow>,
+    pub images: Vec<PlanImageRow>,
+    /// Local disk the staging folder would need, with headroom.
+    pub staging_bytes: u64,
+    /// What is free there now. `None` when the platform would not say.
+    #[serde(default)]
+    pub staging_free_bytes: Option<u64>,
+    pub staging_dir: String,
+    /// Parts whose size the engine did not report. Not zero means every
+    /// figure here is "at least".
+    #[serde(default)]
+    pub unknown_sizes: u32,
+    /// What a first run would add to a repository at most: the staged bytes,
+    /// before deduplication against anything already there. Later runs add
+    /// what changed.
+    pub repository_bytes_estimate: u64,
+    /// For how long the interrupted containers would be down, as a range in
+    /// seconds: stopping, copying their volumes to local disk, and starting.
+    /// The low end assumes each exits at once and 150 MB/s; the high end
+    /// that each uses its whole stop timeout and 100 MB/s. Both are zero
+    /// when nothing is interrupted. The upload is not in it: containers are
+    /// running again before anything is sent.
+    pub downtime_low_secs: u64,
+    pub downtime_high_secs: u64,
+    /// Things that would be amber on the run.
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    /// Things worth knowing that are the configuration doing what it says.
+    #[serde(default)]
+    pub notes: Vec<String>,
+    /// Why a run started now would stop before touching anything, when it
+    /// would: too little room, nothing left of the selection, a destination
+    /// that does not encrypt.
+    #[serde(default)]
+    pub refusal: Option<String>,
+}
+
+/// What a WSL backup would do, worked out from `wsl --list` and the
+/// registry, changing nothing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WslBackupPlanReply {
+    pub distro: String,
+    /// `running`, `stopped`, or WSL's own word for anything else.
+    pub state: String,
+    /// It is running now, so an export now would force-stop it and
+    /// everything running in it.
+    pub would_stop: bool,
+    /// The job starts it again after the export.
+    pub starts_again: bool,
+    /// What a scheduled run does when it finds the distribution running:
+    /// `wait_then_skip`, `skip` or `export_anyway`.
+    pub when_running: crate::model::WhenRunning,
+    #[serde(default)]
+    pub wait_minutes: u32,
+    /// The same, said in full, for a scheduled run and for one asked for by
+    /// hand.
+    pub scheduled: String,
+    pub by_hand: String,
+    /// The size of its virtual disk, which is the most an export can be.
+    #[serde(default)]
+    pub disk_bytes: Option<u64>,
+    /// Local disk the staging folder would need, with headroom.
+    #[serde(default)]
+    pub staging_bytes: Option<u64>,
+    #[serde(default)]
+    pub staging_free_bytes: Option<u64>,
+    pub staging_dir: String,
+    /// For how long it would be down, as a range in seconds, when its size
+    /// is known. An estimate from the disk's size at 60 to 150 MB/s; no
+    /// export has been timed.
+    #[serde(default)]
+    pub downtime_low_secs: Option<u64>,
+    #[serde(default)]
+    pub downtime_high_secs: Option<u64>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    /// Why a run started now would stop before touching anything.
+    #[serde(default)]
+    pub refusal: Option<String>,
+}
+
 /// A subscription was opened. Stream items follow on the same `id` until the
 /// client sends `{"type":"cancel","id":N}` or closes the connection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2023,6 +2175,10 @@ replies! {
         "An argument list that, run in a terminal, is a shell inside a container or a distribution."
     "wsl_distros" WslDistros(WslDistrosReply)
         "The WSL distributions the daemon's account can see, and what this WSL can do."
+    "container_backup_plan" ContainerBackupPlan(ContainerBackupPlanReply)
+        "What a containers backup would stop, copy and need, worked out without touching anything."
+    "wsl_backup_plan" WslBackupPlan(WslBackupPlanReply)
+        "What backing up a WSL distribution would stop and need, worked out without touching anything."
     "subscribed" Subscribed(SubscribedReply)
         "A stream was opened on this request id."
 }
@@ -2113,6 +2269,10 @@ impl Reply {
                 }
             }
             Reply::WslDistros(r) => scrub_opt(&mut r.reason),
+            // Names and numbers, and sentences made here from them. An
+            // engine's own error can end up in `refusal`.
+            Reply::ContainerBackupPlan(r) => scrub_opt(&mut r.refusal),
+            Reply::WslBackupPlan(r) => scrub_opt(&mut r.refusal),
             Reply::KopiaProbe(r) => {
                 // The invocations carry kopia's own bytes, already scrubbed
                 // where they were captured. Scrubbing again is free and
@@ -3338,7 +3498,27 @@ protocol! {
                 id: String = "The container's id: 12 to 64 hex digits.",
             }
 
+        // A plan reads the engine and changes nothing, so it is not
+        // `mutating`. It is the only rehearsal a containers job has:
+        // `job.run` with `dry_run` is refused for one, because preparing
+        // the payload is the part that stops things.
+        "containers.backup_plan" ContainersBackupPlan => container_backup_plan -> ContainerBackupPlan(ContainerBackupPlanReply)
+            flags [elevated]
+            doc "What a containers backup would do, before anything is touched: which containers would be stopped or paused and in what order, for roughly how long, which volumes and images would be copied, how much local disk the staging folder needs and has, and every warning the run would carry. Give `job` to plan a stored job, or `source` to plan a selection that is not stored yet. Reads the engine; stops nothing."
+            params {
+                job: Option<String> = "A containers job: its id, or a unique prefix of its name.",
+                source: Option<Box<ContainerSource>> = "A selection to plan without storing it, in the shape a job's `containers` has. Exactly one of `job` and `source`.",
+            }
+
         // ----------------------------------------------------------------- wsl
+        "wsl.backup_plan" WslBackupPlan => wsl_backup_plan -> WslBackupPlan(WslBackupPlanReply)
+            flags [elevated]
+            doc "What backing up one WSL distribution would do, before anything is touched: whether it is running (an export force-stops it and everything in it), what a scheduled run and a run by hand would each do about that, whether it is started again, and how much local disk the export needs and has. Give `job` to plan a stored job, or `source` for one that is not stored yet. Runs only `wsl --list --verbose` and `wsl --version`."
+            params {
+                job: Option<String> = "A WSL job: its id, or a unique prefix of its name.",
+                source: Option<Box<WslSource>> = "A distribution and options to plan without storing them, in the shape a job's `wsl` has. Exactly one of `job` and `source`.",
+            }
+
         "wsl.list" WslList => list_wsl -> WslDistros(WslDistrosReply)
             flags [elevated]
             doc "The WSL distributions the daemon's account can see, with WSL's version and what it can do. Reads only: `wsl --list --verbose`, `wsl --version` and the registry. A daemon running as a service account sees none of the user's distributions and says so in `availability`, rather than reporting an empty list."

@@ -253,6 +253,21 @@ pub mod job {
     pub const CHIP_DEV: &str = "Dev workspace";
     pub const CHIP_VAULT: &str = "Superbackup's vault";
     pub const CHIP_KEYS: &str = "SSH keys";
+    pub const CHIP_CONTAINERS: &str = "Containers";
+    pub const CHIP_WSL: &str = "WSL distribution";
+    /// Under what a containers job covers: which engine it is about.
+    pub fn on_engine(label: &str) -> String {
+        format!("On {label}.")
+    }
+    /// What a containers or WSL job covers cannot be changed in the window
+    /// yet, and the page says where it can be, by name.
+    pub fn covered_from_a_terminal(job: &str, plan: &str) -> String {
+        format!(
+            "What this job covers is changed from a terminal: superbackup job edit \"{job}\". \
+             To see what a run would stop, and for how long, before it stops anything: \
+             superbackup {plan} plan \"{job}\"."
+        )
+    }
 
     // -- the bar and the question --------------------------------------------
 

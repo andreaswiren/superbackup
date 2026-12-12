@@ -2943,6 +2943,49 @@ mod choosers_and_the_job_editor {
         assert_eq!(*app.nav.current(), Route::JobEditor(fixtures::JOB_DEV));
     }
 
+    /// A containers job is made from the command line; the window has no
+    /// page for making one yet. Opened in the editor it must be shown for
+    /// what it is, say where what it covers is changed, and carry that part
+    /// through an edit untouched.
+    #[test]
+    fn a_containers_job_opens_as_what_it_is_and_keeps_what_it_covers() {
+        use superbackup_core::model::{ContainerSettings, ContainerSource, EngineRef, JobContent};
+        let (mut app, ctx, _handler) = seeded_app();
+        {
+            let job = app
+                .data
+                .jobs
+                .iter_mut()
+                .find(|j| j.id == fixtures::JOB_DEV)
+                .expect("the fixture job");
+            job.content = JobContent::Containers;
+            job.sources.clear();
+            job.containers = Some(ContainerSource::with_defaults(
+                EngineRef {
+                    endpoint: "npipe:////./pipe/docker_engine".into(),
+                    context: Some("desktop-linux".into()),
+                    label: "Docker Desktop".into(),
+                },
+                &ContainerSettings::default(),
+            ));
+        }
+        open_job(&mut app, &ctx);
+        let text = painted(&mut app, &ctx, WIDE);
+        assert!(says(&text, job_words::CHIP_CONTAINERS), "the header says what the job is of");
+        assert!(says(&text, "Docker Desktop"), "and which engine it is about");
+        assert!(says(&text, "superbackup job edit"), "and where what it covers is changed");
+        assert!(!says(&text, &job_words::folders(0)), "it is not a job with no folders");
+
+        // Everything else about it is edited as for any job, and what it
+        // covers rides along.
+        rename(&mut app, "shop, renamed");
+        let draft = app.screens.job_editor.draft.as_ref().expect("open");
+        assert_eq!(draft.content, JobContent::Containers);
+        assert!(draft.containers.is_some(), "an edit dropped what the job covers");
+        let text = painted(&mut app, &ctx, WIDE);
+        assert!(says(&text, job_words::SAVE), "and it can be saved");
+    }
+
     #[test]
     fn a_change_marks_its_section_and_the_bar_counts_it() {
         let (mut app, ctx, _handler) = seeded_app();
@@ -2956,7 +2999,11 @@ mod choosers_and_the_job_editor {
         assert!(says(&text, &job_words::unsaved_in(1)));
         assert!(says(&text, job_words::changed::NAME));
         assert!(says(&text, job_words::SAVE) && says(&text, job_words::DISCARD));
-        assert!(says(&text, job_words::SAVE_HINT), "the bar names the key");
+        // The key is named the way this platform names it: the editor writes
+        // Cmd+S on a Mac, and a test that looked for Ctrl+S everywhere passed
+        // on Windows and Linux and failed there.
+        let save_key = if cfg!(target_os = "macos") { "Cmd+S" } else { job_words::SAVE_HINT };
+        assert!(says(&text, save_key), "the bar names the key");
 
         // A second section; the count is of changes, and both are named.
         let draft = app.screens.job_editor.draft.as_mut().expect("open");

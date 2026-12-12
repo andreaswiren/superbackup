@@ -80,7 +80,8 @@ pub use executor::{
 };
 pub use mirror::{MirrorEngine, MirrorOptions, MirrorRequest};
 pub use protected::{
-    ContentProvider, SharedContentProvider, StagedContent, Staging, UnavailableContent,
+    ContentProvider, SharedContentProvider, SnapshotLabel, SourceProfile, StageReport,
+    StageRequest, Staged, StagedContent, StagedJob, Staging, UnavailableContent,
 };
 pub use retry::RetryPolicy;
 pub use runner::{plan_destinations, PlannedDestination, RunRequest, Runner};
