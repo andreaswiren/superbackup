@@ -5,11 +5,12 @@ use chrono::Utc;
 use egui::{Align, Layout, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 use uuid::Uuid;
 
-use superbackup_core::model::Job;
+use superbackup_core::model::{Job, JobContent};
 use superbackup_core::state::{JobRun, RunStatus};
 
 use crate::gui::app::App;
 use crate::gui::copy;
+use crate::gui::copy_sections;
 use crate::gui::data::Action;
 use crate::gui::format;
 use crate::gui::icons::{self, Icon};
@@ -570,9 +571,36 @@ impl App {
             };
             widgets::progress_bar(ui, ui.available_width(), 8.0, fraction, fill, &a11y);
 
+            // A containers or WSL run first copies what it backs up to this
+            // PC's disk, and says which step of that it is at; only then is
+            // there anything for the numbers below to count.
+            let prepared = self
+                .data
+                .job(&run.job_id)
+                .is_some_and(|job| matches!(job.content, JobContent::Containers | JobContent::Wsl));
+            let uploading = run.destinations.iter().any(|d| {
+                d.progress.files_processed > 0
+                    || d.progress.files_total.is_some()
+                    || d.progress.bytes_uploaded > 0
+            });
+            let staging = prepared && !uploading;
+            let story = if prepared {
+                super::backup::story(&self.data.events, run.run_id)
+            } else {
+                Default::default()
+            };
+
             // Row 4: the numbers.
             ui.horizontal(|ui| {
-                let line = if fraction.is_none() {
+                let line = if staging {
+                    match (bytes_done, bytes_total) {
+                        (_, 0) => String::new(),
+                        (done, total) => copy_sections::backup::staged(
+                            &format::bytes(done),
+                            &format::bytes(total),
+                        ),
+                    }
+                } else if fraction.is_none() {
                     copy::state::ESTIMATING.to_string()
                 } else if bytes_total > 0 && files_total > 0 {
                     copy::dash_running_counts(
@@ -616,9 +644,41 @@ impl App {
 
             // Row 5: what is being read right now. The scan happens once for
             // the whole fan-out, so this line belongs to the run.
-            if let Some(path) =
-                run.destinations.iter().find_map(|d| d.progress.current_path.clone())
-            {
+            let current = run.destinations.iter().find_map(|d| d.progress.current_path.clone());
+            if prepared {
+                // The step in plain words, then the daemon's own line about
+                // it: `Copying the volume proxyman_data`. Not "Scanning":
+                // nothing is being scanned while a volume is copied.
+                let step =
+                    if uploading { Some(copy_sections::backup::PHASE_UPLOAD) } else { story.phase };
+                if let Some(step) = step {
+                    widgets::text(
+                        ui,
+                        copy_sections::backup::step(step),
+                        Type::Small,
+                        t.text_secondary,
+                    );
+                }
+                if let Some(detail) = current {
+                    let width = ui.available_width();
+                    widgets::elided(ui, &detail, Type::MonoSmall, t.text_muted, width, true);
+                }
+                if !story.down.is_empty() {
+                    ui.add_space(space::M);
+                    let (title, body) = if story.wsl {
+                        (
+                            copy_sections::backup::wsl_down_now(&story.down.join(", ")),
+                            copy_sections::backup::WSL_DOWN_NOW_BODY,
+                        )
+                    } else {
+                        (
+                            copy_sections::backup::down_now(&story.down.join(", ")),
+                            copy_sections::backup::DOWN_NOW_BODY,
+                        )
+                    };
+                    widgets::banner(ui, widgets::BannerKind::Warning, &title, Some(body), |_| {});
+                }
+            } else if let Some(path) = current {
                 let width = ui.available_width();
                 widgets::elided(
                     ui,

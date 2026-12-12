@@ -1174,6 +1174,298 @@ pub fn found_engine_off() -> super::sections::Found {
     engines_off().found(&super::sections::ContainerPrefs::default())
 }
 
+// ---------------------------------------------------------------------------
+// Container and WSL backups: jobs, what a run of them would do, and a run
+// ---------------------------------------------------------------------------
+
+/// A job that backs up the Compose project of [`engines`]. Not part of
+/// [`jobs`]: every count and screenshot was built on four jobs. A shot or a
+/// test that is about these adds them with [`add_container_jobs`].
+pub const JOB_CONTAINERS: Uuid = Uuid::from_u128(0x11110000_0000_4000_8000_000000000005);
+/// A job that backs up one distribution of [`engines`], whole.
+pub const JOB_WSL: Uuid = Uuid::from_u128(0x11110000_0000_4000_8000_000000000006);
+pub const RUN_CONTAINERS: Uuid = Uuid::from_u128(0x44440000_0000_4000_8000_000000000005);
+
+/// The engine of [`engines`], as a job names it.
+pub fn engine_ref() -> superbackup_core::model::EngineRef {
+    superbackup_core::model::EngineRef {
+        endpoint: ENGINE.to_string(),
+        context: Some("desktop-linux".into()),
+        label: "desktop-linux".into(),
+    }
+}
+
+/// What the containers job covers: the whole project, stopped for the copy.
+pub fn containers_source() -> superbackup_core::model::ContainerSource {
+    use superbackup_core::containers::plan::Selector;
+    let mut source = superbackup_core::model::ContainerSource::with_defaults(
+        engine_ref(),
+        &superbackup_core::model::ContainerSettings::default(),
+    );
+    source.select = vec![Selector::ComposeProject("proxyman".into())];
+    source
+}
+
+pub fn wsl_source() -> superbackup_core::model::WslSource {
+    superbackup_core::model::WslSource::with_defaults(
+        "proxyman-dev",
+        &superbackup_core::model::ContainerSettings::default(),
+    )
+}
+
+pub fn containers_job() -> Job {
+    let mut job = jobs().remove(0);
+    job.id = JOB_CONTAINERS;
+    job.name = "Proxyman stack".into();
+    job.description = String::new();
+    job.project_id = None;
+    job.tags = Vec::new();
+    job.sources = Vec::new();
+    job.exclusions = ExclusionSet::default();
+    job.content = superbackup_core::model::JobContent::Containers;
+    job.containers = Some(containers_source());
+    job.destination_ids = vec![DEST_LOCAL, DEST_S3];
+    job
+}
+
+pub fn wsl_job() -> Job {
+    let mut job = containers_job();
+    job.id = JOB_WSL;
+    job.name = "proxyman-dev (WSL)".into();
+    job.content = superbackup_core::model::JobContent::Wsl;
+    job.containers = None;
+    job.wsl = Some(wsl_source());
+    job.destination_ids = vec![DEST_LOCAL];
+    job.schedule =
+        Schedule::Weekly { weekdays: vec![6], times: vec![TimeOfDay { hour: 2, minute: 0 }] };
+    job
+}
+
+pub fn add_container_jobs(data: &mut Data) {
+    data.jobs.push(containers_job());
+    data.jobs.push(wsl_job());
+    // Neither has run yet; both are scheduled, so both have a next run.
+    if let Some(snapshot) = &mut data.snapshot {
+        for (job, next) in [(JOB_CONTAINERS, Duration::hours(4)), (JOB_WSL, Duration::days(3))] {
+            snapshot.jobs.insert(
+                job,
+                JobSummary { next_run: Some(Utc::now() + next), ..JobSummary::default() },
+            );
+        }
+    }
+}
+
+/// What the daemon would say a run of [`containers_source`] does on
+/// [`engines`]: sentences in the shape the planner writes them.
+pub fn containers_plan() -> superbackup_core::ipc::protocol::ContainerBackupPlanReply {
+    use superbackup_core::containers::manifest::VolumeConsistency;
+    use superbackup_core::ipc::protocol::{
+        ContainerBackupPlanReply, PlanContainerRow, PlanImageRow, PlanVolumeRow,
+    };
+    const MB: u64 = 1024 * 1024;
+    let container = |name: &str, id: &str, order: Option<u32>| PlanContainerRow {
+        name: name.into(),
+        id: id.into(),
+        action: if order.is_some() { "stop".into() } else { "none".into() },
+        order,
+        stop_timeout_secs: order.map(|_| 30),
+    };
+    let volume = |name: &str, bytes: u64, by: &str| PlanVolumeRow {
+        name: name.into(),
+        bytes: Some(bytes),
+        consistency: VolumeConsistency::Stopped,
+        used_by: vec![by.into()],
+    };
+    let image = |reference: &str, archived: bool, bytes: u64| PlanImageRow {
+        reference: reference.into(),
+        archived,
+        bytes: Some(bytes),
+    };
+    ContainerBackupPlanReply {
+        engine: ENGINE.into(),
+        engine_label: "desktop-linux".into(),
+        steps: Vec::new(),
+        containers: vec![
+            container("proxyman-dev-1", "4c1f09a2b7d3", Some(1)),
+            container("proxyman-haproxy-1", "483f62025c61", Some(2)),
+            container("proxyman-challtestsrv-1", "776950312230", None),
+            container("proxyman-pebble-1", "8e3911ad8bb6", None),
+        ],
+        volumes: vec![
+            volume("proxyman_data", 1126 * MB, "proxyman-dev-1"),
+            volume("proxyman_certs", 84 * 1024, "proxyman-dev-1"),
+            volume("proxyman_haproxy-run", 212 * 1024, "proxyman-haproxy-1"),
+        ],
+        images: vec![
+            image("proxyman-dev:latest", true, 1273 * MB / 10),
+            image("haproxy:3.0", false, 411 * MB / 10),
+            image("ghcr.io/letsencrypt/pebble:latest", false, 38 * MB / 10),
+            image("ghcr.io/letsencrypt/pebble-challtestsrv:latest", false, 33 * MB / 10),
+        ],
+        staging_bytes: 1410 * MB,
+        staging_free_bytes: Some(412 * 1024 * MB),
+        staging_dir: path(
+            r"C:\ProgramData\superbackup\staging\containers-5",
+            "/var/lib/superbackup/staging/containers-5",
+        )
+        .to_string_lossy()
+        .into_owned(),
+        unknown_sizes: 0,
+        repository_bytes_estimate: 1254 * MB,
+        downtime_low_secs: 9,
+        downtime_high_secs: 34,
+        warnings: vec![format!(
+            "proxyman-dev-1 uses the folder {} (as /workspace). Folders on this computer are \
+             not part of a container backup; add it to a folder job.",
+            path(r"C:\Users\Andreas\workspace\proxyman", "/home/andreas/workspace/proxyman")
+                .display()
+        )],
+        notes: vec!["The image proxyman-dev:latest was built on this machine and no registry \
+                     has it, so it is kept in full."
+            .into()],
+        refusal: None,
+    }
+}
+
+/// The same for [`wsl_source`]: a stopped distribution of 6.2 GB.
+pub fn wsl_plan() -> superbackup_core::ipc::protocol::WslBackupPlanReply {
+    const GB: u64 = 1024 * 1024 * 1024;
+    superbackup_core::ipc::protocol::WslBackupPlanReply {
+        distro: "proxyman-dev".into(),
+        state: "stopped".into(),
+        would_stop: false,
+        starts_again: true,
+        when_running: superbackup_core::model::WhenRunning::WaitThenSkip,
+        wait_minutes: 30,
+        scheduled: "A scheduled run waits up to 30 minutes for proxyman-dev to stop, and skips \
+                    the backup if it is still running."
+            .into(),
+        by_hand: "proxyman-dev is not running, so exporting it interrupts nothing.".into(),
+        disk_bytes: Some(62 * GB / 10),
+        staging_bytes: Some(62 * GB / 10 + 62 * GB / 1000 + 64 * 1024 * 1024),
+        staging_free_bytes: Some(412 * GB),
+        staging_dir: path(
+            r"C:\ProgramData\superbackup\staging\wsl-6",
+            "/var/lib/superbackup/staging/wsl-6",
+        )
+        .to_string_lossy()
+        .into_owned(),
+        // What the daemon's sum gives for a disk of that size.
+        downtime_low_secs: Some(47),
+        downtime_high_secs: Some(136),
+        warnings: Vec::new(),
+        refusal: None,
+    }
+}
+
+/// The containers job, part way through: its volumes are being copied and
+/// one container is down for it.
+pub fn containers_run() -> JobRun {
+    let mut local = destination_run(DEST_LOCAL, "Local repo", RunStatus::Running, 0, None, 0);
+    local.progress = Progress {
+        bytes_processed: 612 * 1024 * 1024,
+        bytes_total: Some(1126 * 1024 * 1024),
+        current_path: Some("Copying the volume proxyman_data".into()),
+        ..Progress::default()
+    };
+    let mut offsite = destination_run(DEST_S3, "StorJ offsite", RunStatus::Running, 0, None, 0);
+    offsite.progress = Progress::default();
+    let mut run = JobRun {
+        skipped_because: None,
+        run_id: RUN_CONTAINERS,
+        job_id: JOB_CONTAINERS,
+        job_name: "Proxyman stack".into(),
+        trigger: Trigger::Schedule,
+        status: RunStatus::Running,
+        started_at: Utc::now() - Duration::seconds(41),
+        finished_at: None,
+        destinations: vec![local, offsite],
+    };
+    run.status = run.derive_status();
+    run
+}
+
+/// What the daemon said while [`containers_run`] got to where it is, newest
+/// first.
+pub fn containers_run_events() -> Vec<Event> {
+    let phase = |phase: &str, detail: &str| {
+        Event::info("job.phase", format!("Proxyman stack: {detail}."))
+            .with_job(JOB_CONTAINERS)
+            .with_run(RUN_CONTAINERS)
+            .with_field("phase", phase)
+    };
+    let stopped = |name: &str, id: &str| {
+        Event::info(
+            "containers.stopped_for_backup",
+            format!(
+                "Container {name} ({id}) was stopped by the backup Proxyman stack. It is \
+                 started again as soon as its files are copied."
+            ),
+        )
+        .with_job(JOB_CONTAINERS)
+        .with_run(RUN_CONTAINERS)
+        .with_field("name", name)
+        .with_field("by", "backup")
+    };
+    let mut out = vec![
+        phase("volumes", "Copying the volume proxyman_data"),
+        stopped("proxyman-dev-1", "4c1f09a2b7d3"),
+        phase("quiesce", "Interrupting proxyman-dev-1"),
+        phase("images", "Saving the image proxyman-dev:latest"),
+        phase("record", "Recording how each container is made"),
+        phase("preflight", "Looking at desktop-linux"),
+    ];
+    for (index, event) in out.iter_mut().enumerate() {
+        event.at = Utc::now() - Duration::seconds(index as i64 * 6);
+    }
+    out
+}
+
+/// A backup stopped a container and could not start it again: the line the
+/// daemon writes, as an error.
+pub fn left_stopped_event() -> Event {
+    Event::error(
+        "containers.left_stopped",
+        "Container pg-scratch (5b1c8e44a0d7) was stopped by the backup Proxyman stack and \
+         could not be started again: the engine did not answer. It is still stopped. Start it \
+         yourself; superbackup also tries again the next time it starts.",
+    )
+    .with_job(JOB_CONTAINERS)
+    .with_run(RUN_CONTAINERS)
+    .with_field("name", "pg-scratch")
+}
+
+/// What the containers job has in its two repositories: the last three
+/// nights at each, as `snapshot.list` gives them.
+pub fn container_snapshots() -> Vec<superbackup_core::ipc::protocol::SnapshotInfo> {
+    let mut out = Vec::new();
+    for (night, bytes) in [(0_i64, 1_254_u64), (1, 1_251), (2, 1_248)] {
+        for (destination, hours) in [(DEST_LOCAL, 19), (DEST_S3, 18)] {
+            out.push(superbackup_core::ipc::protocol::SnapshotInfo {
+                id: format!("k{:02x}f0c{night}", destination.as_u128() as u8),
+                destination_id: destination,
+                job_id: Some(JOB_CONTAINERS),
+                created_at: Utc::now() - Duration::hours(hours + night * 24),
+                source_path: "containers".into(),
+                file_count: Some(14),
+                total_bytes: Some(bytes * 1024 * 1024),
+                incomplete: false,
+                tags: vec![
+                    format!("tag:superbackup-job={JOB_CONTAINERS}"),
+                    "tag:superbackup-kind=containers".into(),
+                    "tag:superbackup-engine=Docker Desktop".into(),
+                    "tag:superbackup-count=4".into(),
+                    "tag:superbackup-containers=proxyman/dev,proxyman/haproxy,proxyman/pebble,\
+                     proxyman/challtestsrv"
+                        .into(),
+                ],
+            });
+        }
+    }
+    out.sort_by_key(|row| std::cmp::Reverse(row.created_at));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

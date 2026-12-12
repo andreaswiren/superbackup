@@ -8,6 +8,7 @@
 pub mod about;
 pub mod activity;
 pub mod appearance;
+pub mod backup;
 pub mod containers;
 pub mod credentials;
 pub mod dashboard;
@@ -57,6 +58,7 @@ pub struct Screens {
     pub new_destination: new_destination::State,
     pub containers: containers::State,
     pub wsl: wsl::State,
+    pub backup: backup::State,
 }
 
 /// The number keys that pick an option on a chooser page with `Alt`

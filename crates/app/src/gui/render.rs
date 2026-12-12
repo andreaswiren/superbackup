@@ -1447,7 +1447,192 @@ pub fn gallery() -> Vec<Shot> {
                 app.go(Route::Containers(super::nav::ContainersPage::Containers));
             },
         },
+        // -- Backing up containers and distributions (100-109) ---------------
+        Shot {
+            name: "100-backup-containers-include",
+            size: [1280.0, 800.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                containers_sheet(app, None);
+            },
+        },
+        Shot {
+            name: "101-backup-containers-where-and-when",
+            size: [1280.0, 800.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                containers_sheet(app, None);
+                if let Some(sheet) = &mut app.screens.backup.sheet {
+                    sheet.step = 1;
+                    sheet.destinations = vec![fixtures::DEST_LOCAL, fixtures::DEST_S3];
+                }
+            },
+        },
+        Shot {
+            name: "102-backup-containers-refused",
+            size: [1280.0, 800.0],
+            dark: false,
+            refine: None,
+            setup: |app| {
+                // What the daemon says when the staging folder has no room, in the
+                // sentence `containers::backup::refusal` writes.
+                containers_sheet(
+                    app,
+                    Some(
+                        "This backup needs 1.4 GB free in the staging folder \
+                         C:\\ProgramData\\superbackup\\staging\\containers-5 and 1.1 GB is \
+                         available. Nothing was stopped. Free some space, or choose another \
+                         staging folder in Settings.",
+                    ),
+                );
+            },
+        },
+        Shot {
+            name: "103-backup-distribution",
+            size: [1280.0, 800.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                use super::screens::backup::{Answer, Planner, Subject};
+                app.show_machine(fixtures::engines());
+                app.go(Route::Wsl(super::nav::WslPage::Distributions));
+                app.back_up_distribution(Some("proxyman-dev"));
+                if let Some(sheet) = &mut app.screens.backup.sheet {
+                    sheet.destinations = vec![fixtures::DEST_LOCAL];
+                    sheet.plan = Planner::holding(
+                        Subject::Wsl(sheet.wsl.clone()),
+                        Answer::Wsl(Box::new(fixtures::wsl_plan())),
+                    );
+                }
+            },
+        },
+        Shot {
+            name: "104-jobs-with-types",
+            size: [1280.0, 800.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                app.show_machine(fixtures::engines());
+                fixtures::add_container_jobs(&mut app.data);
+                app.go(Route::Jobs);
+            },
+        },
+        Shot {
+            name: "105-job-editor-containers",
+            // Tall: what the job covers is under the name and the tags.
+            size: [1280.0, 1500.0],
+            dark: true,
+            // The editor has no draft, and so nothing to ask about, until its
+            // first frame: the answer is put in its hands after that.
+            refine: Some(|app| {
+                use super::screens::backup::{Answer, Planner, Subject};
+                app.screens.backup.editor = Planner::holding(
+                    Subject::Containers(fixtures::containers_source()),
+                    Answer::Containers(Box::new(fixtures::containers_plan())),
+                );
+            }),
+            setup: |app| {
+                app.show_machine(fixtures::engines());
+                fixtures::add_container_jobs(&mut app.data);
+                app.go(Route::JobEditor(fixtures::JOB_CONTAINERS));
+            },
+        },
+        Shot {
+            name: "106-job-editor-wsl",
+            // Tall: what the job covers is under the name and the tags.
+            size: [1280.0, 1500.0],
+            dark: false,
+            refine: Some(|app| {
+                use super::screens::backup::{Answer, Planner, Subject};
+                app.screens.backup.editor = Planner::holding(
+                    Subject::Wsl(fixtures::wsl_source()),
+                    Answer::Wsl(Box::new(fixtures::wsl_plan())),
+                );
+            }),
+            setup: |app| {
+                app.show_machine(fixtures::engines());
+                fixtures::add_container_jobs(&mut app.data);
+                app.go(Route::JobEditor(fixtures::JOB_WSL));
+            },
+        },
+        Shot {
+            name: "107-containers-job-running",
+            size: [1280.0, 800.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                app.show_machine(fixtures::engines());
+                containers_running(app);
+                app.go(Route::JobDetail(fixtures::JOB_CONTAINERS));
+            },
+        },
+        Shot {
+            name: "108-left-stopped",
+            size: [1280.0, 800.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                app.show_machine(fixtures::engines());
+                fixtures::add_container_jobs(&mut app.data);
+                app.data.events.insert(0, fixtures::left_stopped_event());
+                app.go(Route::Dashboard);
+            },
+        },
+        Shot {
+            name: "109-container-snapshots",
+            size: [1280.0, 800.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                app.show_machine(fixtures::engines());
+                fixtures::add_container_jobs(&mut app.data);
+                app.screens.backup.snapshots = super::screens::backup::Snapshots::holding(
+                    false,
+                    fixtures::container_snapshots(),
+                );
+                app.go(Route::Containers(super::nav::ContainersPage::Snapshots));
+            },
+        },
     ]
+}
+
+/// The containers sheet over the Containers list, for the fixture's Compose
+/// project, with the answer the daemon would give already in hand — and,
+/// with `refusal`, that answer being that a run would stop at once.
+fn containers_sheet(app: &mut App, refusal: Option<&str>) {
+    use super::screens::backup::{Answer, Planner, Subject};
+    app.show_machine(fixtures::engines());
+    app.go(Route::Containers(super::nav::ContainersPage::Containers));
+    app.back_up_project("proxyman");
+    let mut plan = fixtures::containers_plan();
+    if let Some(refusal) = refusal {
+        plan.refusal = Some(refusal.to_string());
+        plan.staging_free_bytes = Some(1126 * 1024 * 1024);
+    }
+    if let Some(sheet) = &mut app.screens.backup.sheet {
+        sheet.plan = Planner::holding(
+            Subject::Containers(sheet.containers.clone()),
+            Answer::Containers(Box::new(plan)),
+        );
+        if refusal.is_some() {
+            sheet.step = 1;
+            sheet.destinations = vec![fixtures::DEST_LOCAL];
+        }
+    }
+}
+
+/// The containers job in the middle of a run: one container down, its
+/// volume being copied.
+fn containers_running(app: &mut App) {
+    fixtures::add_container_jobs(&mut app.data);
+    if let Some(snapshot) = &mut app.data.snapshot {
+        snapshot.active_runs = vec![fixtures::containers_run()];
+    }
+    let mut events = fixtures::containers_run_events();
+    events.append(&mut app.data.events);
+    app.data.events = events;
 }
 
 const SAMPLE_CLIENT_ID: &str = "482913057746-k3f0q9d2m7v1x8b5.apps.googleusercontent.com";

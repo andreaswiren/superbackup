@@ -2585,7 +2585,7 @@ mod choosers_and_the_job_editor {
     use egui::{Event, Key, Modifiers};
     use gui::copy;
     use gui::copy_choosers::{job as job_words, new_destination as dest_words, new_job as words};
-    use gui::nav::{ContainersPage, Route, SettingsSection, WslPage};
+    use gui::nav::{Route, SettingsSection};
     use gui::screens::job_editor;
     use gui::screens::new_destination::{self, Kind as DestKind};
     use gui::screens::new_job::{self, Continues, Kind, Offer, Template};
@@ -2831,15 +2831,17 @@ mod choosers_and_the_job_editor {
         assert_eq!(draft.sources[0].path, workspace);
         assert!(!draft.exclusions.presets.is_empty(), "what can be rebuilt is left out");
 
-        // Containers, volumes and WSL: their own section, never the editor.
+        // Containers, volumes and WSL: the sheet that makes a job of them,
+        // opened over this page — never the folder editor, and nothing made.
+        use gui::screens::backup;
         let leads = [
-            (Kind::DockerContainers, Route::Containers(ContainersPage::Containers)),
-            (Kind::DockerVolumes, Route::Containers(ContainersPage::Volumes)),
-            (Kind::WslDistribution, Route::Wsl(WslPage::Distributions)),
+            (Kind::DockerContainers, backup::Kind::Containers),
+            (Kind::DockerVolumes, backup::Kind::Volumes),
+            (Kind::WslDistribution, backup::Kind::Wsl),
         ];
-        for (kind, route) in leads {
-            assert_eq!(new_job::continues_to(kind), Continues::Section(route.clone()));
-            let (mut app, ctx, _handler) = seeded_app();
+        for (kind, sheet) in leads {
+            assert_eq!(new_job::continues_to(kind), Continues::Sheet(sheet));
+            let (mut app, ctx, handler) = seeded_app();
             app.show_machine(fixtures::engines());
             app.begin_new_job();
             frame(&mut app, &ctx, WIDE);
@@ -2848,9 +2850,13 @@ mod choosers_and_the_job_editor {
             }
             app.screens.new_job.selected = kind;
             app.new_job_continue();
-            assert_eq!(*app.nav.current(), route, "{kind:?}");
-            assert!(app.screens.job_editor.draft.is_none(), "{kind:?} made no job");
+            assert_eq!(*app.nav.current(), Route::NewJob, "{kind:?}: the sheet is over the page");
+            let open = app.screens.backup.sheet.as_ref().expect("a sheet is open");
+            assert_eq!(open.kind, sheet, "{kind:?}");
+            assert!(app.screens.job_editor.draft.is_none(), "{kind:?} opened no editor");
             frame(&mut app, &ctx, WIDE);
+            frame(&mut app, &ctx, WIDE);
+            assert_eq!(handler.calls("job.create"), 0, "{kind:?} made no job by being opened");
         }
     }
 
@@ -2953,49 +2959,6 @@ mod choosers_and_the_job_editor {
             assert_eq!(app.screens.job_editor.tab, expected);
         }
         assert_eq!(*app.nav.current(), Route::JobEditor(fixtures::JOB_DEV));
-    }
-
-    /// A containers job is made from the command line; the window has no
-    /// page for making one yet. Opened in the editor it must be shown for
-    /// what it is, say where what it covers is changed, and carry that part
-    /// through an edit untouched.
-    #[test]
-    fn a_containers_job_opens_as_what_it_is_and_keeps_what_it_covers() {
-        use superbackup_core::model::{ContainerSettings, ContainerSource, EngineRef, JobContent};
-        let (mut app, ctx, _handler) = seeded_app();
-        {
-            let job = app
-                .data
-                .jobs
-                .iter_mut()
-                .find(|j| j.id == fixtures::JOB_DEV)
-                .expect("the fixture job");
-            job.content = JobContent::Containers;
-            job.sources.clear();
-            job.containers = Some(ContainerSource::with_defaults(
-                EngineRef {
-                    endpoint: "npipe:////./pipe/docker_engine".into(),
-                    context: Some("desktop-linux".into()),
-                    label: "Docker Desktop".into(),
-                },
-                &ContainerSettings::default(),
-            ));
-        }
-        open_job(&mut app, &ctx);
-        let text = painted(&mut app, &ctx, WIDE);
-        assert!(says(&text, job_words::CHIP_CONTAINERS), "the header says what the job is of");
-        assert!(says(&text, "Docker Desktop"), "and which engine it is about");
-        assert!(says(&text, "superbackup job edit"), "and where what it covers is changed");
-        assert!(!says(&text, &job_words::folders(0)), "it is not a job with no folders");
-
-        // Everything else about it is edited as for any job, and what it
-        // covers rides along.
-        rename(&mut app, "shop, renamed");
-        let draft = app.screens.job_editor.draft.as_ref().expect("open");
-        assert_eq!(draft.content, JobContent::Containers);
-        assert!(draft.containers.is_some(), "an edit dropped what the job covers");
-        let text = painted(&mut app, &ctx, WIDE);
-        assert!(says(&text, job_words::SAVE), "and it can be saved");
     }
 
     #[test]
@@ -4183,12 +4146,14 @@ mod containers_and_wsl {
         let text = shows(&mut app, &ctx, wsl.clone());
         assert!(says(&text, words::wsl::NOT_WINDOWS_TITLE), "{text:?}");
 
-        // The two pages nothing fills yet say so, and offer the way back.
+        // The two Snapshots pages, with no job that could have made one,
+        // say so, and offer the way back.
         app.show_machine(fixtures::engines());
         let text = shows(&mut app, &ctx, Route::Containers(ContainersPage::Snapshots));
-        assert!(says(&text, words::docker::SNAPSHOTS_TITLE), "{text:?}");
+        assert!(says(&text, words::backup::SNAPSHOTS_NO_JOB_CONTAINERS), "{text:?}");
+        assert!(says(&text, words::docker::SNAPSHOTS_BACK), "{text:?}");
         let text = shows(&mut app, &ctx, Route::Wsl(WslPage::Snapshots));
-        assert!(says(&text, words::wsl::SNAPSHOTS_TITLE), "{text:?}");
+        assert!(says(&text, words::backup::SNAPSHOTS_NO_JOB_WSL), "{text:?}");
     }
 
     #[test]
@@ -4556,8 +4521,8 @@ mod containers_and_wsl {
             assert!(!app.bridge.watching_engines());
         }
 
-        // The distributions are not on that topic, and a page that only says
-        // there is nothing shows no engine.
+        // The distributions are not on that topic, and a page of snapshots
+        // reads the destinations and shows no engine.
         for route in
             [Route::Wsl(WslPage::Distributions), Route::Containers(ContainersPage::Snapshots)]
         {
@@ -4850,8 +4815,8 @@ mod containers_and_wsl {
                 "Prune",
                 "Pull",
                 "Exec",
-                "Back up",
                 "Restore…",
+                "Restore snapshot",
                 "Down",
             ] {
                 assert!(
@@ -5029,5 +4994,913 @@ mod containers_and_wsl {
         let text = shows(&mut app, &ctx, Route::Dashboard);
         assert!(says(&text, words::engine::UNSEEN_SHORT), "{text:?}");
         assert!(!says(&text, words::engine::NO_ENGINE_SHORT), "{text:?}");
+    }
+    // -- backing up containers and distributions from the window ----------------
+
+    use gui::copy_sections::backup as say;
+    use gui::screens::backup::{self, PlanView};
+    use superbackup_core::containers::plan::{Consistency, ContainerOverride, Selector};
+    use superbackup_core::ipc::protocol::{SnapshotInfo, SnapshotsReply};
+    use superbackup_core::model::{ContainerSource, JobContent, WhenRunning, WslSource};
+
+    /// Everything painted, with where it is.
+    fn placed(app: &mut App, ctx: &egui::Context) -> Vec<(String, egui::Rect)> {
+        fn walk(shape: &egui::Shape, into: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => into.push((
+                    text.galley.text().to_string(),
+                    text.galley.rect.translate(text.pos.to_vec2()),
+                )),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, into)),
+                _ => {}
+            }
+        }
+        frame(app, ctx, WIDE);
+        let output = frame_with(app, ctx, Modifiers::NONE, Vec::new());
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    /// Click the first thing on screen whose text is exactly `label`, as a
+    /// mouse would: move, press, release, each in its own frame.
+    fn click(app: &mut App, ctx: &egui::Context, label: &str) {
+        let at = placed(app, ctx)
+            .into_iter()
+            .find(|(text, _)| text == label)
+            .unwrap_or_else(|| panic!("nothing on screen says {label:?}"))
+            .1
+            .center();
+        click_at(app, ctx, at);
+    }
+
+    /// Click the `label` that is on the same line as `beside`: a word that
+    /// is also a row of the sidebar is told apart by where it is.
+    fn click_beside(app: &mut App, ctx: &egui::Context, label: &str, beside: &str) {
+        let all = placed(app, ctx);
+        let line = all
+            .iter()
+            .find(|(text, _)| text == beside)
+            .unwrap_or_else(|| panic!("nothing on screen says {beside:?}"))
+            .1
+            .center()
+            .y;
+        let at = all
+            .iter()
+            .find(|(text, rect)| text == label && (rect.center().y - line).abs() < 6.0)
+            .unwrap_or_else(|| panic!("nothing beside {beside:?} says {label:?}"))
+            .1
+            .center();
+        click_at(app, ctx, at);
+    }
+
+    fn click_at(app: &mut App, ctx: &egui::Context, at: egui::Pos2) {
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame_with(app, ctx, Modifiers::NONE, vec![Event::PointerMoved(at)]);
+        frame_with(app, ctx, Modifiers::NONE, vec![button(true)]);
+        frame_with(app, ctx, Modifiers::NONE, vec![button(false)]);
+        frame(app, ctx, WIDE);
+    }
+
+    /// The sources every `containers.backup_plan` so far was asked about.
+    fn plans_asked(script: &Scripted) -> Vec<ContainerSource> {
+        script
+            .sent("containers.backup_plan")
+            .into_iter()
+            .map(|request| match request {
+                Request::ContainersBackupPlan { job: None, source: Some(source) } => *source,
+                other => panic!("a plan for a sheet is asked with a source and no job: {other:?}"),
+            })
+            .collect()
+    }
+
+    fn wsl_plans_asked(script: &Scripted) -> Vec<WslSource> {
+        script
+            .sent("wsl.backup_plan")
+            .into_iter()
+            .map(|request| match request {
+                Request::WslBackupPlan { job: None, source: Some(source) } => *source,
+                other => panic!("a plan for a sheet is asked with a source and no job: {other:?}"),
+            })
+            .collect()
+    }
+
+    fn sheet(app: &App) -> &backup::Sheet {
+        app.screens.backup.sheet.as_ref().expect("a sheet is open")
+    }
+
+    /// The sheet has the daemon's answer about exactly what it shows.
+    fn planned(app: &App) -> bool {
+        app.screens
+            .backup
+            .sheet
+            .as_ref()
+            .is_some_and(|sheet| matches!(sheet.plan.view(Some(&sheet.subject())), PlanView::Is(_)))
+    }
+
+    /// The containers sheet, open for the mock's `shop-db-1`, with its plan.
+    fn sheet_open() -> (App, egui::Context, Arc<Scripted>) {
+        let (mut app, ctx, script) = containers_open();
+        app.back_up_containers(vec!["shop-db-1".to_string()]);
+        until(&mut app, &ctx, "the plan arrived", planned);
+        (app, ctx, script)
+    }
+
+    #[test]
+    fn the_sheet_asks_what_a_run_would_do_about_exactly_what_it_shows() {
+        let (mut app, ctx, script) = sheet_open();
+        let shown = sheet(&app).containers.clone();
+        assert_eq!(shown.engine.endpoint, MOCK_ENGINE);
+        assert_eq!(shown.select, vec![Selector::Container("shop-db-1".to_string())]);
+        assert_eq!(plans_asked(&script), vec![shown.clone()], "asked once, about what is shown");
+
+        // What it says is the daemon's answer: the mock's downtime.
+        let text = painted(&mut app, &ctx);
+        assert!(says(&text, say::PLAN), "{text:?}");
+        assert!(says(&text, &say::down_between("5s", "36s")), "{text:?}");
+        assert!(says(&text, "shop-db-1"), "{text:?}");
+
+        // Left alone, it is not asked again.
+        pass(&mut app, &ctx, backup::DEBOUNCE + Duration::from_millis(300));
+        assert_eq!(script.count("containers.backup_plan"), 1);
+
+        // A choice that changes the plan asks again, about the new choice;
+        // two changes one after the other are one question.
+        key(&mut app, &ctx, Key::Num3, Modifiers::ALT);
+        key(&mut app, &ctx, Key::Num2, Modifiers::ALT);
+        assert_eq!(sheet(&app).containers.consistency, Consistency::Pause);
+        assert!(!planned(&app), "an answer about the old choice is not shown beside the new one");
+        until(&mut app, &ctx, "the plan was asked again", planned);
+        let asked = plans_asked(&script);
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        assert_eq!(asked[1], sheet(&app).containers);
+        assert_eq!(asked[1].consistency, Consistency::Pause);
+        assert_eq!(script.count("job.create"), 0, "looking made nothing");
+    }
+
+    #[test]
+    fn a_refusal_blocks_create_and_is_said_in_the_daemons_words() {
+        const WHY: &str = "This backup needs 1.4 GB free in the staging folder and 1.1 GB is \
+                           available. Nothing was stopped.";
+        let (mut app, ctx, script) = containers_open();
+        script.answering(|request| match request {
+            Request::ContainersBackupPlan { .. } => {
+                let mut plan = fixtures::containers_plan();
+                plan.refusal = Some(WHY.to_string());
+                Some(Ok(Reply::ContainerBackupPlan(plan)))
+            }
+            _ => None,
+        });
+        app.back_up_containers(vec!["shop-db-1".to_string()]);
+        until(&mut app, &ctx, "the plan arrived", planned);
+        if let Some(sheet) = &mut app.screens.backup.sheet {
+            sheet.step = 1;
+            sheet.destinations = vec![fixtures::DEST_LOCAL];
+        }
+        let text = painted(&mut app, &ctx);
+        assert!(says(&text, say::REFUSED), "{text:?}");
+        assert!(
+            text.iter().any(|t| t.replace('\n', " ").contains("needs 1.4 GB free in the staging")),
+            "the daemon's sentence: {text:?}"
+        );
+        assert_eq!(app.backup_blocked().as_deref(), Some(say::REFUSED_SHORT));
+
+        // Neither the keys nor the buttons make the job.
+        key(&mut app, &ctx, Key::Enter, Modifiers::COMMAND);
+        key(&mut app, &ctx, Key::Enter, Modifiers::NONE);
+        app.backup_create(true);
+        app.backup_create(false);
+        pass(&mut app, &ctx, Duration::from_millis(300));
+        assert_eq!(script.count("job.create"), 0);
+        assert!(app.screens.backup.sheet.is_some(), "and the sheet is still there to change");
+    }
+
+    #[test]
+    fn create_and_back_up_now_makes_one_job_of_what_is_shown_and_then_runs_it() {
+        let (mut app, ctx, script) = sheet_open();
+        // Enter is the primary button: on to where and when.
+        key(&mut app, &ctx, Key::Enter, Modifiers::NONE);
+        assert_eq!(sheet(&app).step, 1);
+        // Nothing is ticked for the person: there is more than one place it
+        // could go. With nothing ticked, the primary button does nothing.
+        assert!(sheet(&app).destinations.is_empty());
+        key(&mut app, &ctx, Key::Enter, Modifiers::COMMAND);
+        pass(&mut app, &ctx, Duration::from_millis(200));
+        assert_eq!(script.count("job.create"), 0);
+
+        click(&mut app, &ctx, "Local repo");
+        assert_eq!(sheet(&app).destinations, vec![fixtures::DEST_LOCAL]);
+        let shown = sheet(&app).containers.clone();
+        let name = sheet(&app).name.clone();
+        assert!(!name.is_empty(), "a name is proposed");
+
+        // Ctrl+Enter is the primary button from anywhere.
+        key(&mut app, &ctx, Key::Enter, Modifiers::COMMAND);
+        until(&mut app, &ctx, "the job was run", |_| script.count("job.run") == 1);
+        pass(&mut app, &ctx, Duration::from_millis(300));
+
+        let created = script.sent("job.create");
+        assert_eq!(created.len(), 1, "exactly one job is made");
+        let Request::JobCreate { job } = &created[0] else { panic!("{created:?}") };
+        assert_eq!(job.content, JobContent::Containers);
+        assert_eq!(job.containers.as_ref(), Some(&shown));
+        assert!(job.wsl.is_none() && job.sources.is_empty());
+        assert_eq!(job.name, name);
+        assert_eq!(job.destination_ids, vec![fixtures::DEST_LOCAL]);
+
+        // The run is of the job the daemon made, and comes after it.
+        let made = match app.nav.current() {
+            Route::JobDetail(id) => *id,
+            other => panic!("the new job's page is shown, not {other:?}"),
+        };
+        let runs = script.sent("job.run");
+        assert_eq!(runs.len(), 1);
+        match &runs[0] {
+            Request::JobRun { job, dry_run } => {
+                assert_eq!(job, &made.to_string());
+                assert!(!dry_run);
+            }
+            other => panic!("{other:?}"),
+        }
+        let order: Vec<&str> = script
+            .asked
+            .lock()
+            .expect("the record")
+            .iter()
+            .map(|r| r.command())
+            .filter(|c| matches!(*c, "job.create" | "job.run"))
+            .collect();
+        assert_eq!(order, ["job.create", "job.run"]);
+        assert!(app.screens.backup.sheet.is_none(), "the sheet closed");
+    }
+
+    #[test]
+    fn create_job_alone_runs_nothing() {
+        let (mut app, ctx, script) = sheet_open();
+        if let Some(sheet) = &mut app.screens.backup.sheet {
+            sheet.step = 1;
+            sheet.destinations = vec![fixtures::DEST_S3];
+        }
+        frame(&mut app, &ctx, WIDE);
+        click(&mut app, &ctx, say::CREATE);
+        until(&mut app, &ctx, "the job was made", |app| app.screens.backup.sheet.is_none());
+        pass(&mut app, &ctx, Duration::from_millis(300));
+        assert_eq!(script.count("job.create"), 1);
+        assert_eq!(script.count("job.run"), 0, "nothing runs that was not asked to");
+    }
+
+    #[test]
+    fn a_plain_folder_cannot_be_chosen_and_says_why() {
+        let (mut app, ctx, script) = sheet_open();
+        if let Some(sheet) = &mut app.screens.backup.sheet {
+            sheet.step = 1;
+        }
+        let text = painted(&mut app, &ctx);
+        assert!(says(&text, "Desktop mirror"), "{text:?}");
+        assert!(says(&text, say::PLAIN_REFUSED), "{text:?}");
+
+        // Clicking it ticks nothing.
+        click(&mut app, &ctx, "Desktop mirror");
+        assert!(sheet(&app).destinations.is_empty());
+        // And one put there some other way is not sent to be refused.
+        if let Some(sheet) = &mut app.screens.backup.sheet {
+            sheet.destinations = vec![fixtures::DEST_MIRROR];
+        }
+        assert_eq!(app.backup_blocked().as_deref(), Some(say::PLAIN_REFUSED));
+        app.backup_create(false);
+        pass(&mut app, &ctx, Duration::from_millis(200));
+        assert_eq!(script.count("job.create"), 0);
+    }
+
+    #[test]
+    fn the_sheets_keys_are_the_specifications() {
+        // Esc cancels, and makes nothing.
+        let (mut app, ctx, script) = sheet_open();
+        key(&mut app, &ctx, Key::Escape, Modifiers::NONE);
+        assert!(app.screens.backup.sheet.is_none());
+        assert_eq!(*app.nav.current(), Route::Containers(ContainersPage::Containers));
+        assert_eq!(script.count("job.create"), 0);
+
+        // B on the list opens it for the row under the cursor.
+        key(&mut app, &ctx, Key::ArrowDown, Modifiers::NONE);
+        key(&mut app, &ctx, Key::B, Modifiers::NONE);
+        assert!(app.screens.backup.sheet.is_some(), "B backs up the focused row");
+        assert_eq!(sheet(&app).containers.select.len(), 1);
+
+        // Alt+1…3 pick how volumes are copied, in the order they are drawn.
+        for (number, expected) in [
+            (Key::Num3, Consistency::Live),
+            (Key::Num2, Consistency::Pause),
+            (Key::Num1, Consistency::Stop),
+        ] {
+            key(&mut app, &ctx, number, Modifiers::ALT);
+            assert_eq!(sheet(&app).containers.consistency, expected);
+        }
+        assert_eq!(sheet(&app).step, 0, "picking is not continuing");
+
+        // Enter is the primary button; on the second step Alt+1…3 pick the
+        // schedule, and Esc still cancels.
+        key(&mut app, &ctx, Key::Enter, Modifiers::NONE);
+        assert_eq!(sheet(&app).step, 1);
+        key(&mut app, &ctx, Key::Num1, Modifiers::ALT);
+        assert_eq!(sheet(&app).schedule, 0);
+        key(&mut app, &ctx, Key::Num3, Modifiers::ALT);
+        assert_eq!(sheet(&app).schedule, 2);
+        key(&mut app, &ctx, Key::Escape, Modifiers::NONE);
+        assert!(app.screens.backup.sheet.is_none());
+        assert_eq!(script.count("job.create"), 0);
+    }
+
+    #[test]
+    fn a_project_and_volumes_on_their_own_are_asked_about_as_such() {
+        let (mut app, ctx, script) = containers_open();
+        app.back_up_project("shop");
+        until(&mut app, &ctx, "the plan arrived", planned);
+        assert_eq!(
+            sheet(&app).containers.select,
+            vec![Selector::ComposeProject("shop".to_string())]
+        );
+        assert_eq!(plans_asked(&script).last(), Some(&sheet(&app).containers));
+        app.backup_cancel();
+
+        app.back_up_volumes(vec!["shop_db".to_string()]);
+        until(&mut app, &ctx, "the plan arrived", planned);
+        let shown = sheet(&app).containers.clone();
+        assert!(shown.select.is_empty());
+        assert_eq!(shown.extra_volumes, vec!["shop_db".to_string()]);
+        assert_eq!(plans_asked(&script).last(), Some(&shown));
+    }
+
+    #[test]
+    fn the_distribution_sheet_asks_about_and_makes_a_whole_distribution_job() {
+        let script = Scripted::new();
+        let (mut app, ctx) = window(script.clone());
+        app.go(Route::Wsl(WslPage::Distributions));
+        frame(&mut app, &ctx, WIDE);
+        app.back_up_distribution(Some("Ubuntu"));
+        until(&mut app, &ctx, "the plan arrived", planned);
+        let shown = sheet(&app).wsl.clone();
+        assert_eq!(shown.distro, "Ubuntu");
+        assert_eq!(wsl_plans_asked(&script), vec![shown.clone()]);
+        let text = painted(&mut app, &ctx);
+        assert!(
+            text.iter().any(|t| t.replace('\n', " ").contains("A scheduled run waits up to 30")),
+            "the daemon's sentence: {text:?}"
+        );
+        assert!(!says(&text, "folders inside"), "only the whole distribution exists: {text:?}");
+
+        // Alt+1…3 pick what a scheduled run does when it is in use, and the
+        // plan is asked again about that.
+        key(&mut app, &ctx, Key::Num3, Modifiers::ALT);
+        assert_eq!(sheet(&app).wsl.when_running, WhenRunning::Skip);
+        until(&mut app, &ctx, "the plan was asked again", planned);
+        let asked = wsl_plans_asked(&script);
+        assert_eq!(asked.len(), 2);
+        assert_eq!(asked[1].when_running, WhenRunning::Skip);
+
+        click(&mut app, &ctx, "Local repo");
+        let shown = sheet(&app).wsl.clone();
+        click(&mut app, &ctx, say::CREATE);
+        until(&mut app, &ctx, "the job was made", |app| app.screens.backup.sheet.is_none());
+        pass(&mut app, &ctx, Duration::from_millis(300));
+        let created = script.sent("job.create");
+        assert_eq!(created.len(), 1);
+        let Request::JobCreate { job } = &created[0] else { panic!("{created:?}") };
+        assert_eq!(job.content, JobContent::Wsl);
+        assert_eq!(job.wsl.as_ref(), Some(&shown));
+        assert!(job.containers.is_none() && job.sources.is_empty());
+        assert_eq!(job.destination_ids, vec![fixtures::DEST_LOCAL]);
+        assert_eq!(script.count("job.run"), 0);
+    }
+
+    /// The sheet, open and left alone, is as quiet as the list under it: it
+    /// asked its one question, and then schedules nothing and sends nothing.
+    #[test]
+    fn an_open_sheet_left_alone_asks_for_no_repaints_and_sends_nothing() {
+        let woken = egui::Context::default();
+        let script = Scripted::new();
+        let mut app = App::new_with_daemon(&woken, script.clone());
+        fixtures::seed(&mut app.data);
+        app.preview_mode();
+        app.engines = Engines::new();
+        app.engines.set_wsl_platform(true);
+        if let Some(s) = &mut app.data.snapshot {
+            s.active_runs.clear();
+        }
+        app.toasts.clear();
+        app.go(Route::Containers(ContainersPage::Containers));
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(gui::theme::fonts());
+        let draw = |app: &mut App| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, WIDE)),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| app.frame(ctx));
+            output.viewport_output.values().map(|v| v.repaint_delay).min().unwrap_or_default()
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !(app.engines.loaded.iter().all(|l| *l) && !app.engines.waiting()) {
+            assert!(Instant::now() < deadline, "the lists never arrived");
+            draw(&mut app);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        app.back_up_containers(vec!["shop-db-1".to_string()]);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !planned(&app) {
+            assert!(Instant::now() < deadline, "the plan never arrived");
+            draw(&mut app);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut so_far = script.total();
+        let mut quiet_rounds = 0;
+        while quiet_rounds < 3 && Instant::now() < deadline {
+            let mut slept = true;
+            for _ in 0..IDLE_FRAMES {
+                slept &= draw(&mut app) >= Duration::from_secs(1);
+            }
+            std::thread::sleep(Duration::from_millis(60));
+            let now = script.total();
+            if now == so_far && slept {
+                quiet_rounds += 1;
+            } else {
+                quiet_rounds = 0;
+                so_far = now;
+            }
+        }
+        assert_eq!(quiet_rounds, 3, "an open sheet kept the window awake or kept asking");
+        assert_eq!(script.count("containers.backup_plan"), 1);
+    }
+
+    // -- the job editor, for these two kinds ----------------------------------
+
+    /// The editor on one of the fixture's container or WSL jobs.
+    fn editing(job: uuid::Uuid) -> (App, egui::Context, Arc<Scripted>) {
+        let script = Scripted::new();
+        let (mut app, ctx) = window(script.clone());
+        app.show_machine(fixtures::engines());
+        fixtures::add_container_jobs(&mut app.data);
+        // Something only a terminal can set, to see that an edit keeps it.
+        if let Some(source) = app
+            .data
+            .jobs
+            .iter_mut()
+            .find(|j| j.id == fixtures::JOB_CONTAINERS)
+            .and_then(|j| j.containers.as_mut())
+        {
+            source.overrides.insert(
+                "proxyman/haproxy/1".to_string(),
+                ContainerOverride {
+                    consistency: Some(Consistency::Live),
+                    images: None,
+                    skip_volumes: vec!["proxyman_haproxy-run".to_string()],
+                },
+            );
+        }
+        app.go(Route::JobEditor(job));
+        frame(&mut app, &ctx, WIDE);
+        frame(&mut app, &ctx, WIDE);
+        assert!(app.screens.job_editor.draft.is_some(), "the editor loaded the job");
+        assert!(!app.screens.job_editor.dirty(), "and a job just opened has no changes");
+        (app, ctx, script)
+    }
+
+    fn updated(script: &Scripted) -> Vec<superbackup_core::model::Job> {
+        script
+            .sent("job.update")
+            .into_iter()
+            .map(|request| match request {
+                Request::JobUpdate { job } => *job,
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_containers_job_is_edited_where_it_is_and_saved_whole() {
+        let (mut app, ctx, script) = editing(fixtures::JOB_CONTAINERS);
+        let original = app
+            .data
+            .jobs
+            .iter()
+            .find(|j| j.id == fixtures::JOB_CONTAINERS)
+            .cloned()
+            .expect("the fixture job");
+        let text = painted(&mut app, &ctx);
+        assert!(says(&text, &say::editor_engine("desktop-linux")), "which engine: {text:?}");
+        assert!(says(&text, say::WHICH), "what it covers is edited here: {text:?}");
+        assert!(!says(&text, "superbackup job edit"), "not sent to a terminal: {text:?}");
+        assert!(!app.screens.job_editor.dirty(), "drawing the editor changed nothing");
+
+        // The plan beside it is about what the editor shows.
+        until(&mut app, &ctx, "the plan was asked", |_| {
+            script.count("containers.backup_plan") == 1
+        });
+        assert_eq!(plans_asked(&script)[0], original.containers.clone().expect("a source"));
+
+        // Change how volumes are copied, and how long a container is given.
+        {
+            let draft = app.screens.job_editor.draft.as_mut().expect("open");
+            let source = draft.containers.as_mut().expect("a containers job");
+            source.consistency = Consistency::Pause;
+            source.stop_timeout_secs = 45;
+        }
+        frame(&mut app, &ctx, WIDE);
+        assert_eq!(
+            app.screens.job_editor.dirty_sections(),
+            vec![gui::screens::job_editor::SOURCES]
+        );
+        let text = painted(&mut app, &ctx);
+        assert!(says(&text, gui::copy_choosers::job::changed::COVERS), "{text:?}");
+        until(&mut app, &ctx, "the plan was asked about the change", |_| {
+            script.count("containers.backup_plan") == 2
+        });
+        assert_eq!(plans_asked(&script)[1].consistency, Consistency::Pause);
+
+        // Ctrl+S saves: one update, the whole job, with what was not edited.
+        key(&mut app, &ctx, Key::S, Modifiers::COMMAND);
+        until(&mut app, &ctx, "the job was saved", |_| script.count("job.update") == 1);
+        pass(&mut app, &ctx, Duration::from_millis(200));
+        let sent = updated(&script);
+        assert_eq!(sent.len(), 1);
+        let mut expected = original.clone();
+        if let Some(source) = expected.containers.as_mut() {
+            source.consistency = Consistency::Pause;
+            source.stop_timeout_secs = 45;
+        }
+        assert_eq!(
+            serde_json::to_value(&sent[0]).expect("json"),
+            serde_json::to_value(&expected).expect("json"),
+            "only what was edited changed"
+        );
+        let kept = sent[0].containers.as_ref().expect("an edit dropped what the job covers");
+        assert_eq!(kept.overrides.len(), 1, "what only a terminal sets rides along");
+        assert_eq!(script.count("job.create"), 0);
+    }
+
+    #[test]
+    fn renaming_a_containers_job_keeps_what_it_covers() {
+        let (mut app, ctx, script) = editing(fixtures::JOB_CONTAINERS);
+        let covers = app.screens.job_editor.draft.as_ref().and_then(|d| d.containers.clone());
+        app.screens.job_editor.draft.as_mut().expect("open").name = "Proxyman, renamed".into();
+        // Walk the sections and come back: none of them drops it either.
+        key(&mut app, &ctx, Key::ArrowDown, Modifiers::COMMAND);
+        assert_eq!(app.screens.job_editor.tab, gui::screens::job_editor::DESTINATIONS);
+        key(&mut app, &ctx, Key::ArrowUp, Modifiers::COMMAND);
+        assert_eq!(app.screens.job_editor.tab, gui::screens::job_editor::SOURCES);
+        key(&mut app, &ctx, Key::S, Modifiers::COMMAND);
+        until(&mut app, &ctx, "the job was saved", |_| script.count("job.update") == 1);
+        let sent = updated(&script);
+        assert_eq!(sent[0].name, "Proxyman, renamed");
+        assert_eq!(sent[0].content, JobContent::Containers);
+        assert!(covers.is_some());
+        assert_eq!(sent[0].containers, covers, "an edit dropped what the job covers");
+    }
+
+    #[test]
+    fn a_wsl_job_is_edited_where_it_is_and_saved_whole() {
+        let (mut app, ctx, script) = editing(fixtures::JOB_WSL);
+        let original = fixtures::wsl_source();
+        until(&mut app, &ctx, "the plan was asked", |_| script.count("wsl.backup_plan") == 1);
+        assert_eq!(wsl_plans_asked(&script)[0], original);
+        let text = painted(&mut app, &ctx);
+        assert!(says(&text, say::WHAT_WSL), "{text:?}");
+        assert!(!says(&text, "superbackup job edit"), "not sent to a terminal: {text:?}");
+        {
+            let draft = app.screens.job_editor.draft.as_mut().expect("open");
+            let source = draft.wsl.as_mut().expect("a WSL job");
+            source.wait_minutes = 10;
+            source.start_again = false;
+        }
+        frame(&mut app, &ctx, WIDE);
+        assert!(app.screens.job_editor.dirty());
+        key(&mut app, &ctx, Key::S, Modifiers::COMMAND);
+        until(&mut app, &ctx, "the job was saved", |_| script.count("job.update") == 1);
+        let sent = updated(&script);
+        let saved = sent[0].wsl.as_ref().expect("an edit dropped what the job covers");
+        assert_eq!(saved.distro, original.distro);
+        assert_eq!(saved.when_running, original.when_running);
+        assert_eq!((saved.wait_minutes, saved.start_again), (10, false));
+        assert_eq!(sent[0].content, JobContent::Wsl);
+        assert!(sent[0].containers.is_none());
+    }
+
+    // -- the jobs list ----------------------------------------------------------
+
+    #[test]
+    fn the_jobs_list_says_what_each_job_backs_up_and_filters_by_kind() {
+        let script = Scripted::new();
+        let (mut app, ctx) = window(script.clone());
+        app.go(Route::Jobs);
+        // The pills, as they stand on their line. The words on them are
+        // also rows of the sidebar, so they are told apart by where they
+        // are: beside `All`.
+        let pills = |app: &mut App| -> Vec<String> {
+            let all = placed(app, &ctx);
+            let Some(first) =
+                all.iter().find(|(text, _)| text == say::TYPE_ALL).map(|(_, r)| r.center())
+            else {
+                return Vec::new();
+            };
+            let mut row: Vec<(f32, String)> = all
+                .iter()
+                .filter(|(text, rect)| {
+                    (rect.center().y - first.y).abs() < 6.0
+                        && rect.center().x >= first.x
+                        && !text.chars().all(|c| c.is_ascii_digit())
+                })
+                .map(|(text, rect)| (rect.min.x, text.clone()))
+                .collect();
+            row.sort_by(|a, b| a.0.total_cmp(&b.0));
+            row.into_iter().map(|(_, text)| text).collect()
+        };
+
+        // Only folder jobs: nothing to filter by, so no pills.
+        let text = painted(&mut app, &ctx);
+        assert!(says(&text, say::COL_BACKS_UP), "{text:?}");
+        assert!(says(&text, &say::backs_up(say::TYPE_FOLDERS, "2 folders")), "{text:?}");
+        assert_eq!(pills(&mut app), Vec::<String>::new());
+
+        fixtures::add_container_jobs(&mut app.data);
+        let text = painted(&mut app, &ctx);
+        assert!(says(&text, &say::backs_up(say::TYPE_CONTAINERS, "proxyman")), "{text:?}");
+        assert!(says(&text, &say::backs_up(say::TYPE_WSL, "proxyman-dev")), "{text:?}");
+        // One for each kind that exists, and none for the kinds that do not.
+        assert_eq!(
+            pills(&mut app),
+            [say::TYPE_ALL, say::TYPE_FOLDERS, say::TYPE_CONTAINERS, say::TYPE_WSL]
+        );
+
+        // "Containers" is also a row of the sidebar once an engine is found.
+        click_beside(&mut app, &ctx, say::TYPE_CONTAINERS, say::TYPE_ALL);
+        assert_eq!(*app.nav.current(), Route::Jobs);
+        assert_eq!(app.screens.jobs.kind, Some(JobContent::Containers));
+        let text = painted(&mut app, &ctx);
+        assert!(says(&text, "Proxyman stack"), "{text:?}");
+        assert!(!says(&text, "Documents") && !says(&text, "proxyman-dev (WSL)"), "{text:?}");
+
+        // The last job of the chosen kind goes: the filter goes with it.
+        app.data.jobs.retain(|j| j.content != JobContent::Containers);
+        let text = painted(&mut app, &ctx);
+        assert_eq!(app.screens.jobs.kind, None);
+        assert!(says(&text, "Documents"), "{text:?}");
+    }
+
+    // -- a run -------------------------------------------------------------------
+
+    #[test]
+    fn a_containers_run_says_its_step_and_what_is_down_for_it() {
+        let script = Scripted::new();
+        let (mut app, ctx) = window(script.clone());
+        fixtures::add_container_jobs(&mut app.data);
+        if let Some(snapshot) = &mut app.data.snapshot {
+            snapshot.active_runs = vec![fixtures::containers_run()];
+        }
+        let mut events = fixtures::containers_run_events();
+        events.append(&mut app.data.events);
+        app.data.events = events;
+
+        let step = say::step(say::phase("volumes").expect("a phase the daemon sends"));
+        for route in [Route::Dashboard, Route::JobDetail(fixtures::JOB_CONTAINERS)] {
+            app.go(route.clone());
+            let text = painted(&mut app, &ctx);
+            assert!(says(&text, &step), "{route:?}: {text:?}");
+            assert!(says(&text, "Copying the volume proxyman_data"), "{route:?}: {text:?}");
+            assert!(says(&text, &say::down_now("proxyman-dev-1")), "{route:?}: {text:?}");
+            assert!(!says(&text, "Scanning"), "nothing is scanned: {text:?}");
+            assert!(!says(&text, gui::copy::state::ESTIMATING), "{text:?}");
+        }
+
+        // Started again: the banner goes.
+        app.data.events.insert(
+            0,
+            superbackup_core::state::Event::info(
+                "containers.resumed",
+                "proxyman-dev-1 is running again.",
+            )
+            .with_job(fixtures::JOB_CONTAINERS)
+            .with_run(fixtures::RUN_CONTAINERS)
+            .with_field("name", "proxyman-dev-1"),
+        );
+        let text = painted(&mut app, &ctx);
+        assert!(!says(&text, &say::down_now("proxyman-dev-1")), "{text:?}");
+
+        // Every phase the daemon sends has words.
+        for phase in
+            ["preflight", "record", "images", "quiesce", "volumes", "resume", "manifest", "export"]
+        {
+            assert!(say::phase(phase).is_some(), "{phase} has no words");
+        }
+    }
+
+    #[test]
+    fn something_a_backup_left_stopped_is_said_on_every_screen_until_it_is_started() {
+        let script = Scripted::new();
+        let (mut app, ctx) = window(script.clone());
+        let event = fixtures::left_stopped_event();
+        let message = event.message.clone();
+        app.data.events.insert(0, event);
+        let title = say::left_stopped("pg-scratch");
+        for route in [Route::Dashboard, Route::Jobs, Route::Activity, Route::Destinations] {
+            app.go(route.clone());
+            let text = painted(&mut app, &ctx);
+            assert!(says(&text, &title), "{route:?}: {text:?}");
+            assert!(
+                text.iter().any(|t| t.replace('\n', " ").contains("could not be started again")),
+                "the daemon's own sentence, {message:?}: {text:?}"
+            );
+        }
+
+        // Dismissed, it is gone; said again by the daemon, it is back.
+        click(&mut app, &ctx, say::LEFT_STOPPED_DISMISS);
+        let text = painted(&mut app, &ctx);
+        assert!(!says(&text, &title), "{text:?}");
+        app.data.events.insert(0, fixtures::left_stopped_event());
+        let text = painted(&mut app, &ctx);
+        assert!(says(&text, &title), "{text:?}");
+
+        // Started again, by anyone: nothing is left to say.
+        app.data.events.insert(
+            0,
+            superbackup_core::state::Event::warn(
+                "containers.resumed",
+                "pg-scratch was started again.",
+            )
+            .with_field("name", "pg-scratch"),
+        );
+        let text = painted(&mut app, &ctx);
+        assert!(!says(&text, &title), "{text:?}");
+    }
+
+    // -- snapshots ------------------------------------------------------------------
+
+    #[test]
+    fn the_snapshots_pages_list_what_these_jobs_made_and_offer_no_restore() {
+        let script = Scripted::new();
+        script.answering(|request| match request {
+            Request::SnapshotList { destination, job, .. } => {
+                let destination = uuid::Uuid::parse_str(destination).expect("an id");
+                let job = job.as_deref().and_then(|j| uuid::Uuid::parse_str(j).ok());
+                let wsl = job == Some(fixtures::JOB_WSL);
+                Some(Ok(Reply::Snapshots(SnapshotsReply {
+                    snapshots: vec![SnapshotInfo {
+                        id: "k1f0c".into(),
+                        destination_id: destination,
+                        job_id: job,
+                        created_at: chrono::Utc::now() - chrono::Duration::hours(3),
+                        source_path: "staging".into(),
+                        file_count: Some(12),
+                        total_bytes: Some(1_300_000_000),
+                        incomplete: false,
+                        tags: if wsl {
+                            vec![
+                                "tag:superbackup-kind=wsl".into(),
+                                "tag:superbackup-distros=proxyman-dev".into(),
+                            ]
+                        } else {
+                            vec![
+                                "tag:superbackup-kind=containers".into(),
+                                "tag:superbackup-count=2".into(),
+                                "tag:superbackup-containers=proxyman/dev,proxyman/haproxy".into(),
+                            ]
+                        },
+                    }],
+                })))
+            }
+            _ => None,
+        });
+        let (mut app, ctx) = window(script.clone());
+
+        // No job of the kind: the page says so, and reads nothing.
+        app.go(Route::Containers(ContainersPage::Snapshots));
+        let text = painted(&mut app, &ctx);
+        assert!(says(&text, say::SNAPSHOTS_NO_JOB_CONTAINERS), "{text:?}");
+        app.go(Route::Wsl(WslPage::Snapshots));
+        let text = painted(&mut app, &ctx);
+        assert!(says(&text, say::SNAPSHOTS_NO_JOB_WSL), "{text:?}");
+        assert_eq!(script.count("snapshot.list"), 0);
+
+        // With the jobs: each of the job's repositories is asked once, for
+        // that job only.
+        fixtures::add_container_jobs(&mut app.data);
+        app.go(Route::Containers(ContainersPage::Snapshots));
+        until(&mut app, &ctx, "the snapshots were listed", |app| {
+            app.screens.backup.snapshots.rows.len() == 2 && !app.screens.backup.snapshots.reading()
+        });
+        let asked = script.sent("snapshot.list");
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        for request in &asked {
+            let Request::SnapshotList { job, .. } = request else { panic!("{request:?}") };
+            assert_eq!(job.as_deref(), Some(fixtures::JOB_CONTAINERS.to_string().as_str()));
+        }
+        let text = painted(&mut app, &ctx);
+        assert!(says(&text, "Proxyman stack"), "{text:?}");
+        assert!(says(&text, "Local repo") && says(&text, "StorJ offsite"), "{text:?}");
+        assert!(
+            says(&text, &say::holds_containers("2", "proxyman/dev, proxyman/haproxy")),
+            "{text:?}"
+        );
+        assert!(says(&text, &gui::format::bytes(1_300_000_000)), "{text:?}");
+        assert!(says(&text, say::SNAPSHOTS_RESTORE_NOTE), "{text:?}");
+        assert!(
+            !text.iter().any(|t| t.starts_with("Restore") && t != "Restore"),
+            "nothing but the sidebar's own row says Restore: {text:?}"
+        );
+
+        // Left open, it reads nothing more.
+        pass(&mut app, &ctx, Duration::from_millis(400));
+        assert_eq!(script.count("snapshot.list"), 2);
+
+        // The other page is the other kind's.
+        app.go(Route::Wsl(WslPage::Snapshots));
+        until(&mut app, &ctx, "the snapshots were listed", |app| {
+            app.screens.backup.snapshots.rows.len() == 1 && !app.screens.backup.snapshots.reading()
+        });
+        let text = painted(&mut app, &ctx);
+        assert!(says(&text, "proxyman-dev (WSL)") && !says(&text, "Proxyman stack"), "{text:?}");
+        assert_eq!(script.count("snapshot.list"), 3);
+
+        // With no service to read them, nothing is read and nothing that
+        // was read is shown as if it were what is there.
+        app.data.link_up = false;
+        let text = painted(&mut app, &ctx);
+        assert!(says(&text, say::SNAPSHOTS_NO_SERVICE), "{text:?}");
+        assert!(!says(&text, "proxyman-dev (WSL)"), "{text:?}");
+        pass(&mut app, &ctx, Duration::from_millis(200));
+        assert_eq!(script.count("snapshot.list"), 3);
+    }
+    /// The daemon's line for a start made from the window carries no name,
+    /// so the answer to the start is what takes the banner away.
+    #[test]
+    fn starting_it_from_the_window_answers_what_a_backup_left_stopped() {
+        use gui::daemon::Intent;
+        use superbackup_core::ipc::protocol::{ContainerActionReply, ContainerVerb};
+        let script = Scripted::new();
+        let (mut app, ctx) = window(script.clone());
+        app.data.events.insert(0, fixtures::left_stopped_event());
+        let title = say::left_stopped("pg-scratch");
+        assert!(says(&painted(&mut app, &ctx), &title));
+
+        let started = |name: &str, state: &str| {
+            Reply::ContainerAction(ContainerActionReply {
+                engine: MOCK_ENGINE.to_string(),
+                id: "5b1c8e44a0d7".to_string(),
+                name: name.to_string(),
+                action: ContainerVerb::Start,
+                changed: true,
+                state: state.to_string(),
+            })
+        };
+        let intent = Intent::ContainerAction("5b1c8e44a0d7".to_string(), ContainerVerb::Start);
+        // Another container starting, or this one not coming up, answers
+        // nothing.
+        assert!(app.engines_reply(&intent, &started("shop-db-1", "running")));
+        assert!(app.engines_reply(&intent, &started("pg-scratch", "exited")));
+        assert!(says(&painted(&mut app, &ctx), &title));
+        assert!(app.engines_reply(&intent, &started("pg-scratch", "running")));
+        let text = painted(&mut app, &ctx);
+        assert!(!says(&text, &title), "{text:?}");
+    }
+
+    /// A plain copy can still be ticked on the editor's Destinations page.
+    /// A run of such a job is refused before it stops anything, and the
+    /// page says so where the tick is.
+    #[test]
+    fn a_plain_copy_ticked_in_the_editor_says_what_a_run_would_do() {
+        let (mut app, ctx, _script) = editing(fixtures::JOB_CONTAINERS);
+        app.screens.job_editor.tab = gui::screens::job_editor::DESTINATIONS;
+        let warning = say::plain_ticked("Desktop mirror");
+        let said = |text: &[String]| {
+            text.iter().any(|t| t.replace('\n', " ").contains("is a plain copy, and nothing"))
+        };
+        assert!(!said(&painted(&mut app, &ctx)), "nothing plain is ticked yet");
+        app.screens
+            .job_editor
+            .draft
+            .as_mut()
+            .expect("open")
+            .destination_ids
+            .push(fixtures::DEST_MIRROR);
+        let text = painted(&mut app, &ctx);
+        assert!(said(&text), "{warning:?} is not in {text:?}");
+
+        // A folder job with the same tick is not told that: it may.
+        let (mut app, ctx, _script) = editing(fixtures::JOB_DOCS);
+        app.screens.job_editor.tab = gui::screens::job_editor::DESTINATIONS;
+        let draft = app.screens.job_editor.draft.as_mut().expect("open");
+        if !draft.destination_ids.contains(&fixtures::DEST_MIRROR) {
+            draft.destination_ids.push(fixtures::DEST_MIRROR);
+        }
+        assert!(!said(&painted(&mut app, &ctx)));
     }
 }

@@ -3,17 +3,19 @@
 //!
 //! What the daemon reads is what is here: each distribution's name, state,
 //! WSL version, the size of its disk file, and whether a container engine
-//! made it for itself. What can be done from here is one thing, opening a
-//! terminal in a distribution — which starts it, as any `wsl -d` does.
+//! made it for itself. Two things can be done from here: opening a
+//! terminal in a distribution — which starts it, as any `wsl -d` does — and
+//! `Back up…`, which opens the sheet that makes a job for one
+//! ([`super::backup`]). A distribution a container engine made for itself
+//! is never backed up, and has no such button.
 //!
 //! # What the mockup draws that is not here
 //!
 //! `Stop` and `Start`: the daemon stops and starts no distribution, and
-//! stopping one closes everything running in it. `Back up…`, `Restore…`,
-//! the `Last backed up` column and the snapshot timeline belong to backing
-//! distributions up, which is another piece of work. The page's `Folders`
-//! and `Backups` tabs are left out for the same reasons, which leaves one
-//! page without tabs.
+//! stopping one closes everything running in it. `Restore…`, the `Last
+//! backed up` column and the snapshot timeline: nothing restores a
+//! distribution from the window. The page's `Folders` and `Backups` tabs
+//! are left out for the same reasons, which leaves one page without tabs.
 
 use egui::{Align, Layout, Sense, Ui, Vec2};
 use superbackup_core::containers::view::{DistroKind, DistroRow, DistroRunState};
@@ -52,6 +54,11 @@ fn state_of(distro: &DistroRow) -> (MarkKind, &str) {
     }
 }
 
+/// A distribution's state as a word, for a sentence about it.
+pub(crate) fn state_word(distro: &DistroRow) -> &str {
+    state_of(distro).1
+}
+
 fn disk(distro: &DistroRow) -> String {
     match distro.disk_bytes {
         Some(bytes) => format::bytes(bytes),
@@ -86,6 +93,7 @@ impl App {
         let mut state = std::mem::take(&mut self.screens.wsl.list);
         let mut open: Option<String> = None;
         let mut shell: Option<String> = None;
+        let mut back_up: Option<String> = None;
         let mut clear = false;
         {
             let engines = &self.engines;
@@ -174,7 +182,7 @@ impl App {
                     Column::fixed(VERSION, words::wsl::VERSION, 84.0, 2),
                     Column::fixed(STATE, words::wsl::STATE, 110.0, 1),
                     Column::fixed(DISK, words::wsl::ON_DISK, 90.0, 2).right(),
-                    Column::fixed(ACTIONS, words::wsl::ACTIONS, 60.0, 1),
+                    Column::fixed(ACTIONS, words::wsl::ACTIONS, 64.0, 1),
                 ];
                 let note = if theirs.is_empty() { 0.0 } else { 26.0 };
                 let below = list::FOOT
@@ -190,6 +198,7 @@ impl App {
                 };
                 let open_cell = &mut open;
                 let shell_cell = &mut shell;
+                let back_up_cell = &mut back_up;
                 let outcome = table.show(ui, &mut state, below, |ui, index, column| {
                     let Some(d) = at[index] else { return };
                     let theirs = separate && d.kind == DistroKind::Engine;
@@ -285,6 +294,21 @@ impl App {
                             if list::row_button(ui, Icon::SquareTerminal, label, button).clicked() {
                                 *shell_cell = Some(d.name.clone());
                             }
+                            let state = if d.name_usable {
+                                ButtonState::Ready
+                            } else {
+                                ButtonState::Dimmed(words::backup::NAME_UNUSABLE)
+                            };
+                            if list::row_button(
+                                ui,
+                                Icon::Archive,
+                                words::backup::BACK_UP_KEY,
+                                state,
+                            )
+                            .clicked()
+                            {
+                                *back_up_cell = Some(d.name.clone());
+                            }
                         }
                         _ => {}
                     }
@@ -298,9 +322,13 @@ impl App {
                         open = Some(name);
                     }
                 }
-                if let Some((name, RowKey::Terminal)) = outcome.key {
+                if let Some((name, key)) = outcome.key {
                     if shown.iter().any(|d| d.name == name && d.name_usable) {
-                        shell = Some(name);
+                        match key {
+                            RowKey::Terminal => shell = Some(name),
+                            RowKey::Backup => back_up = Some(name),
+                            _ => {}
+                        }
                     }
                 }
                 if !theirs.is_empty() {
@@ -353,6 +381,9 @@ impl App {
         if let Some(name) = open {
             self.go(Route::Distribution(name));
         }
+        if let Some(name) = back_up {
+            self.back_up_distribution(Some(&name));
+        }
     }
 
     /// Beside the list's title: how many, and which WSL.
@@ -372,6 +403,16 @@ impl App {
         let t = theme::tokens(ui.ctx());
         let Some(distro) = self.engines.distro(name).cloned() else { return };
         let pending = self.engines.terminal_pending.contains(name);
+        // A distribution an engine made for itself is never backed up.
+        if distro.kind == DistroKind::User
+            && Button::primary(words::backup::BACK_UP)
+                .icon(Icon::Archive)
+                .blocked_when(!distro.name_usable, words::backup::NAME_UNUSABLE)
+                .show(ui)
+                .clicked()
+        {
+            self.back_up_distribution(Some(name));
+        }
         let tooltip = if distro.state == DistroRunState::Running {
             words::wsl::TERMINAL
         } else {

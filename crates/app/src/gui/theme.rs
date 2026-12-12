@@ -1293,6 +1293,8 @@ pub mod size {
     pub const MODAL_SMALL: f32 = 420.0;
     pub const MODAL_MEDIUM: f32 = 560.0;
     pub const MODAL_LARGE: f32 = 760.0;
+    /// The sheets that hold two columns of choices.
+    pub const MODAL_WIDE: f32 = 1016.0;
 }
 
 // ---------------------------------------------------------------------------

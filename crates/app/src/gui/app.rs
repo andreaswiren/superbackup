@@ -469,6 +469,9 @@ impl App {
         if self.engines_reply(&intent, reply) {
             return;
         }
+        if self.backup_reply(&intent, reply) {
+            return;
+        }
         match (&intent, reply) {
             // Routed by the reply alone, whatever intent it came back under.
             // A change that needed the passphrase confirmed first is sent
@@ -1037,6 +1040,11 @@ impl App {
         // at once, whatever the code — a request that timed out is an `Ipc`
         // error, which the arm below says nothing about.
         if self.engines_failed(&intent, &payload) {
+            return;
+        }
+        // A plan that could not be worked out is said where the plan would
+        // have been, and a job that could not be made is said on its sheet.
+        if self.backup_failed(&intent, &payload) {
             return;
         }
         match payload.code {
@@ -1783,7 +1791,7 @@ impl App {
         // -- terminal dock: while a shell has the keyboard the window's own
         // shortcuts stand down. `Ctrl+R` there is the shell's history search,
         // not "run every job".
-        if self.modal.is_none() {
+        if self.modal.is_none() && !self.backup_sheet_open() {
             self.terminal.shortcuts(ctx);
         }
         if !self.terminal.captures_keyboard() {
@@ -1792,6 +1800,9 @@ impl App {
         // After the shortcuts, which may have changed the screen: what is
         // asked of the engines depends on which screen is in front.
         self.engines_tick();
+        // And the plans that are owed: for the sheet that is open, and for
+        // the job editor's Sources when the job is a containers or WSL one.
+        self.backup_tick();
 
         let t = self.tokens;
         let narrow = ctx.screen_rect().width() < size::BREAKPOINT;
@@ -1832,7 +1843,8 @@ impl App {
             .show(ctx, |ui| self.rail(ui, collapsed));
 
         // -- terminal dock: under the content, beside the rail.
-        let terminal_fills = self.terminal.show(ctx, self.modal.is_none());
+        let terminal_fills =
+            self.terminal.show(ctx, self.modal.is_none() && !self.backup_sheet_open());
         for notice in self.terminal.take_notices() {
             self.toasts.info(notice);
         }
@@ -1886,6 +1898,9 @@ impl App {
                 self.toasts.show(ui, panel);
             });
 
+        // The sheet first, so that a dialog asked for over it — the
+        // passphrase, before a job is made — is drawn on top.
+        self.backup_sheet(ctx);
         self.show_modal(ctx);
         self.appearance_dialogs(ctx);
         // Once a frame, and a no-op unless a fold or a choice changed.
@@ -2149,7 +2164,7 @@ impl App {
 
     fn screen_title(&self) -> String {
         match self.nav.current() {
-            Route::JobEditor(id) => self.data.job_name(id),
+            Route::JobEditor(id) | Route::JobDetail(id) => self.data.job_name(id),
             Route::DestinationEditor(id) => self.data.destination_name(id),
             Route::NewDestination => copy::dest::NEW.to_string(),
             Route::DestinationDraft => self
@@ -2198,6 +2213,50 @@ impl App {
     fn banners(&mut self, ui: &mut egui::Ui) {
         let mut shown = 0;
         let mut extra = 0;
+
+        // First, above everything: a backup stopped something and could not
+        // start it again. It is down now, and nothing else on this screen
+        // matters as much to the person whose database that is.
+        let stranded: Vec<_> = screens::backup::stranded(&self.data.events)
+            .into_iter()
+            .filter(|s| !self.screens.backup.dismissed.contains(&s.event))
+            .collect();
+        if let Some(last) = stranded.last() {
+            shown += 1;
+            let title = words::backup::left_stopped;
+            let names: Vec<&str> = stranded.iter().map(|s| s.name.as_str()).collect();
+            let (mut go, mut dismiss) = (false, false);
+            let wsl = stranded.iter().all(|s| s.wsl);
+            widgets::banner(
+                ui,
+                widgets::BannerKind::Danger,
+                &title(&names.join(", ")),
+                Some(&last.message),
+                |ui| {
+                    dismiss = Button::ghost(words::backup::LEFT_STOPPED_DISMISS)
+                        .compact()
+                        .show(ui)
+                        .clicked();
+                    let label = if wsl {
+                        words::backup::LEFT_STOPPED_WSL
+                    } else {
+                        words::backup::LEFT_STOPPED_CONTAINERS
+                    };
+                    go = Button::secondary(label).compact().show(ui).clicked();
+                },
+            );
+            ui.add_space(space::XL);
+            if go {
+                self.go(if wsl {
+                    Route::Wsl(crate::gui::nav::WslPage::Distributions)
+                } else {
+                    Route::Containers(crate::gui::nav::ContainersPage::Containers)
+                });
+            }
+            if dismiss {
+                self.screens.backup.dismissed.extend(stranded.iter().map(|s| s.event));
+            }
+        }
 
         if !self.data.unlocked() && !self.data.loading {
             if shown < 2 {
@@ -2509,7 +2568,9 @@ impl App {
     // -- keyboard (DESIGN_SYSTEM §9.1) --------------------------------------
 
     fn handle_shortcuts(&mut self, ctx: &Context) {
-        if self.modal.is_some() {
+        // A sheet has the keyboard as a dialog does; its own keys are read
+        // where it is drawn.
+        if self.modal.is_some() || self.backup_sheet_open() {
             return;
         }
         // The page's own keys first (`SECTIONS_SPEC.md` §15.4): they take
@@ -2666,7 +2727,11 @@ impl App {
         // The engines store has something to do by the clock: a listing to
         // ask for once an announcement has settled, or the next look while
         // one of its screens is in front. Nothing, on any other screen.
-        if let Some(wake) = self.engines.wake_in(std::time::Instant::now()) {
+        // And so may a plan: a change to a sheet is waiting out its pause
+        // before it is asked about, or the question is out. An open sheet
+        // that has its answer wants nothing.
+        let engines = self.engines.wake_in(std::time::Instant::now());
+        if let Some(wake) = [engines, self.backup_wake()].into_iter().flatten().min() {
             return Some(wake.max(Duration::from_millis(20)));
         }
         // A locked, idle window still wants its auto-lock countdown to tick,

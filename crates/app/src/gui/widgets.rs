@@ -2807,6 +2807,8 @@ pub enum ModalSize {
     Small,
     Medium,
     Large,
+    /// The two-column sheets of `SECTIONS_SPEC.md` §6 and §9.3.
+    Wide,
 }
 
 impl ModalSize {
@@ -2815,6 +2817,7 @@ impl ModalSize {
             ModalSize::Small => size::MODAL_SMALL,
             ModalSize::Medium => size::MODAL_MEDIUM,
             ModalSize::Large => size::MODAL_LARGE,
+            ModalSize::Wide => size::MODAL_WIDE,
         }
     }
 }

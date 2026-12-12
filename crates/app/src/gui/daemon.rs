@@ -193,6 +193,22 @@ pub enum Intent {
     ContainerTerminal(String),
     /// The command that is a shell in one distribution, by name.
     WslTerminal(String),
+    /// What a containers or WSL backup would do, asked for the source a
+    /// sheet or the job editor is showing. The number tells an answer from
+    /// one to a question that has since been replaced.
+    BackupPlan(u64),
+    /// A containers or WSL job being made from its sheet; whether a run
+    /// follows it.
+    /// One destination's answer for a Snapshots page of Containers or WSL.
+    /// `generation` is the read it belongs to.
+    BackupSnapshots {
+        generation: u64,
+        destination: uuid::Uuid,
+    },
+    CreateBackupJob {
+        name: String,
+        run: bool,
+    },
     /// Anything whose reply the interface does not need to route.
     Fire,
 }

@@ -85,11 +85,6 @@ pub struct DockerView {
     pub images: u32,
     pub volumes: u32,
     pub networks: u32,
-    /// Snapshots of containers. Known whether or not the engine is running:
-    /// they are in the repository, not in the engine. Nothing counts them
-    /// yet — backing containers up is not built — so this is zero and the
-    /// sidebar has no Snapshots row to show it on.
-    pub snapshots: u32,
     /// superbackup knows how to start this engine. It does not, for any
     /// engine: the daemon offers no such thing.
     pub can_start: bool,
@@ -106,10 +101,10 @@ impl DockerView {
     /// or has not been listed yet: a stale number is worse than none, and so
     /// is a zero that only means "not counted".
     pub fn count(&self, page: ContainersPage) -> Option<u32> {
-        if page == ContainersPage::Snapshots {
-            return Some(self.snapshots);
-        }
-        if !self.is_running() || !self.counted {
+        // How many snapshots there are is in the destinations, and they
+        // are read when the page is opened: no number is better than a
+        // zero that only means "not read".
+        if page == ContainersPage::Snapshots || !self.is_running() || !self.counted {
             return None;
         }
         Some(match page {
@@ -118,7 +113,7 @@ impl DockerView {
             ContainersPage::Images => self.images,
             ContainersPage::Volumes => self.volumes,
             ContainersPage::Networks => self.networks,
-            ContainersPage::Snapshots => self.snapshots,
+            ContainersPage::Snapshots => return None,
         })
     }
 }
@@ -130,7 +125,6 @@ pub struct WslView {
     pub version: u32,
     pub running: u32,
     pub distributions: u32,
-    pub snapshots: u32,
     /// Utility distributions other software set up, which are never backed
     /// up: `docker-desktop`, `rancher-desktop`.
     pub managed: Vec<String>,
@@ -456,7 +450,8 @@ fn trailing_for(section: Section, counts: &Counts, found: &Found) -> Trailing {
             .as_ref()
             .map(|w| match page {
                 WslPage::Distributions => Trailing::Count(w.distributions),
-                WslPage::Snapshots => Trailing::Count(w.snapshots),
+                // Not counted until the page reads the destinations.
+                WslPage::Snapshots => Trailing::Nothing,
             })
             .unwrap_or(Trailing::Nothing),
         // Not lists of things the user owns: no count.
@@ -619,11 +614,14 @@ mod tests {
             .map(|r| r.trailing)
             .collect();
         assert_eq!(
-            counts,
+            counts[..5],
             [6, 1, 10, 10, 4].map(Trailing::Count),
             "Containers, Compose, Images, Volumes, Networks"
         );
-        assert_eq!(sections(&side).len(), 13, "every row but Settings");
+        // Snapshots are counted by reading the destinations, when the page
+        // is opened: the row carries no number, and never a zero.
+        assert_eq!(counts[5..], [Trailing::Nothing], "Snapshots");
+        assert_eq!(sections(&side).len(), 15, "every row but Settings");
     }
 
     /// Installed but off does not hide the group: its rows stay, their

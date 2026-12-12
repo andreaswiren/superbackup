@@ -769,8 +769,6 @@ pub mod docker {
     }
     pub const READING_ENGINE: &str = "Reading the engine…";
 
-    pub const SNAPSHOTS_TITLE: &str = "No snapshots of containers";
-    pub const SNAPSHOTS_BODY: &str = "A snapshot is made when a job backs a container up, and this version cannot do that yet. None have been hidden: there are none.";
     pub const SNAPSHOTS_BACK: &str = "Go to Containers";
 }
 
@@ -852,7 +850,388 @@ pub mod wsl {
     pub const BACK_TO_LIST: &str = "Back to Distributions";
     pub const PAGE_NOTE: &str = "Starting and stopping a distribution is WSL's to do: opening a terminal starts it, and wsl --terminate in any terminal stops it.";
 
-    pub const SNAPSHOTS_TITLE: &str = "No snapshots of distributions";
-    pub const SNAPSHOTS_BODY: &str = "A snapshot is made when a job backs a distribution up, and this version cannot do that yet. None have been hidden: there are none.";
     pub const SNAPSHOTS_BACK: &str = "Go to Distributions";
+}
+
+/// Making and seeing container and WSL backups from the window
+/// (`SECTIONS_SPEC.md` §6, §7, §9.3 and §11.2; frames S7, S8, S11 and S16).
+///
+/// What a run would stop, for how long and how much room it needs is never
+/// worded here from the window's own sums: those lines carry the numbers the
+/// background service gave, and its sentences are shown as it wrote them.
+pub mod backup {
+    use super::docker::count;
+
+    // -- the ways in ---------------------------------------------------------
+    pub const BACK_UP: &str = "Back up…";
+    pub const BACK_UP_KEY: &str = "Back up…  (B)";
+    pub fn back_up_count(n: usize) -> String {
+        format!("Back up {n}…")
+    }
+    pub const BACK_UP_PROJECT: &str = "Back up this project…";
+    pub const NAME_UNUSABLE: &str =
+        "Its name is not one superbackup will put on a command line, so it cannot be backed up from here";
+
+    // -- the containers sheet (S7) -------------------------------------------
+    pub const TITLE_CONTAINERS: &str = "Back up containers";
+    pub const TITLE_VOLUMES: &str = "Back up volumes";
+    pub fn title_containers(n: usize) -> String {
+        format!("Back up {}", count(n, "container", "containers"))
+    }
+    pub fn title_project(project: &str) -> String {
+        format!("Back up the project {project}")
+    }
+    pub fn title_volumes(n: usize) -> String {
+        format!("Back up {}", count(n, "volume", "volumes"))
+    }
+    /// Under the title: which engine, and what is being made.
+    pub fn on_engine(engine: &str) -> String {
+        format!("On {engine}. The result is an ordinary job, and nothing runs until it is created.")
+    }
+    pub const STEPS: [&str; 2] = ["What to include", "Where and when"];
+
+    pub const WHICH: &str = "Which containers";
+    pub const WHICH_NOTE: &str =
+        "Tick a project to take every service in it, now and later. Tick containers to take exactly those: new ones are never added on their own.";
+    pub const EVERY: &str = "Every container on this engine";
+    pub const EVERY_NOTE: &str = "now and later";
+    pub const PROJECT_NOTE: &str = "Compose project · all of it";
+    pub const IN_PROJECT: &str = "with its project";
+    pub const IN_EVERY: &str = "with every container";
+    pub const NOT_HERE: &str = "not on this engine now";
+    pub const PROJECT_SHORT: &str = "Compose project";
+    pub const SERVICE_NOTE: &str = "Compose service";
+    pub const ENGINE_OFF: &str =
+        "The engine is not answering, so what is on it cannot be listed. What is chosen is shown as it stands.";
+    pub const DATABASE: &str = "database";
+    pub const NO_CONTAINERS: &str = "This engine has no containers.";
+    pub const NO_VOLUMES: &str = "This engine has no volumes.";
+
+    pub const KEPT: &str = "What is kept";
+    pub const CONFIG: &str = "Configuration";
+    pub const CONFIG_BODY: &str =
+        "How each container is made: its image, ports, environment, mounts and labels. Always kept.";
+    pub const IMAGES: &str = "Images";
+    pub const VOLUMES: &str = "Named volumes";
+    pub const VOLUMES_BODY: &str =
+        "The data. Untick it to keep only how each container is made, without what it has stored.";
+    pub fn at(path: &str) -> String {
+        format!("at {path}")
+    }
+    pub const NO_NAMED_VOLUMES: &str = "The containers chosen use no named volume.";
+    pub const HOST_FOLDERS: &str = "Folders on this PC";
+    pub const HOST_FOLDERS_BODY: &str =
+        "Never part of a container backup. A folder job backs them up.";
+    pub fn in_job(job: &str) -> String {
+        format!("in the job {job}")
+    }
+    pub const COMPOSE_FILES: &str = "Compose files";
+    pub const COMPOSE_FILES_BODY: &str = "A project's compose files, when they are on this PC.";
+    pub const OWN_VOLUMES: &str = "Volumes on their own";
+    pub const OWN_VOLUMES_BODY: &str =
+        "Only the data in the volumes ticked here. A running container that uses one is not stopped for it; what a run would do says how each copy is taken.";
+    pub fn used_by(names: &str) -> String {
+        format!("used by {names}")
+    }
+    pub const NOT_USED: &str = "not in use";
+    pub fn overrides_kept(n: usize) -> String {
+        format!(
+            "This job has settings of their own for {}, made from a terminal. They are kept as they are.",
+            count(n, "container", "containers")
+        )
+    }
+
+    pub const WHILE: &str = "While a container's volumes are copied";
+    pub const STOP_BODY: &str = "It is stopped, its volumes are copied, and it is started again.";
+    pub const PAUSE_BODY: &str =
+        "Frozen while its volumes are copied. What it had not yet written to disk is not in the copy.";
+    pub const LIVE_BODY: &str =
+        "Nothing is interrupted. A file that changes during the copy can come out half written.";
+    pub const LEFT_ALONE: &str =
+        "A container that writes to none of the volumes being copied is left as it is, whichever is chosen.";
+    pub const WHOLE_PROJECT: &str =
+        "This job interrupts a whole Compose project at once, so its services are captured at the same moment. That was set from a terminal and is kept.";
+    pub const TIMEOUT_UNIT: &str = "seconds";
+    pub const STARTED_AGAIN: &str =
+        "Whatever a run stops or pauses, it starts again as soon as the files are copied.";
+
+    // -- what a run would do: the plan ----------------------------------------
+    pub const PLAN: &str = "What a run would do";
+    pub const PLAN_ASKING: &str = "Asking the background service…";
+    pub const PLAN_NOTHING: &str = "Choose something and the background service says what a run of it would stop, and for how long.";
+    pub fn plan_failed(reason: &str) -> String {
+        format!("The background service could not work this out: {reason}")
+    }
+    pub const PLAN_FAILED_NOTE: &str =
+        "The job can still be created. A run looks again before it stops anything.";
+    pub const PLAN_AGAIN: &str = "Ask again";
+    pub const REFUSED: &str = "A run started now would stop before touching anything";
+    pub const NOTHING_INTERRUPTED: &str = "Nothing is stopped or paused.";
+    pub const ACTION_STOP: &str = "stopped";
+    pub const ACTION_PAUSE: &str = "paused";
+    pub const ACTION_NONE: &str = "left as it is";
+    pub fn up_to(time: &str) -> String {
+        format!("given up to {time} to exit")
+    }
+    pub const DOWN_NONE: &str = "Nothing is down at any point.";
+    pub fn down_about(time: &str) -> String {
+        format!("Down for about {time}")
+    }
+    pub fn down_between(low: &str, high: &str) -> String {
+        format!("Down for between {low} and {high}")
+    }
+    pub const DOWN_NOTE: &str = "While the volumes are copied to this PC's disk. The upload comes afterwards, with everything running again.";
+    pub fn at_least(parts: u32) -> String {
+        match parts {
+            1 => "At least: the engine did not say how large 1 part is.".to_string(),
+            n => format!("At least: the engine did not say how large {n} parts are."),
+        }
+    }
+    pub fn staging(need: &str, dir: &str) -> String {
+        format!("Needs {need} of room in {dir}")
+    }
+    pub fn staging_free(free: &str) -> String {
+        format!("{free} is free there")
+    }
+    pub fn first_run(bytes: &str) -> String {
+        format!("A first run adds at most {bytes} to a destination. Later runs add what changed.")
+    }
+    pub const PLAN_CONTAINERS: &str = "Containers";
+    pub const PLAN_VOLUMES: &str = "Volumes copied";
+    pub const PLAN_IMAGES: &str = "Images";
+    pub const COPIED_STOPPED: &str = "copied while stopped";
+    pub const COPIED_PAUSED: &str = "copied while paused";
+    pub const COPIED_LIVE: &str = "copied while in use";
+    pub const COPIED_UNKNOWN: &str = "how it is copied was not said";
+    pub const IMAGE_FULL: &str = "full copy";
+    pub const IMAGE_REFERENCE: &str = "reference only";
+    pub const SIZE_UNKNOWN: &str = "size not reported";
+
+    // -- where and when --------------------------------------------------------
+    pub const NAME: &str = "Job name";
+    /// The names a sheet proposes, until the person types one.
+    pub const NAME_EVERY: &str = "Every container";
+    pub fn name_wsl(distro: &str) -> String {
+        format!("{distro} (WSL)")
+    }
+    pub fn name_service(project: &str, service: &str) -> String {
+        format!("{project} {service}")
+    }
+    pub fn name_containers(n: usize) -> String {
+        count(n, "container", "containers")
+    }
+    pub fn name_volumes(n: usize) -> String {
+        count(n, "volume", "volumes")
+    }
+    pub const SEND_TO: &str = "Send it to";
+    pub const PLAIN_REFUSED: &str = "A plain copy is not encrypted, so it cannot hold this backup";
+    /// On the job editor's Destinations page, for a containers or WSL job.
+    pub fn plain_ticked(name: &str) -> String {
+        format!(
+            "{name} is a plain copy, and nothing written to it is encrypted. A run of this job stops before touching anything while it is ticked."
+        )
+    }
+    pub const DESTINATION_OFF: &str = "This destination is turned off";
+    pub const DESTINATION_GONE: &str = "A destination that was chosen no longer exists";
+    pub const NO_DESTINATIONS: &str =
+        "There is no destination yet. Make one under Destinations, then come back.";
+    pub const NO_REPOSITORY: &str =
+        "None of the destinations is encrypted, and this backup needs one that is. Make one under Destinations, then come back.";
+    pub const SCHEDULE: &str = "Schedule";
+    pub const SCHEDULE_NOTE: &str = "The job's editor has every other schedule.";
+    pub const KEEP: &str =
+        "Kept for as long as each destination keeps its snapshots. The job's editor can give this job a rule of its own.";
+    pub const ENCRYPTED: &str =
+        "Encrypted on this PC before it is sent. Later runs upload only what changed.";
+    pub const RESTORE_TXT: &str =
+        "Each snapshot carries a RESTORE.txt with the commands that put it back by hand.";
+
+    pub const CANCEL: &str = "Cancel";
+    pub const BACK: &str = "Back";
+    pub const CONTINUE: &str = "Continue — where and when";
+    pub const CREATE: &str = "Create job";
+    pub const CREATE_AND_RUN: &str = "Create and back up now";
+    pub const UNLOCK_TO_RUN: &str = "Unlock the vault to run it";
+    pub const SERVICE_TO_RUN: &str = "The background service has to be running to run it";
+
+    pub const NOTHING_CHOSEN: &str = "Nothing is chosen yet";
+    pub const WAITING_FOR_PLAN: &str = "Waiting to hear what a run would do";
+    pub const REFUSED_SHORT: &str = "A run of this would stop at once: the reason is on the sheet";
+    pub const NO_DESTINATION_CHOSEN: &str = "Choose where it goes";
+    pub const CREATING: &str = "Creating the job…";
+    pub fn create_failed(reason: &str) -> String {
+        format!("The job was not created: {reason}")
+    }
+
+    // -- the WSL sheet (S11) -----------------------------------------------------
+    pub const TITLE_WSL: &str = "Back up a distribution";
+    pub fn title_wsl(name: &str) -> String {
+        format!("Back up {name}")
+    }
+    /// `WSL 2 distribution · 6.2 GB on disk · stopped`.
+    pub fn wsl_line(version: Option<u8>, disk: Option<&str>, state: &str) -> String {
+        let mut parts = vec![match version {
+            Some(v) => format!("WSL {v} distribution"),
+            None => "WSL distribution".to_string(),
+        }];
+        if let Some(disk) = disk {
+            parts.push(format!("{disk} on disk"));
+        }
+        parts.push(state.to_lowercase());
+        parts.join(" · ")
+    }
+    pub const WSL_RESULT: &str =
+        "The result is an ordinary job, and nothing runs until it is created.";
+    pub const DISTRIBUTION: &str = "Distribution";
+    pub const NO_DISTRIBUTIONS: &str = "There is no distribution of your own to back up.";
+    pub const WHAT_WSL: &str = "What to back up";
+    pub const WHOLE: &str = "The whole distribution";
+    pub const WHOLE_BODY: &str =
+        "Everything in it, as one export. Later runs upload only the parts that changed.";
+    pub fn must_stop(name: &str) -> String {
+        format!("{name} has to be stopped while it is exported.")
+    }
+    pub const MUST_STOP_BODY: &str =
+        "Everything running in it ends: terminals, servers and editor sessions.";
+    pub const IN_USE: &str = "If it is in use when a scheduled backup starts";
+    pub const WAIT: &str = "Wait for it this long";
+    pub const WAIT_UNIT: &str = "minutes";
+    pub const BY_HAND_NOTE: &str = "A run you start yourself does not wait: it exports.";
+    pub fn state_now(state: &str) -> String {
+        format!("It is {state} now.")
+    }
+    pub fn wsl_down_about(time: &str) -> String {
+        format!("The export takes about {time}")
+    }
+    pub fn wsl_down_between(low: &str, high: &str) -> String {
+        format!("The export takes between {low} and {high}")
+    }
+    pub const WSL_DOWN_NOTE: &str =
+        "The distribution cannot be used for that long. An estimate from the size of its disk: no export of it has been timed.";
+    pub const WSL_DOWN_UNKNOWN: &str =
+        "How long the export takes is not known: the size of its disk was not read.";
+
+    // -- the Jobs list (S8) --------------------------------------------------------
+    pub const COL_BACKS_UP: &str = "Backs up";
+    pub const TYPE_ALL: &str = "All";
+    pub const TYPE_FOLDERS: &str = "Folders";
+    pub const TYPE_CONTAINERS: &str = "Containers";
+    pub const TYPE_WSL: &str = "WSL";
+    pub const TYPE_KEYS: &str = "SSH keys";
+    pub const TYPE_VAULT: &str = "Vault";
+    pub fn backs_up(kind: &str, what: &str) -> String {
+        format!("{kind} · {what}")
+    }
+    pub fn folders(count: usize) -> String {
+        match count {
+            0 => "no folders".to_string(),
+            1 => "1 folder".to_string(),
+            n => format!("{n} folders"),
+        }
+    }
+    /// A containers job that takes every container on its engine.
+    pub const SUBJECT_ALL: &str = "every container";
+    /// A containers job whose selection has been emptied.
+    pub const SUBJECT_NOTHING: &str = "nothing chosen";
+    pub fn subject_and_more(first: &str, more: usize) -> String {
+        format!("{first} +{more}")
+    }
+
+    // -- the job editor's Sources, for these two kinds (S16) -----------------------
+    pub fn editor_engine(label: &str) -> String {
+        format!("On {label}.")
+    }
+    pub fn editor_engine_elsewhere(label: &str, shown: &str) -> String {
+        format!(
+            "On {label}. The window is showing {shown}, so what is on this job's engine is not listed here; what the job covers is shown as it was saved."
+        )
+    }
+    pub fn editor_engine_off(label: &str) -> String {
+        format!(
+            "On {label}. It is not answering, so what is on it is not listed here; what the job covers is shown as it was saved."
+        )
+    }
+
+    // -- while it runs (S8) ---------------------------------------------------------
+    pub fn phase(phase: &str) -> Option<&'static str> {
+        Some(match phase {
+            "preflight" => "Looking at what is there",
+            "record" => "Recording how each container is made",
+            "images" => "Saving images",
+            "quiesce" => "Stopping what has to be stopped",
+            "volumes" => "Copying volumes to this PC's disk",
+            "resume" => "Starting things again",
+            "manifest" => "Writing down what was backed up",
+            "export" => "Exporting the distribution",
+            _ => return None,
+        })
+    }
+    pub const PHASE_UPLOAD: &str = "Sending it to the destinations";
+    pub fn step(words: &str) -> String {
+        format!("Step: {words}")
+    }
+    /// While a volume is copied to the staging folder: how far along.
+    pub fn staged(done: &str, total: &str) -> String {
+        format!("{done} of {total} copied to this PC's disk")
+    }
+    pub fn down_now(names: &str) -> String {
+        format!("Down for this backup right now: {names}")
+    }
+    pub const DOWN_NOW_BODY: &str = "Each is started again as soon as its files are copied.";
+    pub fn wsl_down_now(name: &str) -> String {
+        format!("{name} is stopped for this backup right now")
+    }
+    pub const WSL_DOWN_NOW_BODY: &str = "Everything that was running in it has ended.";
+
+    pub fn left_stopped(names: &str) -> String {
+        format!("A backup stopped this and could not start it again: {names}")
+    }
+    pub const LEFT_STOPPED_CONTAINERS: &str = "Go to Containers";
+    pub const LEFT_STOPPED_WSL: &str = "Go to Distributions";
+    pub const LEFT_STOPPED_DISMISS: &str = "Dismiss";
+
+    // -- snapshots -------------------------------------------------------------------
+    pub const SNAP_JOB: &str = "Job";
+    pub const SNAP_WHEN: &str = "When";
+    pub const SNAP_SIZE: &str = "Size";
+    pub const SNAP_HOLDS: &str = "Holds";
+    pub const SNAP_AT: &str = "Destination";
+    /// A size or a content the snapshot does not say.
+    pub const SNAP_UNKNOWN: &str = "—";
+    pub const SNAP_INTERRUPTED: &str = "interrupted";
+    pub const SNAP_INTERRUPTED_TOOLTIP: &str =
+        "The run that made it did not finish, so it is not a whole copy";
+    pub const SNAPSHOTS_LOCKED: &str = "The vault is locked";
+    pub const SNAPSHOTS_LOCKED_BODY: &str =
+        "Listing snapshots reads the destinations, and that needs it unlocked.";
+    pub const SNAPSHOTS_UNLOCK: &str = "Unlock…";
+    pub const SNAPSHOTS_NO_SERVICE: &str = "The background service is not answering";
+    pub const SNAPSHOTS_NO_SERVICE_BODY: &str =
+        "It is what reads the destinations. The list comes back when it does.";
+    pub const SNAPSHOTS_NO_JOB_CONTAINERS: &str = "No job backs up containers yet";
+    pub const SNAPSHOTS_NO_JOB_WSL: &str = "No job backs up a distribution yet";
+    pub const SNAPSHOTS_NO_JOB_BODY: &str = "A snapshot is made each time such a job runs.";
+    pub const SNAPSHOTS_NONE: &str = "No snapshots yet";
+    pub fn snapshots_none_body(jobs: usize) -> String {
+        match jobs {
+            1 => "1 job makes them, and it has not finished a run.".to_string(),
+            n => format!("{n} jobs make them, and none has finished a run."),
+        }
+    }
+    pub const SNAPSHOTS_READING: &str = "Reading the destinations…";
+    pub fn snapshots_failed(destination: &str, reason: &str) -> String {
+        format!("{destination} could not be read: {reason}")
+    }
+    pub const SNAPSHOTS_AGAIN: &str = "Read again";
+    pub fn snapshots_count(n: usize) -> String {
+        count(n, "snapshot", "snapshots")
+    }
+    pub const SNAPSHOTS_RESTORE_NOTE: &str =
+        "Each snapshot carries a RESTORE.txt with the commands that put it back by hand.";
+    pub fn holds_containers(n: &str, names: &str) -> String {
+        match n {
+            "1" => format!("1 container: {names}"),
+            n => format!("{n} containers: {names}"),
+        }
+    }
 }

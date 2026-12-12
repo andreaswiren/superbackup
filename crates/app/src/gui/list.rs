@@ -276,6 +276,8 @@ pub enum RowKey {
     Logs,
     /// `Ctrl+T`
     Terminal,
+    /// `B`
+    Backup,
 }
 
 /// What the person did to the table this frame.
@@ -575,6 +577,7 @@ impl Table<'_> {
             (Modifiers::SHIFT, Key::R, RowKey::Restart),
             (Modifiers::NONE, Key::L, RowKey::Logs),
             (Modifiers::COMMAND, Key::T, RowKey::Terminal),
+            (Modifiers::NONE, Key::B, RowKey::Backup),
         ];
         for (modifiers, key, what) in row_keys {
             if pressed(ui, modifiers, key) {
@@ -673,76 +676,70 @@ pub fn pill_id(id: &str, index: usize) -> egui::Id {
     egui::Id::new(("list-pill", id, index))
 }
 
+/// One filter pill: a label, a count, and a dot when it has a colour. Drawn
+/// chosen or not; the caller decides what a click means.
+pub fn pill(ui: &mut Ui, id: egui::Id, pill: &Pill, chosen: bool) -> egui::Response {
+    let t = theme::tokens(ui.ctx());
+    const H: f32 = 26.0;
+    let colour = if chosen { t.text_primary } else { t.text_secondary };
+    let label = widgets::galley(ui, pill.label, Type::SmallStrong, colour);
+    let count = widgets::galley(ui, pill.count.to_string(), Type::Small, t.text_muted);
+    let dot = if pill.dot.is_some() { 8.0 + 6.0 } else { 0.0 };
+    let width = 11.0 + dot + label.size().x + 6.0 + count.size().x + 11.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, H), Sense::hover());
+    let response = ui.interact(rect, id, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let fill = if chosen {
+            t.bg_selected
+        } else if response.hovered() {
+            t.bg_surface_hover
+        } else {
+            Color32::TRANSPARENT
+        };
+        ui.painter().rect(
+            rect,
+            egui::CornerRadius::same(13),
+            fill,
+            Stroke::new(1.0_f32, if chosen { t.border_strong } else { t.border_subtle }),
+            egui::StrokeKind::Inside,
+        );
+        if response.has_focus() {
+            widgets::focus_ring(ui, rect, egui::CornerRadius::same(13));
+        }
+        let mut x = rect.left() + 11.0;
+        if let Some(colour) = pill.dot {
+            ui.painter().circle_filled(Pos2::new(x + 4.0, rect.center().y), 4.0, colour);
+            x += dot;
+        }
+        let h = label.size().y;
+        let w = label.size().x;
+        ui.painter().galley(Pos2::new(x, rect.center().y - h / 2.0), label, colour);
+        x += w + 6.0;
+        let h = count.size().y;
+        ui.painter().galley(Pos2::new(x, rect.center().y - h / 2.0), count, t.text_muted);
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::RadioButton,
+            true,
+            chosen,
+            format!("{} {}", pill.label, pill.count),
+        )
+    });
+    response
+}
+
 /// The filter pills, and at the right the field that filters by text.
 /// Exactly [`TOOLBAR`] tall.
 pub fn pills(ui: &mut Ui, id: &str, state: &mut ListState, pills: &[Pill], hint: &str) {
-    let t = theme::tokens(ui.ctx());
-    const H: f32 = 26.0;
     ui.allocate_ui_with_layout(
         Vec2::new(ui.available_width(), TOOLBAR),
         Layout::left_to_right(Align::Center),
         |ui| {
             ui.set_min_height(TOOLBAR);
             ui.spacing_mut().item_spacing.x = space::S;
-            for (index, pill) in pills.iter().enumerate() {
-                let chosen = state.filter == index;
-                let colour = if chosen { t.text_primary } else { t.text_secondary };
-                let label = widgets::galley(ui, pill.label, Type::SmallStrong, colour);
-                let count = widgets::galley(ui, pill.count.to_string(), Type::Small, t.text_muted);
-                let dot = if pill.dot.is_some() { 8.0 + 6.0 } else { 0.0 };
-                let width = 11.0 + dot + label.size().x + 6.0 + count.size().x + 11.0;
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(width, H), Sense::hover());
-                let response = ui.interact(rect, pill_id(id, index), Sense::click());
-                if ui.is_rect_visible(rect) {
-                    let fill = if chosen {
-                        t.bg_selected
-                    } else if response.hovered() {
-                        t.bg_surface_hover
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    ui.painter().rect(
-                        rect,
-                        egui::CornerRadius::same(13),
-                        fill,
-                        Stroke::new(
-                            1.0_f32,
-                            if chosen { t.border_strong } else { t.border_subtle },
-                        ),
-                        egui::StrokeKind::Inside,
-                    );
-                    if response.has_focus() {
-                        widgets::focus_ring(ui, rect, egui::CornerRadius::same(13));
-                    }
-                    let mut x = rect.left() + 11.0;
-                    if let Some(colour) = pill.dot {
-                        ui.painter().circle_filled(
-                            Pos2::new(x + 4.0, rect.center().y),
-                            4.0,
-                            colour,
-                        );
-                        x += dot;
-                    }
-                    let h = label.size().y;
-                    let w = label.size().x;
-                    ui.painter().galley(Pos2::new(x, rect.center().y - h / 2.0), label, colour);
-                    x += w + 6.0;
-                    let h = count.size().y;
-                    ui.painter().galley(
-                        Pos2::new(x, rect.center().y - h / 2.0),
-                        count,
-                        t.text_muted,
-                    );
-                }
-                response.widget_info(|| {
-                    egui::WidgetInfo::selected(
-                        egui::WidgetType::RadioButton,
-                        true,
-                        chosen,
-                        format!("{} {}", pill.label, pill.count),
-                    )
-                });
-                if response.clicked() {
+            for (index, one) in pills.iter().enumerate() {
+                if pill(ui, pill_id(id, index), one, state.filter == index).clicked() {
                     state.filter = index;
                 }
             }
