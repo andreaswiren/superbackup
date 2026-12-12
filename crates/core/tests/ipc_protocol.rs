@@ -371,6 +371,38 @@ fn sample_requests() -> Vec<Request> {
                 &superbackup_core::model::ContainerSettings::default(),
             ))),
         },
+        Request::ContainersRestorePlan {
+            job: Some("shop".into()),
+            destination: None,
+            snapshot: None,
+            engine: None,
+            only: None,
+            options: None,
+        },
+        Request::ContainersRestore {
+            job: Some("shop".into()),
+            destination: None,
+            snapshot: None,
+            engine: None,
+            only: Some(vec!["shop-db-1".into()]),
+            options: None,
+            replaces: None,
+        },
+        Request::WslRestorePlan {
+            job: Some("ubuntu".into()),
+            destination: None,
+            snapshot: None,
+            distro: None,
+            options: None,
+        },
+        Request::WslRestore {
+            job: None,
+            destination: Some("nas".into()),
+            snapshot: Some("k1".into()),
+            distro: Some("Ubuntu".into()),
+            options: None,
+            replaces: None,
+        },
         Request::WslList {},
         Request::WslTerminal { name: "Ubuntu".into(), user: Some("me".into()) },
         // transport-answered
@@ -1230,12 +1262,21 @@ fn changing_things_needs_a_person_and_operating_them_does_not() {
 // Containers and WSL
 // ---------------------------------------------------------------------------
 
-/// The read commands read, the three that act are marked as acting, and none
-/// of them waits on the vault.
+/// The read commands read, the three that act on a container are marked as
+/// acting, and none of those waits on the vault.
+///
+/// Restoring is the exception, and it is one on purpose. A restore reads a
+/// repository, whose passphrase is in the vault, so its plan needs the vault
+/// open; and a restore creates things on an engine — and, when told to in so
+/// many words, removes them — so it is `mutating` and **not** `operational`:
+/// a person has to have proved they are there.
 #[test]
 fn container_commands_are_flagged_for_what_they_do() {
     let acting: BTreeSet<&str> =
         ["containers.start", "containers.stop", "containers.restart"].into_iter().collect();
+    let restoring: BTreeSet<&str> = ["containers.restore", "wsl.restore"].into_iter().collect();
+    let planning_a_restore: BTreeSet<&str> =
+        ["containers.restore_plan", "wsl.restore_plan"].into_iter().collect();
     let mut seen = 0;
     for command in protocol::commands() {
         let name = command.name.as_str();
@@ -1246,10 +1287,19 @@ fn container_commands_are_flagged_for_what_they_do() {
         let has = |flag: &str| command.flags.iter().any(|f| f == flag);
         assert_eq!(
             has("mutating"),
-            acting.contains(name),
-            "{name}: only starting, stopping and restarting change anything"
+            acting.contains(name) || restoring.contains(name),
+            "{name}: only starting, stopping, restarting and restoring change anything"
         );
-        assert!(!has("needs_unlock"), "{name}: nothing about a container is in the vault");
+        assert_eq!(
+            has("operational"),
+            acting.contains(name),
+            "{name}: only starting, stopping and restarting are done without a person"
+        );
+        assert_eq!(
+            has("needs_unlock"),
+            restoring.contains(name) || planning_a_restore.contains(name),
+            "{name}: only a restore reads a repository, and so only it needs the vault"
+        );
         assert!(!has("kdf") && !has("streaming"), "{name}");
         assert!(
             !command.params.iter().any(|p| p.secret),
@@ -1259,20 +1309,58 @@ fn container_commands_are_flagged_for_what_they_do() {
     assert_eq!(seen, container_requests().len());
 
     for request in container_requests() {
-        assert!(
-            !request.needs_confirmation(),
-            "`{}` must work on a machine whose vault is locked",
+        assert_eq!(
+            request.needs_confirmation(),
+            restoring.contains(request.command()),
+            "`{}`: everything but a restore must work on a machine whose vault is locked, and \
+             a restore must not",
             request.command()
         );
     }
+}
+
+/// What makes a restore removing something a decision and not an accident,
+/// on the schema a client is written against: the plan takes no `replaces`,
+/// the restore does, and nothing but that parameter can carry the consent.
+#[test]
+fn a_restore_takes_what_its_plan_takes_and_one_thing_more() {
+    let commands = protocol::commands();
+    let params = |name: &str| -> Vec<(String, bool)> {
+        let command = commands.iter().find(|c| c.name == name).expect(name);
+        command.params.iter().map(|p| (p.name.clone(), p.optional)).collect()
+    };
+    for family in ["containers", "wsl"] {
+        let plan = params(&format!("{family}.restore_plan"));
+        let restore = params(&format!("{family}.restore"));
+        assert!(plan.iter().all(|(_, optional)| *optional), "{family}: {plan:?}");
+        assert!(!plan.iter().any(|(name, _)| name == "replaces"), "{family}: {plan:?}");
+        let mut expected = plan.clone();
+        expected.push(("replaces".to_string(), true));
+        assert_eq!(restore, expected, "{family}");
+    }
+
+    // Left out, every choice is the one that removes nothing.
+    use superbackup_core::containers::restore::{ContainerRestoreOptions, RestoreChoice};
+    use superbackup_core::containers::wsl_restore::{WslRestoreChoice, WslRestoreOptions};
+    let containers: ContainerRestoreOptions = serde_json::from_str("{}").expect("defaults");
+    assert_eq!(containers.choice, RestoreChoice::AsNew);
+    assert!(!containers.replaces_existing() && !containers.start && !containers.pull);
+    let wsl: WslRestoreOptions = serde_json::from_str("{}").expect("defaults");
+    assert_eq!(wsl.choice, WslRestoreChoice::AsNew);
+    assert!(wsl.name.is_none() && wsl.safety_copy);
 }
 
 /// The rule the lifecycle commands exist under: one container, by id.
 ///
 /// Expressed on the schema, because that is what a client is written
 /// against: there is no parameter that could hold a list, a pattern or a
-/// flag meaning "all of them", and nothing on this surface that removes,
-/// creates or runs anything.
+/// flag meaning "all of them", and no command on this surface whose
+/// business is to remove, create or run something.
+///
+/// A restore does create, and can remove when its request says so twice;
+/// that is one command per family with a rule of its own, checked in
+/// `a_restore_takes_what_its_plan_takes_and_one_thing_more`, and not a verb
+/// a client can point at an arbitrary container.
 #[test]
 fn a_container_is_acted_on_one_at_a_time_and_by_id() {
     let commands = protocol::commands();

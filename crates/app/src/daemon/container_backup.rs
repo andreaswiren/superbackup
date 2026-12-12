@@ -412,13 +412,13 @@ impl Reporter {
 }
 
 /// A name out of an engine, as text of a sane length and nothing else.
-fn plain(name: &str) -> String {
+pub(super) fn plain(name: &str) -> String {
     name.chars().filter(|c| !c.is_control()).take(80).collect()
 }
 
 /// ` (1a2b3c4d5e6f)` for a container; nothing for a distribution, whose name
 /// is all there is.
-fn short(id: &str, wsl: bool) -> String {
+pub(super) fn short(id: &str, wsl: bool) -> String {
     if wsl {
         String::new()
     } else {
@@ -432,7 +432,7 @@ fn short(id: &str, wsl: bool) -> String {
 
 /// Recovery's way to an engine: one of those found here, at exactly the
 /// address the journal names.
-struct Found<'a>(&'a Runtime);
+pub(super) struct Found<'a>(pub(super) &'a Runtime);
 
 impl Engines for Found<'_> {
     fn client<'a>(&'a self, endpoint: &'a str) -> Pending<'a, Option<Client>> {
@@ -687,7 +687,11 @@ fn interrupted_run(
 /// owed a start — which is the ordinary case after a reboot, where this
 /// starts at login and the engine a minute later.
 pub async fn recover_at_start(runtime: &Arc<Runtime>) {
-    if recover_leftovers(runtime, true).await == 0 {
+    let owed = recover_leftovers(runtime, true).await;
+    // And what a restore that was killed had made, which is said once and
+    // removed by nobody but `doctor --fix`.
+    super::container_restore::report_left(runtime).await;
+    if owed == 0 {
         return;
     }
     let runtime = Arc::clone(runtime);

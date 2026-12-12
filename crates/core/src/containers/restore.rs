@@ -489,7 +489,8 @@ pub fn extract_parts(manifest: &Manifest, only: Option<&[String]>) -> Vec<Part> 
     for p in manifest.compose.iter().filter(|p| projects.contains(p.project.as_str())) {
         if p.files.iter().any(|f| f.stored.is_some()) {
             parts.push(Part {
-                path: manifest::paths::compose_project(&p.key),
+                // The folder: `project.json` and every file saved beside it.
+                path: format!("compose/{}", p.key),
                 bytes: Some(1024 * 1024),
                 directory: true,
             });
@@ -1039,6 +1040,212 @@ pub fn outline(
     reply
 }
 
+/// What a folder a person named holds now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FolderState {
+    /// Nothing is there. It would be made.
+    New,
+    Empty,
+    NotEmpty,
+    /// It is a file, or it could not be read.
+    Unusable(String),
+}
+
+impl FolderState {
+    /// Look at a folder. Reads its listing and nothing else.
+    pub fn of(path: &Path) -> FolderState {
+        match std::fs::read_dir(path) {
+            Ok(mut entries) => {
+                if entries.next().is_some() {
+                    FolderState::NotEmpty
+                } else {
+                    FolderState::Empty
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => FolderState::New,
+            Err(e) => FolderState::Unusable(e.to_string()),
+        }
+    }
+}
+
+/// What [`outline_extract`] is told about where it is.
+#[derive(Debug, Clone)]
+pub struct ExtractContext<'a> {
+    pub snapshot: &'a str,
+    pub staging_dir: &'a Path,
+    pub staging_free: Option<u64>,
+    pub folder: FolderState,
+    /// Free bytes where the folder is, or would be.
+    pub folder_free: Option<u64>,
+}
+
+/// Say what "extract to a folder" would write. Pure, and needs no engine.
+pub fn outline_extract(
+    manifest: &Manifest,
+    options: &ContainerRestoreOptions,
+    only: Option<Vec<String>>,
+    ctx: &ExtractContext<'_>,
+) -> RestorePlanReply {
+    let parts = extract_parts(manifest, only.as_deref());
+    let (staging_bytes, unknown_sizes) = staging_need(&parts);
+    let folder = options.target.as_ref().map(|t| t.display().to_string()).unwrap_or_default();
+    let mut reply = RestorePlanReply {
+        choice: RestoreChoice::Extract,
+        snapshot: ctx.snapshot.to_string(),
+        taken_at: manifest.created_at.clone(),
+        summary: manifest.summary(),
+        backed_up_on: engine_note_of(manifest),
+        restoring_to: None,
+        staging_bytes,
+        staging_free_bytes: ctx.staging_free,
+        staging_dir: ctx.staging_dir.display().to_string(),
+        unknown_sizes,
+        ..RestorePlanReply::default()
+    };
+    if let Err(invalid) = options.validate() {
+        reply.refusal = Some(format!("Nothing was written. {invalid}"));
+        return reply;
+    }
+
+    let payload: u64 = parts.iter().filter_map(|p| p.bytes).sum();
+    if !parts.is_empty() {
+        reply.steps.push(RestoreStepRow {
+            kind: "stage".into(),
+            target: String::new(),
+            text: format!("Fetch {} of the backup into {}", human(payload), reply.staging_dir),
+        });
+    }
+    reply.items.push(PlanItem {
+        sign: "+".into(),
+        kind: "folder".into(),
+        name: folder.clone(),
+        from: None,
+        detail: "ordinary files and folders; nothing on any engine is touched".into(),
+        bytes: None,
+    });
+    let mut volume_bytes = 0u64;
+    for part in &parts {
+        let volume = manifest.volumes.iter().find(|v| manifest::paths::volume(&v.key) == part.path);
+        let (name, detail) = match volume {
+            Some(v) => {
+                volume_bytes += v.size.unwrap_or(0);
+                (format!("volumes/{}", v.key), format!("the files of the volume {}", v.name))
+            }
+            None if part.directory => (part.path.clone(), "compose files, as saved".to_string()),
+            None => (part.path.clone(), "as recorded".to_string()),
+        };
+        reply.items.push(PlanItem {
+            sign: "+".into(),
+            kind: if volume.is_some() { "volume" } else { "file" }.to_string(),
+            name: name.clone(),
+            from: volume.map(|v| v.name.clone()),
+            detail,
+            bytes: volume.and_then(|v| v.size),
+        });
+        reply.steps.push(RestoreStepRow {
+            kind: "write_folder".into(),
+            target: name.clone(),
+            text: match volume {
+                Some(v) => format!("Unpack the volume {} into {name}", v.name),
+                None => format!("Write {name}"),
+            },
+        });
+    }
+
+    match &ctx.folder {
+        FolderState::New => reply.checks.push(check(
+            "folder",
+            "ok",
+            &folder,
+            format!("{folder} does not exist yet and is made."),
+        )),
+        FolderState::Empty => {
+            reply.checks.push(check("folder", "ok", &folder, format!("{folder} is empty.")))
+        }
+        FolderState::NotEmpty => reply.checks.push(check(
+            "folder",
+            "blocked",
+            &folder,
+            format!(
+                "The folder {folder} is not empty. Choose a new or an empty folder: nothing \
+                 that is already there is ever written over."
+            ),
+        )),
+        FolderState::Unusable(why) => reply.checks.push(check(
+            "folder",
+            "blocked",
+            &folder,
+            format!("{folder} cannot be used as a folder: {why}."),
+        )),
+    }
+    match ctx.staging_free {
+        Some(free) if free < staging_bytes => reply.checks.push(check(
+            "space",
+            "blocked",
+            &reply.staging_dir,
+            format!(
+                "Fetching the backup needs about {} free in {} and {} is available.",
+                human(staging_bytes),
+                reply.staging_dir,
+                human(free)
+            ),
+        )),
+        Some(free) => reply.checks.push(check(
+            "space",
+            "ok",
+            &reply.staging_dir,
+            format!(
+                "{} is needed in {} to fetch the backup; {} is free.",
+                human(staging_bytes),
+                reply.staging_dir,
+                human(free)
+            ),
+        )),
+        None => reply.checks.push(check(
+            "space",
+            "info",
+            &reply.staging_dir,
+            format!(
+                "{} is needed in {} to fetch the backup; how much is free could not be read.",
+                human(staging_bytes),
+                reply.staging_dir
+            ),
+        )),
+    }
+    match ctx.folder_free {
+        Some(free) if free < volume_bytes => reply.checks.push(check(
+            "space",
+            "blocked",
+            &folder,
+            format!(
+                "The volumes unpack to about {} and {} is free where {folder} is.",
+                human(volume_bytes),
+                human(free)
+            ),
+        )),
+        Some(_) | None => {}
+    }
+    reply.notes.push(
+        "The descriptions written to the folder hold each container's environment variables, \
+         which is where its passwords are. Keep the folder as private as the backup."
+            .to_string(),
+    );
+    reply.notes.push(
+        "Links, devices and pipes in a volume are not written: a folder on this computer holds \
+         files and folders only. Owners and permissions are not carried over."
+            .to_string(),
+    );
+    if parts.is_empty() {
+        reply.notes.push("There is nothing to write: the backup holds none of that.".to_string());
+    }
+    reply.refusal = reply
+        .checks
+        .iter()
+        .find(|c| c.level == "blocked")
+        .map(|c| format!("Nothing was written. {}", c.text));
+    reply
+}
+
 fn reply_has_removed(plan: &RestorePlan, name: &str) -> bool {
     plan.steps.iter().any(|s| match s {
         RestoreStep::RemoveContainer { name: n, .. } | RestoreStep::RemoveVolume { name: n } => {
@@ -1090,22 +1297,27 @@ fn refusal_of(
             ));
         }
     }
-    if let Some(consented) = consented {
-        let unnamed: Vec<String> = replaces(plan)
-            .into_iter()
-            .filter(|row| !consented.contains(&row.key))
-            .map(|row| row.key.replacen(':', " ", 1))
-            .collect();
-        if !unnamed.is_empty() {
-            return Some(format!(
-                "Nothing was changed. This restore would remove or take over the {}, and the \
-                 request did not name {}. Ask for the plan again and confirm what it shows.",
-                unnamed.join(", the "),
-                if unnamed.len() == 1 { "it" } else { "them" }
-            ));
-        }
+    consented.and_then(|consented| unnamed_refusal(&replaces(plan), consented))
+}
+
+/// The refusal for a restore that would remove something its request did
+/// not name: `rows` are a plan's `replaces`, `consented` the keys the
+/// request repeated back.
+pub fn unnamed_refusal(rows: &[ReplaceRow], consented: &[String]) -> Option<String> {
+    let unnamed: Vec<String> = rows
+        .iter()
+        .filter(|row| !consented.contains(&row.key))
+        .map(|row| row.key.replacen(':', " ", 1))
+        .collect();
+    if unnamed.is_empty() {
+        return None;
     }
-    None
+    Some(format!(
+        "Nothing was changed. This restore would remove or take over the {}, and the request \
+         did not name {}. Ask for the plan again and confirm what it shows.",
+        unnamed.join(", the "),
+        if unnamed.len() == 1 { "it" } else { "them" }
+    ))
 }
 
 // ---------------------------------------------------------------------------

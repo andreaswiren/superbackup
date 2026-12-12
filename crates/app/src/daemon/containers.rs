@@ -44,6 +44,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
+use uuid::Uuid;
 
 use chrono::{DateTime, Utc};
 use superbackup_core::containers::docker::types::{ContainerInspect, EngineVersion};
@@ -169,6 +170,9 @@ pub struct Containers {
     /// Held while the journal is being acted on, so two recoveries do not
     /// both start the same container.
     recovering: tokio::sync::Mutex<()>,
+    /// Restores that are working now, and the way to stop each. A restore
+    /// is not a run of a job, so the scheduler does not know it.
+    live_restores: Mutex<BTreeMap<Uuid, superbackup_core::engine::CancelToken>>,
 }
 
 /// What became of looking for the engine a job names.
@@ -189,6 +193,21 @@ pub(super) struct LiveBackup {
 impl Drop for LiveBackup {
     fn drop(&mut self) {
         recover(&self.containers.live_backups).remove(&self.run_id);
+    }
+}
+
+/// A restore that is working. Dropping it says the run is over.
+pub(super) struct LiveRestore {
+    containers: Arc<Containers>,
+    run_id: Uuid,
+    /// Its entries in the journal are its own while it works, exactly as a
+    /// backup's are.
+    _journal: LiveBackup,
+}
+
+impl Drop for LiveRestore {
+    fn drop(&mut self) {
+        recover(&self.containers.live_restores).remove(&self.run_id);
     }
 }
 
@@ -222,6 +241,7 @@ impl Containers {
             live_backups: Mutex::new(BTreeSet::new()),
             interrupting: Arc::new(tokio::sync::Mutex::new(())),
             recovering: tokio::sync::Mutex::new(()),
+            live_restores: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -295,6 +315,57 @@ impl Containers {
             .iter()
             .find(|c| c.endpoint.as_ref().is_ok_and(|endpoint| endpoint.url() == url))?;
         connect(candidate).await.ok().map(|resolved| resolved.client)
+    }
+
+    /// The engine a restore request means, connected: the one it names, or
+    /// — when it names none — the one the `docker` command would use.
+    /// Matched against the engines found here, like every other request.
+    pub(super) async fn engine_asked(
+        &self,
+        asked: Option<&str>,
+    ) -> Result<superbackup_core::containers::backup::Engine> {
+        let resolved = self.engine(asked).await?;
+        Ok(superbackup_core::containers::backup::Engine {
+            client: resolved.client,
+            url: resolved.url,
+            context: resolved.candidate.context.clone(),
+            product: resolved.candidate.product,
+            label: resolved.candidate.label.clone(),
+        })
+    }
+
+    /// Say a restore is working, until what this returns is dropped.
+    pub(super) fn begin_restore(
+        self: &Arc<Self>,
+        run_id: Uuid,
+        cancel: superbackup_core::engine::CancelToken,
+    ) -> LiveRestore {
+        recover(&self.live_restores).insert(run_id, cancel);
+        LiveRestore {
+            containers: Arc::clone(self),
+            run_id,
+            _journal: self.begin_backup(&run_id.to_string()),
+        }
+    }
+
+    /// Ask a restore that is working to stop. `false` when none has that id.
+    pub(super) fn stop_restore(&self, run_id: &Uuid) -> bool {
+        match recover(&self.live_restores).get(run_id) {
+            Some(cancel) => {
+                cancel.cancel(superbackup_core::engine::CancelReason::Requested);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Ask every restore that is working to stop, and say which they were.
+    pub(super) fn stop_restores(&self) -> Vec<Uuid> {
+        let live = recover(&self.live_restores);
+        for cancel in live.values() {
+            cancel.cancel(superbackup_core::engine::CancelReason::Requested);
+        }
+        live.keys().copied().collect()
     }
 
     /// Say a backup is working, until what this returns is dropped.

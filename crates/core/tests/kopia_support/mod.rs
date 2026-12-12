@@ -36,6 +36,14 @@ use superbackup_core::paths::Paths;
 ///   stalled event consumer cannot block the pipe.
 /// * `fail` — print `stderr` and exit with `exit`.
 ///
+/// Two more keys make it a repository of one snapshot, whatever the mode:
+/// * `store_to=<dir>` — on `snapshot create`, copy the folder being backed up
+///   into `<dir>`, replacing what was there.
+/// * `restore_from=<dir>` — on `restore <id>/<path> <target>`, copy
+///   `<dir>/<path>` to `<target>`, and exit 1 if it is not there. With
+///   `restore_hang=<text>`, a restore of a path containing `<text>` runs
+///   until killed instead.
+///
 /// Every invocation is appended to `record.txt`, argv and environment both.
 pub const FAKE_KOPIA_SRC: &str = r##"
 use std::io::{Read, Write};
@@ -72,6 +80,30 @@ fn emit_stdout(ctl: &std::collections::HashMap<String, String>) {
         println!("{}", t);
     }
     let _ = std::io::stdout().flush();
+}
+
+fn copy_all(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    if from.is_dir() {
+        std::fs::create_dir_all(to)?;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            copy_all(&entry.path(), &to.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else {
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(from, to).map(|_| ())
+    }
+}
+
+/// The arguments after `verb` that are not options.
+fn after<'a>(args: &'a [String], verb: &str) -> Vec<&'a String> {
+    match args.iter().position(|a| a == verb) {
+        Some(at) => args[at + 1..].iter().filter(|a| !a.starts_with('-')).collect(),
+        None => Vec::new(),
+    }
 }
 
 fn main() {
@@ -120,6 +152,48 @@ fn main() {
             .unwrap_or_else(|| "0.21.5 build: fake from: kopia/kopia".to_string());
         println!("{}", v);
         return;
+    }
+
+    if let Some(store) = ctl.get("store_to") {
+        if args.iter().any(|a| a == "snapshot") && args.iter().any(|a| a == "create") {
+            if let Some(source) =
+                args.iter().rev().find(|a| std::path::Path::new(a.as_str()).is_dir())
+            {
+                let store = std::path::Path::new(store);
+                let _ = std::fs::remove_dir_all(store);
+                if let Err(e) = copy_all(std::path::Path::new(source), store) {
+                    eprintln!("the fake kopia could not store {}: {}", source, e);
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
+    if let Some(from) = ctl.get("restore_from") {
+        let named = after(&args, "restore");
+        if named.len() >= 2 {
+            let inside = named[0].split_once('/').map(|(_, rest)| rest).unwrap_or("");
+            if let Some(text) = ctl.get("restore_hang") {
+                if inside.contains(text.as_str()) {
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                }
+            }
+            let mut source = std::path::PathBuf::from(from);
+            for piece in inside.split('/').filter(|p| !p.is_empty()) {
+                source.push(piece);
+            }
+            if !source.exists() {
+                eprintln!("ERROR error restoring: entry not found: {}", inside);
+                std::process::exit(1);
+            }
+            if let Err(e) = copy_all(&source, std::path::Path::new(named[1].as_str())) {
+                eprintln!("ERROR error restoring: {}", e);
+                std::process::exit(1);
+            }
+            eprintln!("Restored 1 files, 0 directories and 0 symbolic links (1 B).");
+            return;
+        }
     }
 
     match ctl.get("mode").map(|s| s.as_str()).unwrap_or("ok") {
