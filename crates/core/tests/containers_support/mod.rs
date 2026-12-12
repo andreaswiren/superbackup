@@ -165,7 +165,13 @@ impl FakeContainer {
             "HostConfig": {
                 "AutoRemove": self.auto_remove,
                 "NetworkMode": self.network,
-                "RestartPolicy": {"Name": "unless-stopped", "MaximumRetryCount": 0}
+                "RestartPolicy": {"Name": "unless-stopped", "MaximumRetryCount": 0},
+                "Binds": self.volume.iter().map(|v| format!("{v}:/data")).collect::<Vec<_>>(),
+                "PortBindings": if self.name == "shop-db-1" {
+                    json!({"5432/tcp": [{"HostIp": "127.0.0.1", "HostPort": "5432"}]})
+                } else {
+                    json!({})
+                }
             },
             "Mounts": mounts,
             "NetworkSettings": {
@@ -210,6 +216,29 @@ pub struct State {
     pub images: Vec<String>,
     /// The document of every container the engine was asked to create.
     pub created: Vec<Value>,
+    /// Volumes made through `POST /volumes/create`, with their labels.
+    pub made_volumes: BTreeMap<String, BTreeMap<String, String>>,
+    /// Volumes deleted through `DELETE /volumes/{name}`.
+    pub removed_volumes: Vec<String>,
+    /// The archive unpacked into each volume through a helper, as received.
+    pub received: BTreeMap<String, Vec<u8>>,
+    /// Networks made through `POST /networks/create`: the request's
+    /// document, with the `Id` the engine gave it.
+    pub made_networks: Vec<Value>,
+    /// `(network, container)` of every `POST /networks/{id}/connect`.
+    pub connected: Vec<(String, String)>,
+    /// What each `POST /images/load` was told it holds.
+    pub loaded: Vec<Vec<String>>,
+    /// Image names `GET /images/json` leaves out, as if never pulled.
+    pub hidden_images: Vec<String>,
+    /// Refuse to create a network that asks for an address range, as an
+    /// engine does when the range is taken.
+    pub refuse_subnets: bool,
+    /// Requests that are carried out and then never answered: any whose
+    /// `METHOD /path` contains one of these.
+    pub hang_after: Vec<String>,
+    /// Networks `GET /networks` leaves out, as if never made.
+    pub hidden_networks: Vec<String>,
 }
 
 /// What the fake engine serves as the archive of a volume nobody filled.
@@ -219,10 +248,12 @@ pub fn volume_bytes(name: &str) -> Vec<u8> {
     bytes
 }
 
-/// What the fake engine serves as a saved image.
+/// What the fake engine serves as a saved image: an archive that names
+/// the image, which is as much of `docker save` as it reads back.
 pub fn image_bytes(reference: &str) -> Vec<u8> {
-    let mut bytes = format!("saved image {reference}\n").into_bytes();
-    bytes.resize(48 * 1024, b'i');
+    let mut bytes = saved_image(&[reference]);
+    // Zeroes after the end of an archive are part of no entry.
+    bytes.resize(bytes.len().max(48 * 1024), 0);
     bytes
 }
 
@@ -332,6 +363,16 @@ impl FakeDocker {
                 archive_stall: false,
                 images: vec!["postgres:16".into(), "scratchpad:dev".into(), "alpine:3".into()],
                 created: Vec::new(),
+                made_volumes: BTreeMap::new(),
+                removed_volumes: Vec::new(),
+                received: BTreeMap::new(),
+                made_networks: Vec::new(),
+                connected: Vec::new(),
+                loaded: Vec::new(),
+                hidden_images: Vec::new(),
+                refuse_subnets: false,
+                hang_after: Vec::new(),
+                hidden_networks: Vec::new(),
             }),
             events,
         });
@@ -452,6 +493,123 @@ impl Answer {
     }
 }
 
+/// The payload of a chunked body, once all of it has arrived.
+fn dechunk(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    loop {
+        let line_end = at + find(&raw[at..], b"\r\n")?;
+        let line = std::str::from_utf8(&raw[at..line_end]).ok()?;
+        let size = usize::from_str_radix(line.split(';').next()?.trim(), 16).ok()?;
+        let start = line_end + 2;
+        if size == 0 {
+            return Some(out);
+        }
+        let end = start.checked_add(size)?;
+        if raw.len() < end + 2 {
+            return None;
+        }
+        out.extend_from_slice(&raw[start..end]);
+        at = end + 2;
+    }
+}
+
+/// One entry of a hand-made archive: `(name, type flag, link target, data)`.
+pub type TarEntry<'a> = (&'a str, u8, &'a str, &'a [u8]);
+
+/// A tar archive, written by hand so that a test can put anything in it —
+/// including names no well-behaved writer would accept.
+pub fn tar_with(entries: &[TarEntry<'_>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (name, kind, link, data) in entries {
+        let mut header = [0u8; 512];
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        header[100..108].copy_from_slice(b"0000644\0");
+        header[108..116].copy_from_slice(b"0000000\0");
+        header[116..124].copy_from_slice(b"0000000\0");
+        header[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
+        header[136..148].copy_from_slice(b"00000000000\0");
+        header[156] = *kind;
+        header[157..157 + link.len()].copy_from_slice(link.as_bytes());
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        header[148..156].copy_from_slice(b"        ");
+        let sum: u32 = header.iter().map(|b| u32::from(*b)).sum();
+        header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        out.extend_from_slice(&header);
+        out.extend_from_slice(data);
+        out.resize(out.len() + (512 - data.len() % 512) % 512, 0);
+    }
+    out.resize(out.len() + 1024, 0);
+    out
+}
+
+/// An ordinary archive of ordinary files.
+pub fn tar_of(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let entries: Vec<TarEntry<'_>> =
+        files.iter().map(|(name, data)| (*name, b'0', "", *data)).collect();
+    tar_with(&entries)
+}
+
+/// A `docker save` archive, as far as this engine reads one: a
+/// `manifest.json` naming what it holds.
+pub fn saved_image(references: &[&str]) -> Vec<u8> {
+    let manifest = json!([{ "Config": "config.json", "RepoTags": references, "Layers": [] }]);
+    tar_of(&[("manifest.json", manifest.to_string().as_bytes()), ("config.json", b"{}")])
+}
+
+/// The files of an archive, read by hand: `(name, data)` for each.
+pub fn tar_files(archive: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let mut files = Vec::new();
+    let mut at = 0;
+    while at + 512 <= archive.len() {
+        let header = &archive[at..at + 512];
+        if header.iter().all(|b| *b == 0) {
+            break;
+        }
+        let name_end = header[..100].iter().position(|b| *b == 0).unwrap_or(100);
+        let name = String::from_utf8_lossy(&header[..name_end]).into_owned();
+        let size_text = String::from_utf8_lossy(&header[124..135]).into_owned();
+        let Ok(size) = usize::from_str_radix(size_text.trim_matches(['\0', ' ']), 8) else { break };
+        let start = at + 512;
+        let Some(data) = archive.get(start..start + size) else { break };
+        files.push((name, data.to_vec()));
+        at = start + size + (512 - size % 512) % 512;
+    }
+    files
+}
+
+/// The names a `docker save` archive says it holds: the `RepoTags` of its
+/// `manifest.json`.
+fn names_in_saved_image(archive: &[u8]) -> Vec<String> {
+    let mut names = Vec::new();
+    for (name, data) in tar_files(archive) {
+        if name != "manifest.json" {
+            continue;
+        }
+        if let Ok(Value::Array(images)) = serde_json::from_slice::<Value>(&data) {
+            for image in images {
+                for tag in image["RepoTags"].as_array().into_iter().flatten() {
+                    names.extend(tag.as_str().map(str::to_string));
+                }
+            }
+        }
+    }
+    names
+}
+
+fn labels_of(document: &Value) -> BTreeMap<String, String> {
+    document["Labels"]
+        .as_object()
+        .map(|labels| {
+            labels
+                .iter()
+                .map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
@@ -529,7 +687,31 @@ async fn serve(mut socket: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
         .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
         .and_then(|(_, value)| value.trim().parse::<usize>().ok())
         .unwrap_or(0);
+    let chunked =
+        head.split("\r\n").filter_map(|line| line.split_once(':')).any(|(name, value)| {
+            name.eq_ignore_ascii_case("transfer-encoding")
+                && value.to_ascii_lowercase().contains("chunked")
+        });
     let mut body = buffer[head_end + 4..].to_vec();
+    if chunked {
+        // An archive of unknown length: read to the last chunk, then take
+        // the framing off.
+        let mut whole = None;
+        while whole.is_none() {
+            whole = dechunk(&body);
+            if whole.is_some() {
+                break;
+            }
+            let mut piece = [0u8; 16 * 1024];
+            let n = socket.read(&mut piece).await?;
+            if n == 0 {
+                // The sender went away part-way: nothing was received whole.
+                return Ok(());
+            }
+            body.extend_from_slice(&piece[..n]);
+        }
+        body = whole.unwrap_or_default();
+    }
     while body.len() < announced {
         let mut piece = [0u8; 4096];
         let n = socket.read(&mut piece).await?;
@@ -539,13 +721,16 @@ async fn serve(mut socket: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
         body.extend_from_slice(&piece[..n]);
     }
 
-    let line = format!("{method} {path}");
-    let (hangs, refusal, stall) = {
+    // What `hang` and `fail` are matched against: the request line, query
+    // and all, so a test can pick out one container's creation by name.
+    let line = format!("{method} {target}");
+    let (hangs, refusal, stall, hangs_after) = {
         let state = shared.state.lock().expect("state");
         (
             state.hang.iter().any(|part| line.contains(part.as_str())),
             state.fail.iter().find(|(part, _, _)| line.contains(part.as_str())).cloned(),
             state.archive_stall,
+            state.hang_after.iter().any(|part| line.contains(part.as_str())),
         )
     };
     if hangs {
@@ -564,6 +749,11 @@ async fn serve(mut socket: TcpStream, shared: &Arc<Shared>) -> std::io::Result<(
         Some((_, status, message)) => Answer::error(status, &message),
         None => answer(shared, &method, &path, &query, &body),
     };
+    if hangs_after {
+        // Done, and never said so: what a caller sees when it is killed, or
+        // the connection dies, between the engine acting and answering.
+        std::future::pending::<()>().await;
+    }
 
     if stall && answer.status == 200 && path.ends_with("/archive") {
         let half = answer.body.len() / 2;
@@ -695,15 +885,10 @@ fn answer(shared: &Arc<Shared>, method: &str, path: &str, query: &str, body: &[u
             let id = format!("{MADE_PREFIX}{:060x}", state.asked.len());
             let mut made = FakeContainer::new(&id, &name, &image, false);
             made.created = true;
-            made.labels = document["Labels"]
-                .as_object()
-                .map(|labels| {
-                    labels
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string()))
-                        .collect()
-                })
-                .unwrap_or_default();
+            made.labels = labels_of(&document);
+            if let Some(env) = document["Env"].as_array() {
+                made.env = env.iter().filter_map(Value::as_str).map(str::to_string).collect();
+            }
             made.volume = document["HostConfig"]["Binds"][0]
                 .as_str()
                 .and_then(|bind| bind.split(':').next())
@@ -715,11 +900,161 @@ fn answer(shared: &Arc<Shared>, method: &str, path: &str, query: &str, body: &[u
         }
         ("DELETE", ["containers", reference]) => match resolve(&state.containers, reference) {
             Ok(at) => {
+                let forced = query_value(query, "force").is_some_and(|v| v == "1" || v == "true");
+                if state.containers[at].running && !forced {
+                    return Answer::error(
+                        409,
+                        "cannot remove container: container is running: stop the container \
+                         before removing or force remove",
+                    );
+                }
                 state.containers.remove(at);
                 Answer::empty(204)
             }
             Err(refusal) => refusal,
         },
+        ("PUT", ["containers", reference, "archive"]) => {
+            match resolve(&state.containers, reference) {
+                Ok(at) => match state.containers[at].volume.clone() {
+                    Some(volume) => {
+                        state.received.insert(volume, body.to_vec());
+                        Answer::empty(200)
+                    }
+                    None => Answer::error(404, "Could not find the file in the container"),
+                },
+                Err(refusal) => refusal,
+            }
+        }
+        ("POST", ["images", "load"]) => {
+            let names = names_in_saved_image(body);
+            if names.is_empty() {
+                return Answer::json(
+                    200,
+                    &json!({"errorDetail": {"message": "open manifest.json: no such file"},
+                            "error": "open manifest.json: no such file"}),
+                );
+            }
+            let mut said = String::new();
+            for name in &names {
+                if !state.images.contains(name) {
+                    state.images.push(name.clone());
+                }
+                state.hidden_images.retain(|hidden| hidden != name);
+                said.push_str(&format!("Loaded image: {name}\n"));
+            }
+            state.loaded.push(names);
+            Answer::json(200, &json!({ "stream": said }))
+        }
+        ("POST", ["images", "create"]) if query_value(query, "fromImage").is_some() => {
+            let name = query_value(query, "fromImage").unwrap_or_default().replace("%2F", "/");
+            let tag = query_value(query, "tag").unwrap_or_default().replace("%3A", ":");
+            let reference = if tag.starts_with("sha256:") {
+                format!("{name}@{tag}")
+            } else {
+                format!("{name}:{tag}")
+            };
+            state.hidden_images.retain(|hidden| *hidden != reference);
+            if !state.images.contains(&reference) {
+                state.images.push(reference.clone());
+            }
+            Answer::json(
+                200,
+                &json!({ "status": format!("Downloaded newer image for {reference}") }),
+            )
+        }
+        ("POST", ["volumes", "create"]) => {
+            let Ok(document) = serde_json::from_slice::<Value>(body) else {
+                return Answer::error(400, "the request body is not JSON");
+            };
+            let name = document["Name"].as_str().unwrap_or_default().to_string();
+            // As an engine does: asked for a volume that exists, it answers
+            // with the one that exists, as if it had just made it.
+            let builtin = (name == "shop_db"
+                || state.extra_volumes.contains(&name)
+                || state.volume_data.contains_key(&name))
+                && !state.removed_volumes.contains(&name)
+                && !state.made_volumes.contains_key(&name);
+            let labels = if builtin {
+                BTreeMap::new()
+            } else {
+                state.removed_volumes.retain(|removed| *removed != name);
+                state
+                    .made_volumes
+                    .entry(name.clone())
+                    .or_insert_with(|| labels_of(&document))
+                    .clone()
+            };
+            Answer::json(
+                201,
+                &json!({
+                    "Name": name,
+                    "Driver": "local",
+                    "Mountpoint": format!("/var/lib/fake-engine/volumes/{name}/_data"),
+                    "Labels": labels,
+                    "Options": {}
+                }),
+            )
+        }
+        ("DELETE", ["volumes", name]) => {
+            let name = name.to_string();
+            let exists = !state.removed_volumes.contains(&name)
+                && (name == "shop_db"
+                    || state.extra_volumes.contains(&name)
+                    || state.made_volumes.contains_key(&name));
+            if !exists {
+                return Answer::error(404, &format!("get {name}: no such volume"));
+            }
+            if let Some(user) =
+                state.containers.iter().find(|c| c.volume.as_deref() == Some(name.as_str()))
+            {
+                return Answer::error(
+                    409,
+                    &format!("remove {name}: volume is in use - [{}]", user.id),
+                );
+            }
+            state.made_volumes.remove(&name);
+            state.received.remove(&name);
+            state.removed_volumes.push(name);
+            Answer::empty(204)
+        }
+        ("POST", ["networks", "create"]) => {
+            let Ok(mut document) = serde_json::from_slice::<Value>(body) else {
+                return Answer::error(400, "the request body is not JSON");
+            };
+            let name = document["Name"].as_str().unwrap_or_default().to_string();
+            let taken = ((name == "bridge" || name == "shop_default")
+                && !state.hidden_networks.contains(&name))
+                || state.made_networks.iter().any(|n| n["Name"] == name.as_str());
+            if taken {
+                return Answer::error(409, &format!("network with name {name} already exists"));
+            }
+            let wants_range =
+                document["IPAM"]["Config"].as_array().is_some_and(|config| !config.is_empty());
+            if state.refuse_subnets && wants_range {
+                return Answer::error(403, "Pool overlaps with other one on this address space");
+            }
+            let id = format!("{MADE_PREFIX}{:060x}", state.asked.len());
+            document["Id"] = json!(id);
+            state.made_networks.push(document);
+            Answer::json(201, &json!({ "Id": id, "Warning": "" }))
+        }
+        ("DELETE", ["networks", reference]) => {
+            let before = state.made_networks.len();
+            state.made_networks.retain(|n| n["Id"] != *reference && n["Name"] != *reference);
+            if state.made_networks.len() == before {
+                Answer::error(404, &format!("network {reference} not found"))
+            } else {
+                Answer::empty(204)
+            }
+        }
+        ("POST", ["networks", reference, "connect"]) => {
+            let Ok(document) = serde_json::from_slice::<Value>(body) else {
+                return Answer::error(400, "the request body is not JSON");
+            };
+            let container = document["Container"].as_str().unwrap_or_default().to_string();
+            state.connected.push((reference.to_string(), container));
+            Answer::empty(200)
+        }
         ("GET", ["containers", reference, "archive"]) => {
             match resolve(&state.containers, reference) {
                 Ok(at) => match state.containers[at].volume.clone() {
@@ -736,7 +1071,11 @@ fn answer(shared: &Arc<Shared>, method: &str, path: &str, query: &str, body: &[u
             }
         }
         ("GET", ["images", "get"]) => {
-            let reference = query_value(query, "names").unwrap_or_default();
+            let reference = query_value(query, "names")
+                .unwrap_or_default()
+                .replace("%3A", ":")
+                .replace("%2F", "/")
+                .replace("%40", "@");
             tar_answer(image_bytes(&reference))
         }
         ("POST", ["images", "create"]) => {
@@ -757,23 +1096,40 @@ fn answer(shared: &Arc<Shared>, method: &str, path: &str, query: &str, body: &[u
             }
         }
         ("GET", ["volumes", name]) => {
-            let known = *name == "shop_db"
+            let known = (*name == "shop_db"
                 || state.extra_volumes.iter().any(|v| v == name)
-                || state.volume_data.contains_key(*name);
+                || state.volume_data.contains_key(*name)
+                || state.made_volumes.contains_key(*name))
+                && !state.removed_volumes.iter().any(|v| v == name);
             if known {
+                let labels = state.made_volumes.get(*name).cloned().unwrap_or_default();
                 Answer::json(
                     200,
                     &json!({
                         "Name": name,
                         "Driver": "local",
                         "Mountpoint": format!("/var/lib/fake-engine/volumes/{name}/_data"),
-                        "Labels": {},
+                        "Labels": labels,
                         "Options": {}
                     }),
                 )
             } else {
                 Answer::error(404, &format!("get {name}: no such volume"))
             }
+        }
+        ("GET", ["networks", name])
+            if state.made_networks.iter().any(|n| n["Id"] == *name || n["Name"] == *name) =>
+        {
+            let made = state
+                .made_networks
+                .iter()
+                .find(|n| n["Id"] == *name || n["Name"] == *name)
+                .cloned()
+                .unwrap_or(Value::Null);
+            Answer::json(200, &made)
+        }
+        ("GET", ["networks", name]) if state.hidden_networks.iter().any(|n| n == name) => {
+            Answer::error(404, &format!("network {name} not found"))
         }
         ("GET", ["networks", name]) => Answer::json(
             200,
@@ -906,6 +1262,8 @@ fn answer(shared: &Arc<Shared>, method: &str, path: &str, query: &str, body: &[u
                 ],
                 "Warnings": null
             });
+            let made = state.made_volumes.clone();
+            let removed = state.removed_volumes.clone();
             if let Some(rows) = listing["Volumes"].as_array_mut() {
                 for name in extra {
                     rows.push(json!({
@@ -915,39 +1273,63 @@ fn answer(shared: &Arc<Shared>, method: &str, path: &str, query: &str, body: &[u
                         "Labels": {}
                     }));
                 }
+                for (name, labels) in made {
+                    rows.retain(|row| row["Name"] != name.as_str());
+                    rows.push(json!({
+                        "Name": name,
+                        "Driver": "local",
+                        "Mountpoint": format!("/var/lib/fake-engine/volumes/{name}/_data"),
+                        "Labels": labels
+                    }));
+                }
+                rows.retain(|row| !removed.iter().any(|name| row["Name"] == name.as_str()));
             }
             Answer::json(200, &listing)
         }
-        ("GET", ["images", "json"]) => Answer::json(
-            200,
-            &json!([
-                {
+        ("GET", ["images", "json"]) => {
+            let mut rows = vec![
+                json!({
                     "Id": format!("sha256:{}", "1".repeat(64)),
                     "RepoTags": ["postgres:16"],
                     "RepoDigests": ["postgres@sha256:abcd"],
                     "Size": 430_000_000,
                     "SharedSize": -1
-                },
-                {
+                }),
+                json!({
                     "Id": format!("sha256:{}", "2".repeat(64)),
                     "RepoTags": ["scratchpad:dev"],
                     "RepoDigests": [],
                     "Size": 7_000_000,
                     "SharedSize": -1
-                }
-            ]),
-        ),
-        ("GET", ["networks"]) => Answer::json(
-            200,
-            &json!([
-                {"Id": "a".repeat(64), "Name": "bridge", "Driver": "bridge", "Scope": "local",
-                 "IPAM": {"Config": [{"Subnet": "172.17.0.0/16"}]}},
-                {"Id": "b".repeat(64), "Name": "shop_default", "Driver": "bridge",
+                }),
+            ];
+            rows.retain(|row| {
+                !state.hidden_images.iter().any(|hidden| row["RepoTags"][0] == hidden.as_str())
+            });
+            Answer::json(200, &Value::Array(rows))
+        }
+        ("GET", ["networks"]) => {
+            let mut rows = vec![
+                json!({"Id": "a".repeat(64), "Name": "bridge", "Driver": "bridge", "Scope": "local",
+                 "IPAM": {"Config": [{"Subnet": "172.17.0.0/16"}]}}),
+                json!({"Id": "b".repeat(64), "Name": "shop_default", "Driver": "bridge",
                  "Scope": "local",
                  "Labels": {"com.docker.compose.project": "shop"},
-                 "IPAM": {"Config": [{"Subnet": "172.20.0.0/16"}]}}
-            ]),
-        ),
+                 "IPAM": {"Config": [{"Subnet": "172.20.0.0/16"}]}}),
+            ];
+            rows.retain(|row| {
+                !state.hidden_networks.iter().any(|hidden| row["Name"] == hidden.as_str())
+            });
+            for made in &state.made_networks {
+                rows.push(json!({
+                    "Id": made["Id"], "Name": made["Name"],
+                    "Driver": made.get("Driver").cloned().unwrap_or(json!("bridge")),
+                    "Scope": "local", "Labels": made.get("Labels").cloned().unwrap_or(json!({})),
+                    "IPAM": made.get("IPAM").cloned().unwrap_or(json!({}))
+                }));
+            }
+            Answer::json(200, &Value::Array(rows))
+        }
         ("GET", ["system", "df"]) => Answer::json(
             200,
             &json!({
@@ -999,6 +1381,27 @@ pub struct Machine {
     pub export: Export,
     /// Whether a distribution can be started again.
     pub start_works: bool,
+    /// What an import does.
+    pub import: Import,
+    /// Whether `wsl --unregister` works.
+    pub unregister_works: bool,
+    /// Whether `wsl --manage … --set-default-user` works.
+    pub set_user_works: bool,
+    /// The user each distribution was told to open as.
+    pub users: BTreeMap<String, String>,
+}
+
+/// What the pretend machine does when asked to import a distribution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Import {
+    /// Register it, write its disk, and say it worked.
+    Works,
+    /// Do nothing and say it failed.
+    Fails,
+    /// Register it, write half a disk, and say it failed.
+    RegistersThenFails,
+    /// Write half a disk and never finish. Nothing is registered.
+    Hangs,
 }
 
 /// What the pretend machine does when asked to export a distribution.
@@ -1054,6 +1457,10 @@ impl FakeHost {
                 disk_size: Some(8 * 1024 * 1024 * 1024),
                 export: Export::Writes(64 * 1024),
                 start_works: true,
+                import: Import::Works,
+                unregister_works: true,
+                set_user_works: true,
+                users: BTreeMap::new(),
             }),
             ran: Mutex::new(Vec::new()),
         })
@@ -1173,6 +1580,130 @@ impl Host for FakeHost {
         })
     }
 
+    /// An import, as the pretend machine does one: the name is registered,
+    /// listed as stopped, and a disk file appears in its folder.
+    fn import_distro<'a>(
+        &'a self,
+        command: &'a WslCommand,
+    ) -> Pending<'a, std::io::Result<WslOutput>> {
+        Box::pin(async move {
+            let args = command.args_lossy();
+            self.ran.lock().expect("the fake machine's record").push(args.clone());
+            assert!(
+                superbackup_core::containers::host::is_import(command),
+                "not an import the real host would run: {args:?}"
+            );
+            let (name, folder, file) = (
+                args[1].clone(),
+                std::path::PathBuf::from(&args[2]),
+                std::path::PathBuf::from(&args[3]),
+            );
+            assert!(file.is_file(), "the archive to import does not exist: {}", file.display());
+            let already =
+                self.machine().registered.iter().any(|r| r.name.eq_ignore_ascii_case(&name));
+            if already {
+                // What WSL itself does with a name that is taken.
+                return Ok(WslOutput { success: false, stdout: Vec::new() });
+            }
+            let register = |host: &FakeHost| {
+                host.set(|m| {
+                    m.registered.push(RegisteredDistro {
+                        guid: format!("{{fake-{}}}", m.registered.len()),
+                        name: name.clone(),
+                        base_path: Some(folder.display().to_string()),
+                        vhd_file_name: Some("ext4.vhdx".into()),
+                        generation: Some(2),
+                        default_uid: Some(0),
+                        ..RegisteredDistro::default()
+                    });
+                    if let Some((_, listing)) = m.wsl_list.as_mut() {
+                        listing.push_str(&format!("  {name}    Stopped    2\n"));
+                    }
+                });
+            };
+            match self.machine().import {
+                Import::Works => {
+                    std::fs::copy(&file, folder.join("ext4.vhdx"))?;
+                    register(self);
+                    Ok(WslOutput { success: true, stdout: Vec::new() })
+                }
+                Import::Fails => Ok(WslOutput { success: false, stdout: Vec::new() }),
+                Import::RegistersThenFails => {
+                    std::fs::write(folder.join("ext4.vhdx"), b"half a disk")?;
+                    register(self);
+                    Ok(WslOutput { success: false, stdout: Vec::new() })
+                }
+                Import::Hangs => {
+                    std::fs::write(folder.join("ext4.vhdx"), b"half a disk")?;
+                    std::future::pending().await
+                }
+            }
+        })
+    }
+
+    /// An unregistration: the name is gone from the list and the registry,
+    /// and so is its disk.
+    fn unregister_distro<'a>(
+        &'a self,
+        command: &'a WslCommand,
+    ) -> Pending<'a, std::io::Result<WslOutput>> {
+        Box::pin(async move {
+            let args = command.args_lossy();
+            self.ran.lock().expect("the fake machine's record").push(args.clone());
+            assert!(
+                superbackup_core::containers::host::is_unregister(command),
+                "not an unregistration the real host would run: {args:?}"
+            );
+            if !self.machine().unregister_works {
+                return Ok(WslOutput { success: false, stdout: Vec::new() });
+            }
+            let name = args[1].clone();
+            let mut disk = None;
+            self.set(|m| {
+                if let Some(at) =
+                    m.registered.iter().position(|r| r.name.eq_ignore_ascii_case(&name))
+                {
+                    disk = m.registered.remove(at).disk_path();
+                }
+                if let Some((_, listing)) = m.wsl_list.as_mut() {
+                    let kept: Vec<&str> = listing
+                        .lines()
+                        .filter(|line| {
+                            let mut words = line.split_whitespace().filter(|w| *w != "*");
+                            words.next().is_none_or(|w| !w.eq_ignore_ascii_case(&name))
+                        })
+                        .collect();
+                    *listing = kept.join("\n") + "\n";
+                }
+            });
+            if let Some(disk) = disk {
+                let _ = std::fs::remove_file(disk);
+            }
+            Ok(WslOutput { success: true, stdout: Vec::new() })
+        })
+    }
+
+    fn set_distro_user<'a>(
+        &'a self,
+        command: &'a WslCommand,
+    ) -> Pending<'a, std::io::Result<WslOutput>> {
+        Box::pin(async move {
+            let args = command.args_lossy();
+            self.ran.lock().expect("the fake machine's record").push(args.clone());
+            assert!(
+                superbackup_core::containers::host::is_set_user(command),
+                "not a user change the real host would run: {args:?}"
+            );
+            if !self.machine().set_user_works {
+                return Ok(WslOutput { success: false, stdout: Vec::new() });
+            }
+            self.set(|m| {
+                m.users.insert(args[1].clone(), args[3].clone());
+            });
+            Ok(WslOutput { success: true, stdout: Vec::new() })
+        })
+    }
+
     fn registered_distros(&self) -> Vec<RegisteredDistro> {
         self.machine().registered
     }
@@ -1212,6 +1743,19 @@ impl FakeHost {
             .into_iter()
             .find(|row| row.name == name)
             .map(|row| format!("{:?}", row.state))
+    }
+
+    /// Every command that creates, replaces or changes a distribution.
+    pub fn changing(&self) -> Vec<Vec<String>> {
+        self.ran()
+            .into_iter()
+            .filter(|args| {
+                matches!(
+                    args.first().map(String::as_str),
+                    Some("--import" | "--unregister" | "--manage" | "--export" | "--distribution")
+                )
+            })
+            .collect()
     }
 
     /// Every export and start that was asked for.

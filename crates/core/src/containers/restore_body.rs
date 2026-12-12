@@ -178,8 +178,7 @@ pub fn container_body(inspect: &Value, spec: &ContainerSpec) -> Result<Container
         }
     }
     for (volume, destination) in &spec.anonymous {
-        if valid_volume_name(volume) && destination.starts_with('/') && !destination.contains(':')
-        {
+        if valid_volume_name(volume) && destination.starts_with('/') && !destination.contains(':') {
             binds.push(Value::String(format!("{volume}:{destination}")));
         }
     }
@@ -282,8 +281,7 @@ pub fn container_body(inspect: &Value, spec: &ContainerSpec) -> Result<Container
 
     // --- networks ------------------------------------------------------------
     let mode = hc.get("NetworkMode").and_then(Value::as_str).unwrap_or("default").to_string();
-    let own_stack =
-        !(mode == "host" || mode == "none" || mode.starts_with("container:"));
+    let own_stack = !(mode == "host" || mode == "none" || mode.starts_with("container:"));
     let mut more_networks = Vec::new();
     if own_stack {
         let recorded = inspect
@@ -316,8 +314,7 @@ pub fn container_body(inspect: &Value, spec: &ContainerSpec) -> Result<Container
         };
         let primary = if recorded.contains_key(&mode) {
             Some(mode.clone())
-        } else if matches!(mode.as_str(), "default" | "bridge") && recorded.contains_key("bridge")
-        {
+        } else if matches!(mode.as_str(), "default" | "bridge") && recorded.contains_key("bridge") {
             Some("bridge".to_string())
         } else {
             recorded.keys().next().cloned()
@@ -387,7 +384,9 @@ pub fn network_body(
     let mut all: Map<String, Value> = inspect
         .get("Labels")
         .and_then(Value::as_object)
-        .map(|l| l.iter().filter(|(_, v)| v.is_string()).map(|(k, v)| (k.clone(), v.clone())).collect())
+        .map(|l| {
+            l.iter().filter(|(_, v)| v.is_string()).map(|(k, v)| (k.clone(), v.clone())).collect()
+        })
         .unwrap_or_default();
     for (key, value) in labels {
         all.insert(key.clone(), Value::String(value.clone()));
@@ -566,17 +565,25 @@ mod tests {
         // Not replayed: the old id's hostname, anything about the old
         // container's place on the engine, and what the engine fills in.
         assert!(body.get("Hostname").is_none(), "it was the old id");
-        for gone in ["Id", "Created", "State", "LogPath", "ResolvConfPath", "GraphDriver", "Mounts",
-                     "NetworkSettings", "MacAddress", "Name"]
-        {
+        for gone in [
+            "Id",
+            "Created",
+            "State",
+            "LogPath",
+            "ResolvConfPath",
+            "GraphDriver",
+            "Mounts",
+            "NetworkSettings",
+            "MacAddress",
+            "Name",
+        ] {
             assert!(body.get(gone).is_none(), "{gone}");
         }
         for gone in ["MaskedPaths", "ReadonlyPaths", "Runtime", "CgroupParent"] {
             assert!(body["HostConfig"].get(gone).is_none(), "{gone}");
         }
         let text = body.to_string();
-        for gone in ["/var/lib/docker", "sha256:feedface", "172.17.0.2", "ffff", "eeee",
-                     "02:42:ac"]
+        for gone in ["/var/lib/docker", "sha256:feedface", "172.17.0.2", "ffff", "eeee", "02:42:ac"]
         {
             assert!(!text.contains(gone), "{gone} was replayed");
         }
