@@ -413,6 +413,13 @@ Nothing yet.
   It is decided before that task starts now, and a run the daemon cannot
   place leaves nothing.
 
+- **Installing Kopia could fail on Linux and macOS with "nothing usable".**
+  The downloaded program is run once, to ask its version, before it replaces
+  the old one. If superbackup happened to start another program at that
+  instant (a backup, a hook), the system could refuse to run the new file as
+  "busy", and a good download was thrown away. It is tried again for about a
+  second now.
+
 ### Notes
 
 - The Containers and WSL sections have been run against a stand-in for the

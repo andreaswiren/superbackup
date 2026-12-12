@@ -35,6 +35,19 @@ pub const MINIMUM_KOPIA_VERSION: KopiaVersion = KopiaVersion { major: 0, minor: 
 /// virus scanner, and blocking the GUI on it is not acceptable.
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// How long a program that is "busy" is waited for before it is tried again:
+/// six more tries over about a second and a quarter. The busy moment is the
+/// gap between another thread's `fork` and `exec`, which is far shorter; a
+/// file that is still busy after this is being written by someone.
+const BUSY_WAITS: [Duration; 6] = [
+    Duration::from_millis(20),
+    Duration::from_millis(40),
+    Duration::from_millis(80),
+    Duration::from_millis(160),
+    Duration::from_millis(320),
+    Duration::from_millis(640),
+];
+
 /// A parsed kopia version. Build metadata is kept for the About screen and for
 /// bug reports but never participates in comparison.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
@@ -290,27 +303,50 @@ pub fn configured_floor(settings: &Settings) -> KopiaVersion {
 /// Kingpin writes the version to stdout and exits 0. A binary that is not
 /// kopia at all typically writes to stderr and exits non-zero, so both streams
 /// are captured and the failure is reported with whatever it said.
+///
+/// A file that was written a moment ago can refuse to run with "text file
+/// busy" on Unix, and that is waited out here, briefly. The installer writes
+/// kopia and closes it before asking its version, but a process that some
+/// other thread starts at that instant holds a copy of the still-open
+/// descriptor for the moment between its `fork` and its `exec`, and to the
+/// kernel that is a program open for writing. The daemon starts kopia and
+/// hooks from other threads all the time. Without the wait a good download
+/// was thrown away as "nothing usable", which is how a Linux test run found
+/// this.
 async fn run_version(path: &Path) -> Result<String> {
-    let mut cmd = tokio::process::Command::new(path);
-    cmd.arg("--version");
-    cmd.stdin(std::process::Stdio::null());
-    cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::piped());
-    cmd.kill_on_drop(true);
-    super::command::harden_child(&mut cmd);
+    let mut busy_waits = BUSY_WAITS.iter();
+    let output = loop {
+        let mut cmd = tokio::process::Command::new(path);
+        cmd.arg("--version");
+        cmd.stdin(std::process::Stdio::null());
+        cmd.stdout(std::process::Stdio::piped());
+        cmd.stderr(std::process::Stdio::piped());
+        cmd.kill_on_drop(true);
+        super::command::harden_child(&mut cmd);
 
-    let output = match tokio::time::timeout(VERSION_PROBE_TIMEOUT, cmd.output()).await {
-        Ok(Ok(o)) => o,
-        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => return Err(Error::KopiaMissing),
-        Ok(Err(e)) => {
-            return Err(Error::io(format!("running {} --version", path.display()), e));
-        }
-        Err(_) => {
-            return Err(Error::Validation(format!(
-                "{} did not respond to --version within {} seconds",
-                path.display(),
-                VERSION_PROBE_TIMEOUT.as_secs()
-            )));
+        match tokio::time::timeout(VERSION_PROBE_TIMEOUT, cmd.output()).await {
+            Ok(Ok(o)) => break o,
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Error::KopiaMissing)
+            }
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                match busy_waits.next() {
+                    Some(wait) => tokio::time::sleep(*wait).await,
+                    None => {
+                        return Err(Error::io(format!("running {} --version", path.display()), e))
+                    }
+                }
+            }
+            Ok(Err(e)) => {
+                return Err(Error::io(format!("running {} --version", path.display()), e));
+            }
+            Err(_) => {
+                return Err(Error::Validation(format!(
+                    "{} did not respond to --version within {} seconds",
+                    path.display(),
+                    VERSION_PROBE_TIMEOUT.as_secs()
+                )));
+            }
         }
     };
 
@@ -330,6 +366,53 @@ async fn run_version(path: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On Unix a program cannot be run while anything holds it open for
+    /// writing. Here the test holds it open, as a child forked by another
+    /// thread does for an instant, and lets go after a fifth of a second.
+    ///
+    /// Linux only: it is where this was seen, and other kernels do not all
+    /// refuse. A Linux that does not refuse either (some do not, for scripts)
+    /// has nothing to wait out, and the test says so and stops.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_program_that_is_busy_for_a_moment_is_waited_for() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("sb-busy-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let path = dir.join("kopia");
+        std::fs::write(&path, "#!/bin/sh\necho '0.23.1 build: test'\n").expect("written");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("mode");
+
+        let held = std::fs::OpenOptions::new().write(true).open(&path).expect("held open");
+        let refused = matches!(
+            std::process::Command::new(&path).arg("--version").output(),
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+        );
+        if !refused {
+            eprintln!("SKIPPED: this kernel runs a program that is open for writing");
+            drop(held);
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(held);
+        });
+        let banner = run_version(&path).await.expect("it ran once it was let go");
+        assert!(banner.starts_with("0.23.1"), "{banner}");
+        release.await.expect("released");
+
+        // One that stays busy is reported, with the reason, not waited for
+        // for ever.
+        let held = std::fs::OpenOptions::new().write(true).open(&path).expect("held open");
+        let started = std::time::Instant::now();
+        let error = run_version(&path).await.expect_err("it is still open for writing");
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+        assert!(error.to_string().to_lowercase().contains("busy"), "{error}");
+        drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn parses_the_real_version_banner() {
