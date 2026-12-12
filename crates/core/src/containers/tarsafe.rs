@@ -78,6 +78,16 @@ pub enum Refusal {
     LinkClimbsOut {
         entry: u64,
     },
+    /// An entry whose name passes through a link an earlier entry made:
+    /// `x` is a link to somewhere, and then comes `x/file`. Unpacked in
+    /// order by something that follows links, that writes `file` to wherever
+    /// `x` points. An archive made by walking a real folder never holds one,
+    /// because a link has nothing beneath it.
+    BeneathALink {
+        entry: u64,
+    },
+    /// More links than this will keep track of.
+    TooManyLinks,
     /// A sparse file: one whose archive entry is smaller than the file it
     /// unpacks to. An engine's archive of a volume never holds one.
     Sparse {
@@ -114,6 +124,15 @@ impl std::fmt::Display for Refusal {
                 f,
                 "entry {entry} of the archive is a hard link to something outside the archive"
             ),
+            Refusal::BeneathALink { entry } => write!(
+                f,
+                "entry {entry} of the archive is to be put beneath a link that an earlier \
+                 entry of the same archive makes; an archive of a volume never has one"
+            ),
+            Refusal::TooManyLinks => write!(
+                f,
+                "the archive has more than {MAX_LINKS} links, which is more than are checked"
+            ),
             Refusal::Sparse { entry } => write!(
                 f,
                 "entry {entry} of the archive is a sparse file, which unpacks to more than the \
@@ -139,6 +158,53 @@ impl std::fmt::Display for Refusal {
 /// The most entries read from one archive. A volume with fifty million
 /// files is not one this is the tool for.
 pub const MAX_ENTRIES: u64 = 50_000_000;
+
+/// The most links [`scan`] keeps track of, to tell whether a later entry
+/// would land beneath one. Each costs a few bytes; past this the archive is
+/// refused rather than left unchecked.
+pub const MAX_LINKS: usize = 4_000_000;
+
+/// The links an archive has made so far, each as a hash of its name.
+///
+/// A hash, because a name can be long and there can be millions. Two names
+/// with the same hash can only make this refuse an archive it need not
+/// have; they cannot make it miss a link.
+#[derive(Default)]
+struct Links {
+    seen: std::collections::HashSet<u64>,
+}
+
+impl Links {
+    /// The name's parts, as every reader agrees on them: `./a//b/` is `a`,
+    /// `b`.
+    fn parts(name: &[u8]) -> impl Iterator<Item = &[u8]> {
+        name.split(|b| *b == b'/' || *b == b'\\').filter(|part| !part.is_empty() && *part != b".")
+    }
+
+    /// Whether any folder this name is in was made as a link, and — when
+    /// `is_link` — remember the name itself as one.
+    fn check(&mut self, name: &[u8], is_link: bool, entry: u64) -> Result<(), Refusal> {
+        use std::hash::Hasher;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        let mut parts = Self::parts(name).peekable();
+        while let Some(part) = parts.next() {
+            hasher.write(part);
+            hasher.write_u8(b'/');
+            let here = hasher.finish();
+            if parts.peek().is_some() {
+                if self.seen.contains(&here) {
+                    return Err(Refusal::BeneathALink { entry });
+                }
+            } else if is_link {
+                if self.seen.len() >= MAX_LINKS {
+                    return Err(Refusal::TooManyLinks);
+                }
+                self.seen.insert(here);
+            }
+        }
+        Ok(())
+    }
+}
 
 /// One name out of an archive, judged as text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,7 +241,8 @@ fn judge(name: &[u8]) -> NameKind {
 /// Read every header of the archive at `path`. Writes nothing.
 ///
 /// `Ok` means: every name is relative and none has a `..`; every hard link
-/// points at a name that is the same. It does not mean the contents are
+/// points at a name that is the same; and no entry is to be put beneath a
+/// link the archive itself makes. It does not mean the contents are
 /// harmless — a link can still *say* `/etc`, a file can still be a setuid
 /// program — only that no entry asks to be put anywhere but under the place
 /// the archive is unpacked.
@@ -194,18 +261,21 @@ pub fn scan_reader<R: Read + Seek>(mut reader: R) -> Result<Counts, Refusal> {
         .entries_with_seek()
         .map_err(|e| Refusal::Damaged { entry: 0, detail: e.to_string() })?;
     let mut number = 0u64;
+    let mut links = Links::default();
     for entry in entries {
         number += 1;
         if number > MAX_ENTRIES {
             return Err(Refusal::TooManyEntries);
         }
         let entry = entry.map_err(|e| Refusal::Damaged { entry: number, detail: e.to_string() })?;
-        match judge(&entry.path_bytes()) {
+        let name = entry.path_bytes();
+        match judge(&name) {
             NameKind::Inside => {}
             NameKind::Absolute => return Err(Refusal::AbsoluteName { entry: number }),
             NameKind::ClimbsOut => return Err(Refusal::ClimbsOut { entry: number }),
         }
         let kind = vet(&entry, number, length)?;
+        links.check(&name, kind.is_symlink() || kind.is_hard_link(), number)?;
         count(&mut counts, kind, entry.size());
     }
     Ok(counts)
@@ -601,7 +671,8 @@ mod tests {
     /// at all has been written outside the target.
     #[test]
     fn a_name_that_leaves_the_folder_refuses_the_whole_archive() {
-        let cases: Vec<(&str, Vec<u8>, fn(&Refusal) -> bool)> = vec![
+        type Expected = fn(&Refusal) -> bool;
+        let cases: Vec<(&str, Vec<u8>, Expected)> = vec![
             ("parent", Hostile::default().file("../escaped.txt", b"x").done(), |r| {
                 matches!(r, Refusal::ClimbsOut { entry: 1 })
             }),
@@ -680,10 +751,9 @@ mod tests {
             .file("up/planted.txt", b"x")
             .entry("hard", b'1', "door")
             .done();
-        // Sending this to an engine is allowed: the names are all inside.
-        // What a link *says* is the engine's to confine.
-        let counts = scan_bytes(archive.clone()).expect("names are inside");
-        assert_eq!((counts.symlinks, counts.hard_links), (2, 1));
+        // An engine is never sent this: `door` is a link, and the next entry
+        // asks to be put beneath it.
+        assert_eq!(scan_bytes(archive.clone()), Err(Refusal::BeneathALink { entry: 2 }));
 
         let target = dir.0.join("target");
         let done = extract_bytes(archive, &target).expect("unpacks");
@@ -696,6 +766,49 @@ mod tests {
         );
         assert!(target.join("door").join("planted.txt").is_file());
         assert!(std::fs::symlink_metadata(target.join("door")).expect("meta").is_dir());
+    }
+
+    #[test]
+    fn a_link_is_sent_as_it_is_and_nothing_may_be_put_beneath_one() {
+        // What a volume really holds: links that are leaves, wherever they
+        // point. What a link *says* is the engine's to confine.
+        let honest = Hostile::default()
+            .dir("releases")
+            .file("releases/5/app", b"x")
+            .entry("current", b'2', "releases/5")
+            .entry("etc-link", b'2', "/etc")
+            .entry("up", b'2', "../../outside")
+            .entry("hard", b'1', "releases/5/app")
+            .file("currently/not-beneath-current", b"x")
+            .done();
+        let counts = scan_bytes(honest).expect("links that are leaves are ordinary");
+        assert_eq!((counts.symlinks, counts.hard_links, counts.files), (3, 1, 2));
+
+        // The same link with something beneath it, however the name is
+        // spelled, and whichever kind of link it is.
+        for (link_kind, beneath) in [
+            (b'2', "current/planted"),
+            (b'2', "./current/planted"),
+            (b'2', "current//deeper/planted"),
+            (b'2', "current\\planted"),
+            (b'1', "current/planted"),
+        ] {
+            let archive = Hostile::default()
+                .file("target", b"x")
+                .entry("./current", link_kind, "target")
+                .file(beneath, b"x")
+                .done();
+            assert_eq!(
+                scan_bytes(archive),
+                Err(Refusal::BeneathALink { entry: 3 }),
+                "{beneath} beneath a link of kind {}",
+                link_kind as char
+            );
+        }
+        // A folder first and a link of the same name afterwards puts nothing
+        // through the link.
+        let after = Hostile::default().file("x/file", b"x").entry("x", b'2', "/etc").done();
+        scan_bytes(after).expect("the file was there before the link");
     }
 
     #[test]
