@@ -5,24 +5,35 @@ use egui::{Align, Layout, Sense, Ui, Vec2};
 use egui_extras::{Column, TableBuilder};
 use uuid::Uuid;
 
+use superbackup_core::containers::plan::Selector;
 use superbackup_core::ipc::protocol::Request;
-use superbackup_core::model::Job;
+use superbackup_core::model::{ContainerSource, Job, JobContent};
 
 use crate::gui::app::App;
 use crate::gui::copy;
+use crate::gui::copy_sections::backup as say;
 use crate::gui::daemon::Intent;
 use crate::gui::data::Action;
 use crate::gui::format;
 use crate::gui::icons::Icon;
+use crate::gui::list;
 use crate::gui::modals::{self, Modal};
 use crate::gui::nav::Route;
 use crate::gui::theme::{self, size, space, Type};
 use crate::gui::viewmodel::{self, CardState, ColumnSpec, GroupBy, JobFilter, SortKey};
 use crate::gui::widgets::{self, Button};
 
+/// The id of the type pill for `kind` (`None` is `All`), so a test can
+/// find it.
+pub fn kind_pill_id(kind: Option<JobContent>) -> egui::Id {
+    egui::Id::new(("jobs-kind", kind.map(|k| k.label())))
+}
+
 pub struct State {
     pub search: String,
     pub filter: JobFilter,
+    /// The type pill that is chosen: jobs of this kind only. `None` is `All`.
+    pub kind: Option<JobContent>,
     pub group: GroupBy,
     pub sort: SortKey,
     pub descending: bool,
@@ -34,6 +45,7 @@ impl Default for State {
         State {
             search: String::new(),
             filter: JobFilter::All,
+            kind: None,
             group: GroupBy::None,
             // Problems first, then name.
             sort: SortKey::Status,
@@ -45,19 +57,166 @@ impl Default for State {
 
 /// `UX_SPEC.md` §6.1. The widths are trimmed from the specification's own
 /// numbers, which sum wider than the content column they sit in; the drop
-/// order is the specification's: uploaded, then next run, then folders.
-const JOB_COLUMNS: [ColumnSpec; 8] = [
-    ColumnSpec::keep("status", 32.0),
-    ColumnSpec::keep("name", 184.0),
-    ColumnSpec::droppable("sources", 52.0, 4),
-    ColumnSpec::keep("destinations", 124.0),
-    ColumnSpec::keep("schedule", 132.0),
-    ColumnSpec::keep("last", 104.0),
-    ColumnSpec::droppable("next", 104.0, 3),
-    ColumnSpec::droppable("uploaded", 84.0, 1),
+/// order is the specification's: uploaded, then next run, then what the job
+/// backs up.
+const fn job_columns(backs_up: f32) -> [ColumnSpec; 8] {
+    [
+        ColumnSpec::keep("status", 32.0),
+        ColumnSpec::keep("name", 176.0),
+        ColumnSpec::droppable("sources", backs_up, 4),
+        ColumnSpec::keep("destinations", 96.0),
+        ColumnSpec::keep("schedule", 132.0),
+        ColumnSpec::keep("last", 104.0),
+        ColumnSpec::droppable("next", 104.0, 3),
+        ColumnSpec::droppable("uploaded", 84.0, 1),
+    ]
+}
+
+/// The `Backs up` column: a 16px type icon, then the type and its subject.
+const BACKS_UP_W: f32 = 172.0;
+
+/// The same column where the wide one does not fit, which is so in a window
+/// of the size the application opens at: the icon says the type, and only
+/// the subject is spelled out beside it. The whole of it is in the tooltip.
+const BACKS_UP_NARROW_W: f32 = 88.0;
+
+/// The columns that fit in `available`, and how wide `Backs up` is among
+/// them. The wide form is preferred to the narrow one and the narrow one to
+/// none.
+fn fit_job_columns(available: f32, spacing: f32) -> (Vec<&'static str>, [ColumnSpec; 8]) {
+    let wide = job_columns(BACKS_UP_W);
+    let shown = viewmodel::fit_columns(available, 92.0, spacing, &wide);
+    if shown.contains(&"sources") {
+        return (shown, wide);
+    }
+    let narrow = job_columns(BACKS_UP_NARROW_W);
+    let fitted = viewmodel::fit_columns(available, 92.0, spacing, &narrow);
+    if fitted.contains(&"sources") {
+        (fitted, narrow)
+    } else {
+        (shown, wide)
+    }
+}
+
+/// The kinds of job in the order their pills are drawn.
+const KINDS: [JobContent; 5] = [
+    JobContent::Files,
+    JobContent::Containers,
+    JobContent::Wsl,
+    JobContent::Keys,
+    JobContent::Vault,
 ];
 
+/// The icon a kind of job is drawn with, here and beside its name in the
+/// editor.
+pub fn kind_icon(content: JobContent) -> Icon {
+    match content {
+        JobContent::Files => Icon::Folder,
+        JobContent::Containers => Icon::Container,
+        JobContent::Wsl => Icon::SquareTerminal,
+        JobContent::Keys => Icon::KeyRound,
+        JobContent::Vault => Icon::Shield,
+    }
+}
+
+/// The word a kind of job goes by in the list: on its pill and in its row.
+pub fn kind_word(content: JobContent) -> &'static str {
+    match content {
+        JobContent::Files => say::TYPE_FOLDERS,
+        JobContent::Containers => say::TYPE_CONTAINERS,
+        JobContent::Wsl => say::TYPE_WSL,
+        JobContent::Keys => say::TYPE_KEYS,
+        JobContent::Vault => say::TYPE_VAULT,
+    }
+}
+
+/// What a job backs up, short enough for a column: `Folders · 2 folders`,
+/// `Containers · proxyman`, `WSL · Ubuntu`. The kinds superbackup puts
+/// together itself have no subject to name.
+pub fn backs_up(job: &Job) -> String {
+    let kind = kind_word(job.content);
+    match subject(job) {
+        Some(subject) => say::backs_up(kind, &subject),
+        None => kind.to_string(),
+    }
+}
+
+/// What of its kind a job backs up: `2 folders`, `proxyman`, `Ubuntu`.
+fn subject(job: &Job) -> Option<String> {
+    match job.content {
+        JobContent::Files => Some(say::folders(job.sources.len())),
+        JobContent::Containers => job.containers.as_ref().map(container_subject),
+        JobContent::Wsl => job.wsl.as_ref().map(|wsl| wsl.distro.clone()),
+        JobContent::Keys | JobContent::Vault => None,
+    }
+}
+
+/// The first thing a containers job names, and how many more there are.
+fn container_subject(source: &ContainerSource) -> String {
+    let mut names: Vec<String> = source
+        .select
+        .iter()
+        .map(|selector| match selector {
+            Selector::All => say::SUBJECT_ALL.to_string(),
+            Selector::Container(name) => name.clone(),
+            Selector::ComposeProject(project) => project.clone(),
+            Selector::ComposeService { project, service } => format!("{project}/{service}"),
+        })
+        .collect();
+    names.extend(source.extra_volumes.iter().cloned());
+    match names.len() {
+        0 => say::SUBJECT_NOTHING.to_string(),
+        1 => names.remove(0),
+        more => say::subject_and_more(&names[0], more - 1),
+    }
+}
+
 impl App {
+    /// The type pills: `All`, then one for each kind of job there is. Not
+    /// drawn while every job is of one kind, because a filter that cannot
+    /// change what is listed is not a filter.
+    fn job_kind_pills(&mut self, ui: &mut Ui) {
+        let counts: Vec<(JobContent, usize)> = KINDS
+            .iter()
+            .map(|kind| (*kind, self.data.jobs.iter().filter(|j| j.content == *kind).count()))
+            .filter(|(_, count)| *count > 0)
+            .collect();
+        // A kind whose last job was deleted is no longer something to filter by.
+        if let Some(kind) = self.screens.jobs.kind {
+            if !counts.iter().any(|(k, _)| *k == kind) {
+                self.screens.jobs.kind = None;
+            }
+        }
+        if counts.len() < 2 {
+            self.screens.jobs.kind = None;
+            return;
+        }
+        let mut chosen = self.screens.jobs.kind;
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), list::TOOLBAR),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.set_min_height(list::TOOLBAR);
+                ui.spacing_mut().item_spacing.x = space::S;
+                let all =
+                    list::Pill { label: say::TYPE_ALL, count: self.data.jobs.len(), dot: None };
+                if list::pill(ui, kind_pill_id(None), &all, chosen.is_none()).clicked() {
+                    chosen = None;
+                }
+                for (kind, count) in &counts {
+                    let one = list::Pill { label: kind_word(*kind), count: *count, dot: None };
+                    if list::pill(ui, kind_pill_id(Some(*kind)), &one, chosen == Some(*kind))
+                        .clicked()
+                    {
+                        chosen = Some(*kind);
+                    }
+                }
+            },
+        );
+        ui.add_space(space::M);
+        self.screens.jobs.kind = chosen;
+    }
+
     pub(crate) fn jobs_actions(&mut self, ui: &mut Ui) {
         let mut new_job = false;
         if Button::primary(copy::jobs::NEW).icon(Icon::Plus).show(ui).clicked() {
@@ -125,8 +284,10 @@ impl App {
             return;
         }
 
+        self.job_kind_pills(ui);
+
         let state = &self.screens.jobs;
-        let rows = viewmodel::visible_jobs(
+        let mut rows = viewmodel::visible_jobs(
             &self.data,
             &state.search,
             state.filter,
@@ -134,6 +295,9 @@ impl App {
             state.descending,
             now,
         );
+        if let Some(kind) = state.kind {
+            rows.retain(|(job, _)| job.content == kind);
+        }
 
         if rows.is_empty() {
             let total = self.data.jobs.len();
@@ -143,6 +307,7 @@ impl App {
             if clear {
                 self.screens.jobs.search.clear();
                 self.screens.jobs.filter = JobFilter::All;
+                self.screens.jobs.kind = None;
             }
             return;
         }
@@ -183,16 +348,17 @@ impl App {
         let mut run: Option<Job> = None;
         let mut menu: Option<(&'static str, Uuid)> = None;
         let mut sort_click: Option<SortKey> = None;
-        let shown = viewmodel::fit_columns(
+        let (shown, columns) = fit_job_columns(
             // The table card insets its content, and this is measured before
             // that frame is entered, so the budget has to lose both sides or
             // the last column is pushed past the card edge.
             ui.available_width() - widgets::TABLE_GUTTER,
-            92.0,
             ui.spacing().item_spacing.x,
-            &JOB_COLUMNS,
         );
         let has = |key: &str| shown.contains(&key);
+        let backs_up_w =
+            columns.iter().find(|c| c.key == "sources").map_or(BACKS_UP_W, |c| c.width);
+        let backs_up_whole = backs_up_w >= BACKS_UP_W;
 
         widgets::scroll_area(ui, "jobs", |ui| {
             for (heading, rows) in &groups {
@@ -220,7 +386,7 @@ impl App {
                         .sense(egui::Sense::click())
                         .striped(false)
                         .cell_layout(Layout::left_to_right(Align::Center));
-                    for spec in JOB_COLUMNS.iter().filter(|c| has(c.key)) {
+                    for spec in columns.iter().filter(|c| has(c.key)) {
                         builder = builder.column(Column::exact(spec.width));
                     }
                     builder = builder.column(Column::remainder().at_least(92.0));
@@ -245,7 +411,7 @@ impl App {
                             });
                             if has("sources") {
                                 header.col(|ui| {
-                                    widgets::table_header(ui, copy::col::SOURCES, None);
+                                    widgets::table_header(ui, say::COL_BACKS_UP, None);
                                 });
                             }
                             if has("destinations") {
@@ -366,29 +532,57 @@ impl App {
                                 });
                                 if has("sources") {
                                     row.col(|ui| {
-                                        // A prepared job has no folders and
-                                        // never will; "0" would read as a job
-                                        // that backs up nothing.
-                                        let label = if job.content.is_prepared() {
-                                            job.content.label().to_string()
+                                        // The kind of job, as an icon and a
+                                        // word, then what of that kind: a job
+                                        // of containers has no folders, and a
+                                        // count of them would say it backs up
+                                        // nothing.
+                                        ui.spacing_mut().item_spacing.x = space::S;
+                                        let (rect, _) = ui
+                                            .allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                                        kind_icon(job.content).paint(
+                                            ui.painter(),
+                                            rect,
+                                            theme::alpha(t.text_muted, dim),
+                                        );
+                                        let whole = backs_up(job);
+                                        let said = if backs_up_whole {
+                                            whole.clone()
                                         } else {
-                                            format::count(job.sources.len() as u64)
+                                            subject(job).unwrap_or_else(|| whole.clone())
                                         };
-                                        let response = widgets::text(
+                                        let response = widgets::elided(
                                             ui,
-                                            label,
-                                            Type::MonoSmall,
-                                            t.text_secondary,
+                                            &said,
+                                            Type::Small,
+                                            theme::alpha(t.text_secondary, dim),
+                                            backs_up_w - 16.0 - space::S,
+                                            false,
                                         );
                                         let paths: Vec<String> = job
                                             .sources
                                             .iter()
                                             .map(|s| s.path.to_string_lossy().into_owned())
                                             .collect();
-                                        if job.content.is_prepared() {
-                                            response.on_hover_text(job.content.summary());
+                                        let more = if let Some(containers) = &job.containers {
+                                            Some(containers.subject())
+                                        } else if job.content.is_prepared() {
+                                            Some(job.content.summary().to_string())
                                         } else if !paths.is_empty() {
-                                            response.on_hover_text(paths.join("\n"));
+                                            Some(paths.join("\n"))
+                                        } else {
+                                            None
+                                        };
+                                        // The narrow column leaves the kind
+                                        // to the icon, so the tooltip starts
+                                        // with the line the wide one shows.
+                                        let tip = match (backs_up_whole, more) {
+                                            (true, more) => more,
+                                            (false, Some(more)) => Some(format!("{whole}\n{more}")),
+                                            (false, None) => Some(whole),
+                                        };
+                                        if let Some(tip) = tip {
+                                            response.on_hover_text(tip);
                                         }
                                     });
                                 }

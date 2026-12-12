@@ -55,7 +55,7 @@ pub mod new_job {
 
     pub const CONTAINERS: &str = "Docker containers";
     pub const CONTAINERS_BODY: &str = "Whole containers or a Compose project: how each is made, \
-                                       its image and its volumes, restored together.";
+                                       its image and its volumes, in one snapshot.";
     pub fn containers_found(count: usize, running: usize) -> String {
         match count {
             0 => "No containers on this engine yet.".to_string(),
@@ -78,8 +78,8 @@ pub mod new_job {
     }
 
     pub const WSL: &str = "WSL distribution";
-    pub const WSL_BODY: &str = "A whole Linux distribution that restores as a working system, or \
-                                chosen folders inside one.";
+    pub const WSL_BODY: &str =
+        "A whole Linux distribution: everything in it, exported as one file.";
     pub fn wsl_found(count: usize, running: usize) -> String {
         match count {
             0 => "WSL is installed, with no distribution yet.".to_string(),
@@ -135,13 +135,31 @@ pub mod new_job {
         ("Where and when", "Destinations, schedule, how long to keep."),
     ];
 
-    /// For a kind whose list is a section of its own: where Continue goes.
-    pub fn opens(section: &str) -> String {
-        format!("Continue opens {section}, where what was found on this PC is listed.")
-    }
-    pub const SECTION_CONTAINERS: &str = "Containers";
-    pub const SECTION_VOLUMES: &str = "Containers › Volumes";
-    pub const SECTION_WSL: &str = "WSL › Distributions";
+    /// The same for the kinds that continue into a sheet. Nothing is made
+    /// until the sheet's last button.
+    pub const CONTAINERS_STEPS: [(&str, &str); 2] = [
+        (
+            "Choose and include",
+            "Which containers or projects, what is kept of each, and what happens to them during \
+             the copy. What a run would stop, and for how long, is shown before a job is made.",
+        ),
+        ("Where and when", "An encrypted destination and a schedule."),
+    ];
+    pub const VOLUMES_STEPS: [(&str, &str); 2] = [
+        (
+            "Choose the volumes",
+            "Tick the ones to copy. How much room a run needs is shown before a job is made.",
+        ),
+        ("Where and when", "An encrypted destination and a schedule."),
+    ];
+    pub const WSL_STEPS: [(&str, &str); 2] = [
+        (
+            "Choose the distribution",
+            "It is exported whole, which stops it. What a run would do, and for how long it would \
+             be stopped, is shown before a job is made.",
+        ),
+        ("Where and when", "An encrypted destination and a schedule."),
+    ];
 
     pub fn found_on(context: &str) -> String {
         format!("Found on {context}")
@@ -257,19 +275,6 @@ pub mod job {
     pub const CHIP_KEYS: &str = "SSH keys";
     pub const CHIP_CONTAINERS: &str = "Containers";
     pub const CHIP_WSL: &str = "WSL distribution";
-    /// Under what a containers job covers: which engine it is about.
-    pub fn on_engine(label: &str) -> String {
-        format!("On {label}.")
-    }
-    /// What a containers or WSL job covers cannot be changed in the window
-    /// yet, and the page says where it can be, by name.
-    pub fn covered_from_a_terminal(job: &str, plan: &str) -> String {
-        format!(
-            "What this job covers is changed from a terminal: superbackup job edit \"{job}\". \
-             To see what a run would stop, and for how long, before it stops anything: \
-             superbackup {plan} plan \"{job}\"."
-        )
-    }
 
     // -- the bar and the question --------------------------------------------
 
@@ -315,6 +320,7 @@ pub mod job {
         pub const PROJECT: &str = "the project";
         pub const TAGS: &str = "the tags";
         pub const FOLDERS: &str = "the folders";
+        pub const COVERS: &str = "what the job covers";
         pub const DESTINATIONS: &str = "the destinations";
         pub const ON_FAILURE: &str = "what happens when a destination fails";
         pub const SCHEDULE: &str = "the schedule";

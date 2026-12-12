@@ -175,6 +175,11 @@ impl State {
             SOURCES,
             w::FOLDERS,
         );
+        note(
+            draft.containers != original.containers || draft.wsl != original.wsl,
+            SOURCES,
+            w::COVERS,
+        );
         note(draft.destination_ids != original.destination_ids, DESTINATIONS, w::DESTINATIONS);
         note(
             draft.continue_on_destination_error != original.continue_on_destination_error,
@@ -219,7 +224,7 @@ impl State {
             JobContent::Containers => draft
                 .containers
                 .as_ref()
-                .map_or_else(|| words::CHIP_CONTAINERS.to_string(), |c| c.engine.label.clone()),
+                .map_or_else(|| words::CHIP_CONTAINERS.to_string(), |c| c.subject()),
             JobContent::Wsl => {
                 draft.wsl.as_ref().map_or_else(|| words::CHIP_WSL.to_string(), |w| w.distro.clone())
             }
@@ -1118,6 +1123,79 @@ impl App {
         }
     }
 
+    /// What a containers or WSL job covers, and what a run of it would do.
+    fn job_covers(&mut self, ui: &mut Ui, content: JobContent) {
+        use super::backup::{self, PlanView, Subject};
+        use crate::gui::copy_sections::backup as say;
+        let t = theme::tokens(ui.ctx());
+        let Some(draft) = self.screens.job_editor.draft.as_ref() else { return };
+        let mut again = false;
+        match content {
+            JobContent::Containers => {
+                let Some(mut source) = draft.containers.clone() else { return };
+                let lists = self.lists_for(&source);
+                let shown = self
+                    .engines
+                    .chosen(&self.sections.prefs.containers)
+                    .map(|e| e.name().to_string());
+                let engine = source.engine.display().to_string();
+                let line = match (&shown, lists.known) {
+                    (_, true) => say::editor_engine(&engine),
+                    (Some(shown), false)
+                        if !self
+                            .engines
+                            .chosen(&self.sections.prefs.containers)
+                            .is_some_and(|e| e.answers_at(&source.engine.endpoint)) =>
+                    {
+                        say::editor_engine_elsewhere(&engine, shown)
+                    }
+                    _ => say::editor_engine_off(&engine),
+                };
+                widgets::paragraph_at(ui, line, Type::Small, t.text_muted, 640.0);
+                ui.add_space(space::XL);
+                let subject = Subject::Containers(source.clone());
+                let view: PlanView<'_> = self.screens.backup.editor.view(Some(&subject));
+                let jobs = &self.data.jobs;
+                backup::columns(ui, |ui, column| match column {
+                    0 => {
+                        backup::edit_which(ui, &mut source, &lists, "editor");
+                        ui.add_space(space::XL);
+                        backup::edit_kept(ui, &mut source, &lists, jobs, "editor");
+                        if !source.extra_volumes.is_empty() || source.select.is_empty() {
+                            ui.add_space(space::XL);
+                            backup::edit_own_volumes(ui, &mut source, &lists, "editor");
+                        }
+                    }
+                    _ => {
+                        backup::edit_while(ui, &mut source);
+                        ui.add_space(space::XL);
+                        again |= backup::plan_panel(ui, view, false);
+                        ui.add_space(space::XL);
+                        backup::edit_stopping(ui, &mut source);
+                    }
+                });
+                if let Some(draft) = &mut self.screens.job_editor.draft {
+                    draft.containers = Some(source);
+                }
+            }
+            _ => {
+                let Some(mut source) = draft.wsl.clone() else { return };
+                let subject = Subject::Wsl(source.clone());
+                let view: PlanView<'_> = self.screens.backup.editor.view(Some(&subject));
+                backup::columns(ui, |ui, column| match column {
+                    0 => backup::edit_wsl(ui, &mut source),
+                    _ => again |= backup::plan_panel(ui, view, false),
+                });
+                if let Some(draft) = &mut self.screens.job_editor.draft {
+                    draft.wsl = Some(source);
+                }
+            }
+        }
+        if again {
+            self.screens.backup.editor.again();
+        }
+    }
+
     /// The presets inside Folders, for a job that has not been created: the
     /// old wizard's templates, less the one that became a kind of its own.
     fn job_presets(&mut self, ui: &mut Ui) {
@@ -1185,33 +1263,15 @@ impl App {
             return;
         };
         widgets::form_group(ui, copy::protected::CONTENTS_TITLE, None);
-        // A containers or WSL job is made and changed from the command line
-        // until the window has the page for it. Opened here it is shown for
-        // what it is, and where to change it, and everything else about it
-        // (where it goes, when, how long it is kept) is edited as for any job.
-        // What it covers is carried through a save untouched.
+        // A containers or WSL job: what it covers is edited here, with what a
+        // run of it would do beside it, as the background service works it
+        // out for exactly what is on screen (`screens::backup`). Nothing the
+        // page does not show is lost by a save: the source is edited in
+        // place, so what was set from a terminal stays as it was.
         if matches!(content, JobContent::Containers | JobContent::Wsl) {
-            let (name, detail) = self.screens.job_editor.draft.as_ref().map_or_else(
-                || (String::new(), None),
-                |d| {
-                    let detail = match content {
-                        JobContent::Containers => {
-                            d.containers.as_ref().map(|c| words::on_engine(&c.engine.label))
-                        }
-                        _ => d.wsl.as_ref().map(|w| format!("{}.", w.distro)),
-                    };
-                    (d.name.clone(), detail)
-                },
-            );
             widgets::paragraph_at(ui, content.summary(), Type::Small, t.text_secondary, 640.0);
-            if let Some(detail) = detail {
-                ui.add_space(space::M);
-                widgets::paragraph_at(ui, &detail, Type::Small, t.text_secondary, 640.0);
-            }
             ui.add_space(space::L);
-            let family = if content == JobContent::Wsl { "wsl" } else { "containers" };
-            let how = words::covered_from_a_terminal(&name, family);
-            widgets::paragraph_at(ui, &how, Type::Small, t.text_muted, 640.0);
+            self.job_covers(ui, content);
             return;
         }
         let (what, also) = match content {
@@ -1621,7 +1681,31 @@ impl App {
             .collect();
         let has_repo = ticked_kinds.iter().any(|k| k.is_repository());
         let has_mirror = ticked_kinds.iter().any(|k| !k.is_repository());
-        if has_repo && has_mirror {
+        // A containers or WSL backup is refused by a plain copy, before
+        // anything is stopped: say so here, where it is ticked.
+        let guarded = self.screens.job_editor.draft.as_ref().is_some_and(|d| {
+            matches!(
+                d.content,
+                superbackup_core::model::JobContent::Containers
+                    | superbackup_core::model::JobContent::Wsl
+            )
+        });
+        let plain = self
+            .data
+            .destinations
+            .iter()
+            .find(|d| ticked.contains(&d.id) && !d.kind.is_repository())
+            .map(|d| d.name.clone());
+        if let (true, Some(name)) = (guarded, &plain) {
+            ui.add_space(space::L);
+            widgets::banner(
+                ui,
+                widgets::BannerKind::Danger,
+                &crate::gui::copy_sections::backup::plain_ticked(name),
+                None,
+                |_| {},
+            );
+        } else if has_repo && has_mirror {
             ui.add_space(space::L);
             widgets::banner(
                 ui,

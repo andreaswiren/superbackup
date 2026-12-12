@@ -9,11 +9,13 @@
 //!
 //! # What the mockups draw that is not here
 //!
-//! `Back up…`, `Restore…` and the `Last backed up` column belong to backing
-//! containers up, which is another piece of work; a button for it here would
-//! do nothing. `Remove…`, `Remove unused…`, `Pull again`, `Down…` and `Up`
-//! are things the daemon does not do, and the window does not suggest it
-//! can. The Environment tab's `eye` is not drawn because there is nothing
+//! `Back up…` is here, on a row, on the selection bar, on a Compose
+//! project and on the container page: it opens the sheet of
+//! [`super::backup`]. `Restore…` is not, because nothing restores a
+//! container yet, and neither is the `Last backed up` column, because the
+//! daemon does not say when a container was last in a snapshot. `Remove…`,
+//! `Remove unused…`, `Pull again`, `Down…` and `Up` are things the daemon
+//! does not do, and the window does not suggest it can. The Environment tab's `eye` is not drawn because there is nothing
 //! behind it: the daemon sends the names of a container's variables and
 //! never a value.
 
@@ -78,6 +80,10 @@ enum Do {
     Dock,
     /// Show the containers of one project.
     Project(String),
+    /// Open the sheet that backs up these containers, by name.
+    BackUp(Vec<String>),
+    /// Open the sheet that backs up one whole project.
+    BackUpProject(String),
 }
 
 // ---------------------------------------------------------------------------
@@ -321,6 +327,7 @@ impl App {
         self.modal.is_none()
             && !self.terminal.captures_keyboard()
             && self.screens.containers.confirm.is_none()
+            && !self.backup_sheet_open()
     }
 
     pub(crate) fn open_container(&mut self, id: &str, tab: usize) {
@@ -374,6 +381,8 @@ impl App {
                     self.screens.containers.ungrouped = false;
                     self.go(Route::Containers(ContainersPage::Containers));
                 }
+                Do::BackUp(names) => self.back_up_containers(names),
+                Do::BackUpProject(name) => self.back_up_project(&name),
             }
         }
     }
@@ -527,8 +536,17 @@ impl App {
                 let down: Vec<String> =
                     ticked.iter().filter(|c| !is_running(&c.state)).map(|c| c.id.clone()).collect();
                 let summary = words::docker::selection(up.len(), ticked.len());
+                let names: Vec<String> = ticked.iter().map(|c| c.name.clone()).collect();
                 let todo = &mut todo;
                 list::selection_bar(ui, &mut state, &lines, &summary, |ui| {
+                    if Button::secondary(&words::backup::back_up_count(names.len()))
+                        .compact()
+                        .icon(Icon::Archive)
+                        .show(ui)
+                        .clicked()
+                    {
+                        todo.push(Do::BackUp(names.clone()));
+                    }
                     if Button::secondary(words::docker::START)
                         .compact()
                         .icon(Icon::Play)
@@ -593,7 +611,7 @@ impl App {
                 if ungrouped {
                     columns.push(Column::fixed(COMPOSE, words::docker::COMPOSE, 110.0, 2));
                 }
-                columns.push(Column::fixed(ACTIONS, words::docker::ACTIONS, 122.0, 1));
+                columns.push(Column::fixed(ACTIONS, words::docker::ACTIONS, 152.0, 1));
                 let dim = engines.slow(Instant::now());
                 let table = Table {
                     id: "containers",
@@ -726,6 +744,16 @@ impl App {
                             {
                                 todo_cells.push(Do::Terminal(c.id.clone()));
                             }
+                            if list::row_button(
+                                ui,
+                                Icon::Archive,
+                                words::backup::BACK_UP_KEY,
+                                ButtonState::Ready,
+                            )
+                            .clicked()
+                            {
+                                todo_cells.push(Do::BackUp(vec![c.name.clone()]));
+                            }
                         }
                         _ => {}
                     }
@@ -746,6 +774,20 @@ impl App {
                             RowKey::Logs => todo.push(Do::Logs(id)),
                             RowKey::Terminal if up && engines.docker_cli => {
                                 todo.push(Do::Terminal(id))
+                            }
+                            // The ticked rows, or with none ticked the one
+                            // the keyboard is on.
+                            RowKey::Backup => {
+                                let ticked: Vec<String> = all
+                                    .iter()
+                                    .filter(|c| state.is_ticked(&c.id))
+                                    .map(|c| c.name.clone())
+                                    .collect();
+                                todo.push(Do::BackUp(if ticked.is_empty() {
+                                    vec![c.name.clone()]
+                                } else {
+                                    ticked
+                                }));
                             }
                             _ => {}
                         }
@@ -888,7 +930,7 @@ impl App {
                     Column::flex(FOLDER, words::docker::FOLDER, 1.8, 160.0, 2),
                     Column::fixed(SERVICES, words::docker::SERVICES, 136.0, 1),
                     Column::fixed(VOLUMES, words::docker::VOLUMES, 92.0, 3),
-                    Column::fixed(ACTIONS, words::docker::ACTIONS, 60.0, 1),
+                    Column::fixed(ACTIONS, words::docker::ACTIONS, 64.0, 1),
                 ];
                 let table = Table {
                     id: "compose",
@@ -960,6 +1002,16 @@ impl App {
                             );
                             if open.clicked() {
                                 todo_cells.push(Do::Project(p.name.clone()));
+                            }
+                            if list::row_button(
+                                ui,
+                                Icon::Archive,
+                                words::backup::BACK_UP_PROJECT,
+                                ButtonState::Ready,
+                            )
+                            .clicked()
+                            {
+                                todo_cells.push(Do::BackUpProject(p.name.clone()));
                             }
                         }
                         _ => {}
@@ -1652,6 +1704,9 @@ impl App {
         let up = is_running(&row.state);
         let busy = self.engines.busy.get(id).copied();
         // Right to left: the first drawn is the rightmost.
+        if Button::primary(words::backup::BACK_UP).icon(Icon::Archive).show(ui).clicked() {
+            self.back_up_containers(vec![row.name.clone()]);
+        }
         let shell_blocked = if !up {
             Some(words::docker::START_FOR_TERMINAL)
         } else if !self.engines.docker_cli {

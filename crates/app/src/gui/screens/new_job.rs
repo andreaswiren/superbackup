@@ -33,7 +33,7 @@ use crate::gui::copy;
 use crate::gui::copy_choosers::new_job as words;
 use crate::gui::data::Data;
 use crate::gui::icons::Icon;
-use crate::gui::nav::{ContainersPage, Group, Route, SettingsAnchor, WslPage};
+use crate::gui::nav::{Group, Route, SettingsAnchor};
 use crate::gui::sections::{self, EngineState};
 use crate::gui::theme::{self, space, Type};
 use crate::gui::validation;
@@ -316,42 +316,32 @@ impl Kind {
 pub enum Continues {
     /// Into the job editor, over a new job filled in from this template.
     Editor(Template),
-    /// To the section that lists what was found of this kind. That section
-    /// is where its table — the picker of §11.1 — is, and today it is where
-    /// the state of the engine is said in full (§13).
-    Section(Route),
+    /// Into the sheet that makes a job of this kind: the picker of §11.1,
+    /// what a run would do, and where and when (`screens::backup`).
+    Sheet(super::backup::Kind),
     /// Nowhere yet: the card is not offered, whatever was found.
     NotYet,
 }
 
-/// **The one switch for the Containers and WSL kinds.**
+/// **The one switch for where each kind leads.**
 ///
-/// Backing up containers, volumes and distributions is not built: there is
-/// no source type for them in the model, and no picker. So choosing one of
-/// those cards must not open a form that pretends otherwise. What it does
-/// instead is decided here and nowhere else:
+/// The two folder kinds continue into the job editor. Containers, volumes
+/// and a distribution continue into the sheet that makes a job of them
+/// (`screens::backup`): the picker, what a run would stop and for how long
+/// as the background service works it out, and where and when. The sheet is
+/// opened over this page, so `Cancel` there comes back here, and nothing
+/// exists until its last button.
 ///
-/// * `Continues::Section(..)` — as shipped. The card is offered when the
-///   rule of §2.5 says the kind exists on this PC, and `Continue` opens the
-///   section that lists what was found. Nothing is promised that is not
-///   there; the page says where `Continue` goes before it is pressed.
-/// * `Continues::NotYet` — the card is not drawn at all, as though nothing
-///   of the kind had been found. Change a line to this if `App::found` is
-///   wired to the daemon before the pickers exist and the section screens
-///   turn out to be the wrong place to land.
-/// * `Continues::Editor(..)` — when the source type exists, point the kind
-///   at the editor (with a template of its own) and the rest of this page
-///   needs no change.
-///
-/// In the application as it is today `App::found` is empty, so neither group
-/// is drawn and this function is reached only for the two folder kinds.
+/// `Continues::NotYet` draws no card at all, as though nothing of the kind
+/// had been found: the line to change if a kind's sheet has to be taken
+/// away again.
 pub fn continues_to(kind: Kind) -> Continues {
     match kind {
         Kind::Folders => Continues::Editor(Template::Blank),
         Kind::DevWorkspace => Continues::Editor(Template::Development),
-        Kind::DockerContainers => Continues::Section(Route::Containers(ContainersPage::Containers)),
-        Kind::DockerVolumes => Continues::Section(Route::Containers(ContainersPage::Volumes)),
-        Kind::WslDistribution => Continues::Section(Route::Wsl(WslPage::Distributions)),
+        Kind::DockerContainers => Continues::Sheet(super::backup::Kind::Containers),
+        Kind::DockerVolumes => Continues::Sheet(super::backup::Kind::Volumes),
+        Kind::WslDistribution => Continues::Sheet(super::backup::Kind::Wsl),
     }
 }
 
@@ -522,7 +512,11 @@ impl App {
                 };
                 self.begin_job_draft(template, sources);
             }
-            Continues::Section(route) => self.go(route),
+            Continues::Sheet(super::backup::Kind::Containers) => {
+                self.back_up_containers(Vec::new())
+            }
+            Continues::Sheet(super::backup::Kind::Volumes) => self.back_up_volumes(Vec::new()),
+            Continues::Sheet(super::backup::Kind::Wsl) => self.back_up_distribution(None),
             Continues::NotYet => {}
         }
     }
@@ -806,20 +800,20 @@ impl App {
                         numbered_step(ui, index + 1, title, body);
                     }
                 }
-                Continues::Section(route) => {
-                    let section = match route {
-                        Route::Containers(ContainersPage::Volumes) => words::SECTION_VOLUMES,
-                        Route::Containers(_) => words::SECTION_CONTAINERS,
-                        _ => words::SECTION_WSL,
+                Continues::Sheet(sheet) => {
+                    widgets::text(ui, words::AFTER, Type::Small, t.text_secondary);
+                    ui.add_space(space::M);
+                    let steps = match sheet {
+                        super::backup::Kind::Containers => words::CONTAINERS_STEPS,
+                        super::backup::Kind::Volumes => words::VOLUMES_STEPS,
+                        super::backup::Kind::Wsl => words::WSL_STEPS,
                     };
-                    let width = ui.available_width();
-                    widgets::paragraph_at(
-                        ui,
-                        words::opens(section),
-                        Type::Small,
-                        t.text_secondary,
-                        width,
-                    );
+                    for (index, (title, body)) in steps.iter().enumerate() {
+                        if index > 0 {
+                            ui.add_space(space::M);
+                        }
+                        numbered_step(ui, index + 1, title, body);
+                    }
                 }
                 Continues::NotYet => {}
             }
@@ -1011,17 +1005,15 @@ mod tests {
         assert_eq!(continues_to(Kind::DevWorkspace), Continues::Editor(Template::Development));
     }
 
-    /// A kind that is not a folder must never claim the job editor until a
-    /// source type exists for it: that would be a form that saves a job which
-    /// backs up nothing of what the card promised.
+    /// A kind that is not a folder never opens the folder editor on a new
+    /// job: that would be a form that saves a job which backs up nothing of
+    /// what the card promised. Each has a sheet of its own.
     #[test]
-    fn no_container_or_wsl_kind_opens_the_job_editor() {
-        for kind in [Kind::DockerContainers, Kind::DockerVolumes, Kind::WslDistribution] {
-            assert!(
-                !matches!(continues_to(kind), Continues::Editor(_)),
-                "{kind:?} opens the editor, and there is no source type behind it"
-            );
-        }
+    fn the_container_and_wsl_kinds_continue_into_their_sheets() {
+        use crate::gui::screens::backup::Kind as Sheet;
+        assert_eq!(continues_to(Kind::DockerContainers), Continues::Sheet(Sheet::Containers));
+        assert_eq!(continues_to(Kind::DockerVolumes), Continues::Sheet(Sheet::Volumes));
+        assert_eq!(continues_to(Kind::WslDistribution), Continues::Sheet(Sheet::Wsl));
     }
 
     #[test]

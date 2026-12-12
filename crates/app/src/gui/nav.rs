@@ -43,20 +43,10 @@ impl ContainersPage {
         ContainersPage::Snapshots,
     ];
 
-    /// The pages that have a row in the sidebar.
-    ///
-    /// Snapshots is not one of them. A snapshot of a container is made by
-    /// backing a container up, and that is not built: a row that could only
-    /// ever say "nothing here" is a dead end with a count of zero beside it.
-    /// The page still exists, says so, and is reached by its name; the row
-    /// comes back with the backups that fill it.
-    pub const LISTED: [ContainersPage; 5] = [
-        ContainersPage::Containers,
-        ContainersPage::Compose,
-        ContainersPage::Images,
-        ContainersPage::Volumes,
-        ContainersPage::Networks,
-    ];
+    /// The pages that have a row in the sidebar: all of them. Snapshots was
+    /// left out while nothing could make a snapshot of a container; a job
+    /// can now, and the page lists what such jobs have made.
+    pub const LISTED: [ContainersPage; 6] = ContainersPage::ALL;
 
     pub fn title(self) -> &'static str {
         match self {
@@ -94,7 +84,7 @@ impl WslPage {
 
     /// The pages that have a row in the sidebar: see
     /// [`ContainersPage::LISTED`].
-    pub const LISTED: [WslPage; 1] = [WslPage::Distributions];
+    pub const LISTED: [WslPage; 2] = WslPage::ALL;
 
     pub fn title(self) -> &'static str {
         match self {
@@ -580,11 +570,10 @@ impl Route {
             | Route::NewProvider => Section::Destinations,
             // A page with no row of its own lights the row it belongs
             // under: there is always exactly one row lit.
-            Route::Containers(ContainersPage::Snapshots) | Route::Container(_) => {
-                Section::Containers(ContainersPage::Containers)
-            }
+            Route::Container(_) => Section::Containers(ContainersPage::Containers),
             Route::Containers(page) => Section::Containers(*page),
-            Route::Wsl(_) | Route::Distribution(_) => Section::Wsl(WslPage::Distributions),
+            Route::Wsl(page) => Section::Wsl(*page),
+            Route::Distribution(_) => Section::Wsl(WslPage::Distributions),
             Route::Git => Section::Git,
             Route::Credentials => Section::Credentials,
             Route::Restore => Section::Restore,
@@ -758,20 +747,18 @@ mod tests {
     #[test]
     fn the_sidebar_is_fourteen_rows_in_the_documented_order() {
         let all = Section::all();
-        assert_eq!(all.len(), 14, "twelve grouped rows, Dashboard and Settings");
+        assert_eq!(all.len(), 16, "fourteen grouped rows, Dashboard and Settings");
         assert_eq!(all[0], Section::Dashboard);
         assert_eq!(
             all[1..5],
             [Section::Jobs, Section::Destinations, Section::Restore, Section::Activity]
         );
         assert_eq!(all[5], Section::Containers(ContainersPage::Containers));
-        assert_eq!(all[10], Section::Wsl(WslPage::Distributions));
-        assert_eq!(all[11..13], [Section::Git, Section::Credentials]);
-        assert_eq!(all[13], Section::Settings);
-        // The two Snapshots pages exist and have no row: nothing can make a
-        // snapshot of a container or a distribution yet.
-        assert!(!all.contains(&Section::Containers(ContainersPage::Snapshots)));
-        assert!(!all.contains(&Section::Wsl(WslPage::Snapshots)));
+        assert_eq!(all[10], Section::Containers(ContainersPage::Snapshots));
+        assert_eq!(all[11], Section::Wsl(WslPage::Distributions));
+        assert_eq!(all[12], Section::Wsl(WslPage::Snapshots));
+        assert_eq!(all[13..15], [Section::Git, Section::Credentials]);
+        assert_eq!(all[15], Section::Settings);
         for section in &all {
             match section.group() {
                 Some(group) => assert!(group.sections().contains(section), "{section:?}"),

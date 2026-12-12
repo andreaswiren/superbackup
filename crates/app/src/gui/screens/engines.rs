@@ -211,6 +211,37 @@ impl App {
 
     /// Which of the screens that show an engine are in front.
     pub(crate) fn engines_visible(&self) -> Visible {
+        let mut visible = self.engines_route_visible();
+        // A sheet that chooses containers, volumes or a distribution shows
+        // an engine whatever page it was opened over; and so does the job
+        // editor, for a job that covers them.
+        use super::backup::Kind;
+        let sheet = self.screens.backup.sheet.as_ref().map(|sheet| sheet.kind);
+        let editing = match self.nav.current() {
+            Route::JobEditor(_) => {
+                self.screens.job_editor.draft.as_ref().map(|draft| draft.content)
+            }
+            _ => None,
+        };
+        use superbackup_core::model::JobContent;
+        if matches!(sheet, Some(Kind::Containers | Kind::Volumes))
+            || editing == Some(JobContent::Containers)
+        {
+            visible.docker = true;
+            visible.list.get_or_insert(if sheet == Some(Kind::Volumes) {
+                EngineListKind::Volumes
+            } else {
+                EngineListKind::Containers
+            });
+        }
+        if sheet == Some(Kind::Wsl) || editing == Some(JobContent::Wsl) {
+            visible.wsl = true;
+        }
+        visible
+    }
+
+    /// What the page in front shows of an engine.
+    fn engines_route_visible(&self) -> Visible {
         match self.nav.current() {
             Route::Containers(page) => {
                 let list = match page {
@@ -220,7 +251,7 @@ impl App {
                     ContainersPage::Images => Some(EngineListKind::Images),
                     ContainersPage::Volumes => Some(EngineListKind::Volumes),
                     ContainersPage::Networks => Some(EngineListKind::Networks),
-                    // A page that only says there is nothing shows no engine.
+                    // Snapshots are read from the destinations, not the engine.
                     ContainersPage::Snapshots => None,
                 };
                 Visible { docker: list.is_some(), list, ..Visible::default() }
@@ -291,6 +322,12 @@ impl App {
                 }
                 if gone && matches!(self.nav.current(), Route::Container(open) if open == id) {
                     self.go(Route::Containers(ContainersPage::Containers));
+                }
+                if done.state == "running" {
+                    // The daemon's own event for this carries no name, so
+                    // the banner about a container a backup left stopped
+                    // is answered here, by the answer to the start.
+                    self.backup_started_by_hand(name);
                 }
                 self.engines.acted();
                 true
@@ -624,17 +661,9 @@ impl App {
 
     pub(crate) fn show_containers(&mut self, ui: &mut Ui, page: ContainersPage) {
         if page == ContainersPage::Snapshots {
-            // Not offered, and not hidden behind an empty table either: the
-            // page says why there is nothing, and how to get back.
-            let n = Notice::new(
-                Icon::GalleryVerticalEnd,
-                words::docker::SNAPSHOTS_TITLE,
-                words::docker::SNAPSHOTS_BODY,
-            )
-            .actions(&[words::docker::SNAPSHOTS_BACK]);
-            if notice(ui, &n).is_some() {
-                self.go(Route::Containers(ContainersPage::Containers));
-            }
+            // What the jobs have made is in the destinations, not on the
+            // engine: the page is the same whether Docker answers or not.
+            self.show_backup_snapshots(ui, false);
             return;
         }
         if self.docker_notice(ui) {
@@ -652,15 +681,7 @@ impl App {
 
     pub(crate) fn show_wsl(&mut self, ui: &mut Ui, page: WslPage) {
         if page == WslPage::Snapshots {
-            let n = Notice::new(
-                Icon::GalleryVerticalEnd,
-                words::wsl::SNAPSHOTS_TITLE,
-                words::wsl::SNAPSHOTS_BODY,
-            )
-            .actions(&[words::wsl::SNAPSHOTS_BACK]);
-            if notice(ui, &n).is_some() {
-                self.go(Route::Wsl(WslPage::Distributions));
-            }
+            self.show_backup_snapshots(ui, true);
             return;
         }
         if self.wsl_notice(ui) {

@@ -2032,8 +2032,9 @@ superseded: `job.tab.*` by the six section names below (`Folders` became
 `choosers.job.delete`; `template.*` titles, as cards, by the two Files cards
 and the four `choosers.job.preset_*` choices; and `dest.name.placeholder` by
 the five `choosers.new_destination.name_*` suggestions. Nothing here says
-that a thing is unfinished: a kind that cannot be made into a job yet says
-where `Continue` goes instead.
+that a thing is unfinished. The container, volume and WSL cards say what
+`Continue` opens: the sheet of "Backing up containers and distributions"
+below.
 
 Keys in the sections above whose string is no longer drawn anywhere have no
 constant in `copy.rs` any more: `job.tab.*`, `job.dest.title`,
@@ -2064,13 +2065,13 @@ choosers.new_job.dev_found             = "Found {path}."
 choosers.new_job.dev_found_in_job      = "Found {path} — already in the job {job}."
 choosers.new_job.dev_not_found         = "No source folder found. You pick it next."
 choosers.new_job.containers            = "Docker containers"
-choosers.new_job.containers_body       = "Whole containers or a Compose project: how each is made, its image and its volumes, restored together."
+choosers.new_job.containers_body       = "Whole containers or a Compose project: how each is made, its image and its volumes, in one snapshot."
 choosers.new_job.containers_found      = "No containers on this engine yet." | "1 container found · {running} running." | "{n} containers found · {running} running."
 choosers.new_job.volumes               = "Docker volumes"
 choosers.new_job.volumes_body          = "Only the data in named volumes, without the containers that use them."
 choosers.new_job.volumes_found         = "No named volumes on this engine yet." | "1 volume found." | "{n} volumes found."
 choosers.new_job.wsl                   = "WSL distribution"
-choosers.new_job.wsl_body              = "A whole Linux distribution that restores as a working system, or chosen folders inside one."
+choosers.new_job.wsl_body              = "A whole Linux distribution: everything in it, exported as one file."
 choosers.new_job.wsl_found             = "WSL is installed, with no distribution yet." | "1 distribution found · {running} running." | "{n} distributions found · {running} running."
 choosers.new_job.engine_off            = "{engine} is not running — start it to choose from it."
 choosers.new_job.engine_denied         = "{engine} is running, and this account may not talk to it."
@@ -2088,10 +2089,9 @@ choosers.new_job.not_listed_d          = "."
 choosers.new_job.after                 = "What happens after Continue:"
 choosers.new_job.folders_steps         = "Choose the folders" | "Pick them yourself, or start from Documents and Desktop, your whole user folder, or superbackup's own vault." | "What to leave out" | "Presets for caches and build output, and patterns of your own." | "Where and when" | "Destinations, schedule, how long to keep."
 choosers.new_job.dev_steps             = "Check the folder" | "The one found here is filled in. Change it or add others." | "What to leave out" | "The developer presets are already ticked. Untick any you want kept." | "Where and when" | "Destinations, schedule, how long to keep."
-choosers.new_job.opens                 = "Continue opens {section}, where what was found on this PC is listed."
-choosers.new_job.section_containers    = "Containers"
-choosers.new_job.section_volumes       = "Containers › Volumes"
-choosers.new_job.section_wsl           = "WSL › Distributions"
+choosers.new_job.containers_steps      = "Choose and include" | "Which containers or projects, what is kept of each, and what happens to them during the copy. What a run would stop, and for how long, is shown before a job is made." | "Where and when" | "An encrypted destination and a schedule."
+choosers.new_job.volumes_steps         = "Choose the volumes" | "Tick the ones to copy. How much room a run needs is shown before a job is made." | "Where and when" | "An encrypted destination and a schedule."
+choosers.new_job.wsl_steps             = "Choose the distribution" | "It is exported whole, which stops it. What a run would do, and for how long it would be stopped, is shown before a job is made." | "Where and when" | "An encrypted destination and a schedule."
 choosers.new_job.found_on              = "Found on {context}"
 choosers.new_job.found_wsl             = "Found in WSL"
 choosers.new_job.found_here            = "Found on this PC"
@@ -2140,6 +2140,8 @@ choosers.job.chip_folders              = "Folders"
 choosers.job.chip_dev                  = "Dev workspace"
 choosers.job.chip_vault                = "Superbackup's vault"
 choosers.job.chip_keys                 = "SSH keys"
+choosers.job.chip_containers           = "Containers"
+choosers.job.chip_wsl                  = "WSL distribution"
 choosers.job.discard                   = "Discard"
 choosers.job.save                      = "Save changes"
 choosers.job.save_hint                 = "Ctrl+S"
@@ -2164,6 +2166,7 @@ choosers.job.changed.description       = "the description"
 choosers.job.changed.project           = "the project"
 choosers.job.changed.tags              = "the tags"
 choosers.job.changed.folders           = "the folders"
+choosers.job.changed.covers            = "what the job covers"
 choosers.job.changed.destinations      = "the destinations"
 choosers.job.changed.on_failure        = "what happens when a destination fails"
 choosers.job.changed.schedule          = "the schedule"
@@ -2266,9 +2269,10 @@ service. `sections.list.*` is the list every screen shares;
 `sections.docker.*` and `sections.wsl.*` are the screens. A line with
 several variants lists each, separated by `|`.
 
-Nothing here offers to back up, restore, remove, prune, pull or pause:
-the background service does none of them from the window yet, and a
-string for a button that is not drawn would be a promise.
+Nothing here offers to restore, remove, prune, pull or pause: the
+background service does none of them from the window, and a string for a
+button that is not drawn would be a promise. Backing up is the section
+after this one.
 
 #### Sidebar, engine card and status strip: additions
 
@@ -2450,8 +2454,6 @@ sections.docker.service_settings       = "Machine service settings"
 sections.docker.other_engines          = "The other engines on this PC:"
 sections.docker.off_no_start           = "superbackup cannot start an engine for you"
 sections.docker.reading_engine         = "Reading the engine…"
-sections.docker.snapshots_title        = "No snapshots of containers"
-sections.docker.snapshots_body         = "A snapshot is made when a job backs a container up, and this version cannot do that yet. None have been hidden: there are none."
 sections.docker.running_on             = "{running} running · context {context}"
 sections.docker.on_context             = "context {context}"
 sections.docker.count                  = "1 {one}" | "{n} {many}"
@@ -2537,12 +2539,252 @@ sections.wsl.page_gone_title           = "This distribution is no longer registe
 sections.wsl.page_gone_body            = "It was unregistered, or renamed, outside superbackup."
 sections.wsl.back_to_list              = "Back to Distributions"
 sections.wsl.page_note                 = "Starting and stopping a distribution is WSL's to do: opening a terminal starts it, and wsl --terminate in any terminal stops it."
-sections.wsl.snapshots_title           = "No snapshots of distributions"
-sections.wsl.snapshots_body            = "A snapshot is made when a job backs a distribution up, and this version cannot do that yet. None have been hidden: there are none."
 sections.wsl.version_line              = "WSL {v} · kernel {k}" | "WSL {v}" | "kernel {k}"
 sections.wsl.wsl_n                     = "WSL {version}"
 sections.wsl.managed_count             = "1 managed by another app" | "{n} managed by other apps"
 sections.wsl.managed_row               = "Managed by {by} — its containers are listed under Containers"
 sections.wsl.terminal_failed           = "Could not open a terminal in {name}"
 sections.wsl.uid                       = "uid {uid}"
+```
+
+### Backing up containers and distributions
+
+The strings of the sheet that makes a containers or WSL job, of the job
+editor's Sources for those jobs, of the Jobs list's `Backs up` column, of a
+run of one, and of the two Snapshots pages. They live in `mod backup` of
+`crates/app/src/gui/copy_sections.rs`; keys are `sections.backup.<name>`.
+
+Three rules shaped them. What a run would do is the background service's
+answer, so its sentences (a warning, a refusal, what a scheduled WSL run
+does) are drawn as it wrote them and have no key here. Nothing promises a
+restore: the one thing said is that each snapshot carries a `RESTORE.txt`.
+And the names of how a container is held still (`Stop the container —
+safest`, `Pause the container`, `Copy while it runs — may be inconsistent`)
+are the ones Settings › Containers & WSL already uses, so that one choice
+has one name.
+
+#### The ways in
+
+```
+sections.backup.back_up                = "Back up…"
+sections.backup.back_up_key            = "Back up…  (B)"
+sections.backup.back_up_count          = "Back up {n}…"
+sections.backup.back_up_project        = "Back up this project…"
+sections.backup.name_unusable          = "Its name is not one superbackup will put on a command line, so it cannot be backed up from here"
+```
+
+#### The containers sheet (S7)
+
+```
+sections.backup.title_containers       = "Back up containers" | "Back up 1 container" | "Back up {n} containers"
+sections.backup.title_volumes          = "Back up volumes" | "Back up 1 volume" | "Back up {n} volumes"
+sections.backup.title_project          = "Back up the project {project}"
+sections.backup.on_engine              = "On {engine}. The result is an ordinary job, and nothing runs until it is created."
+sections.backup.steps                  = "What to include" | "Where and when"
+sections.backup.which                  = "Which containers"
+sections.backup.which_note             = "Tick a project to take every service in it, now and later. Tick containers to take exactly those: new ones are never added on their own."
+sections.backup.every                  = "Every container on this engine"
+sections.backup.every_note             = "now and later"
+sections.backup.project_note           = "Compose project · all of it"
+sections.backup.in_project             = "with its project"
+sections.backup.in_every               = "with every container"
+sections.backup.not_here               = "not on this engine now"
+sections.backup.project_short          = "Compose project"
+sections.backup.service_note           = "Compose service"
+sections.backup.engine_off             = "The engine is not answering, so what is on it cannot be listed. What is chosen is shown as it stands."
+sections.backup.database               = "database"
+sections.backup.no_containers          = "This engine has no containers."
+sections.backup.no_volumes             = "This engine has no volumes."
+sections.backup.kept                   = "What is kept"
+sections.backup.config                 = "Configuration"
+sections.backup.config_body            = "How each container is made: its image, ports, environment, mounts and labels. Always kept."
+sections.backup.images                 = "Images"
+sections.backup.volumes                = "Named volumes"
+sections.backup.volumes_body           = "The data. Untick it to keep only how each container is made, without what it has stored."
+sections.backup.at                     = "at {path}"
+sections.backup.no_named_volumes       = "The containers chosen use no named volume."
+sections.backup.host_folders           = "Folders on this PC"
+sections.backup.host_folders_body      = "Never part of a container backup. A folder job backs them up."
+sections.backup.in_job                 = "in the job {job}"
+sections.backup.compose_files          = "Compose files"
+sections.backup.compose_files_body     = "A project's compose files, when they are on this PC."
+sections.backup.own_volumes            = "Volumes on their own"
+sections.backup.own_volumes_body       = "Only the data in the volumes ticked here. A running container that uses one is not stopped for it; what a run would do says how each copy is taken."
+sections.backup.used_by                = "used by {names}"
+sections.backup.not_used               = "not in use"
+sections.backup.overrides_kept         = "This job has settings of their own for 1 container, made from a terminal. They are kept as they are." | "This job has settings of their own for {n} containers, made from a terminal. They are kept as they are."
+sections.backup.while                  = "While a container's volumes are copied"
+sections.backup.stop_body              = "It is stopped, its volumes are copied, and it is started again."
+sections.backup.pause_body             = "Frozen while its volumes are copied. What it had not yet written to disk is not in the copy."
+sections.backup.live_body              = "Nothing is interrupted. A file that changes during the copy can come out half written."
+sections.backup.left_alone             = "A container that writes to none of the volumes being copied is left as it is, whichever is chosen."
+sections.backup.whole_project          = "This job interrupts a whole Compose project at once, so its services are captured at the same moment. That was set from a terminal and is kept."
+sections.backup.timeout_unit           = "seconds"
+sections.backup.started_again          = "Whatever a run stops or pauses, it starts again as soon as the files are copied."
+```
+
+#### What a run would do: the plan
+
+```
+sections.backup.plan                   = "What a run would do"
+sections.backup.plan_asking            = "Asking the background service…"
+sections.backup.plan_nothing           = "Choose something and the background service says what a run of it would stop, and for how long."
+sections.backup.plan_failed            = "The background service could not work this out: {reason}"
+sections.backup.plan_failed_note       = "The job can still be created. A run looks again before it stops anything."
+sections.backup.plan_again             = "Ask again"
+sections.backup.refused                = "A run started now would stop before touching anything"
+sections.backup.nothing_interrupted    = "Nothing is stopped or paused."
+sections.backup.action_stop            = "stopped"
+sections.backup.action_pause           = "paused"
+sections.backup.action_none            = "left as it is"
+sections.backup.up_to                  = "given up to {time} to exit"
+sections.backup.down_none              = "Nothing is down at any point."
+sections.backup.down_about             = "Down for about {time}"
+sections.backup.down_between           = "Down for between {low} and {high}"
+sections.backup.down_note              = "While the volumes are copied to this PC's disk. The upload comes afterwards, with everything running again."
+sections.backup.at_least               = "At least: the engine did not say how large 1 part is." | "At least: the engine did not say how large {n} parts are."
+sections.backup.staging                = "Needs {need} of room in {dir}"
+sections.backup.staging_free           = "{free} is free there"
+sections.backup.first_run              = "A first run adds at most {bytes} to a destination. Later runs add what changed."
+sections.backup.plan_containers        = "Containers"
+sections.backup.plan_volumes           = "Volumes copied"
+sections.backup.plan_images            = "Images"
+sections.backup.copied_stopped         = "copied while stopped"
+sections.backup.copied_paused          = "copied while paused"
+sections.backup.copied_live            = "copied while in use"
+sections.backup.copied_unknown         = "how it is copied was not said"
+sections.backup.image_full             = "full copy"
+sections.backup.image_reference        = "reference only"
+sections.backup.size_unknown           = "size not reported"
+```
+
+#### Where and when
+
+```
+sections.backup.name                   = "Job name"
+sections.backup.name_every             = "Every container"
+sections.backup.name_wsl               = "{distro} (WSL)"
+sections.backup.name_service           = "{project} {service}"
+sections.backup.name_containers        = "1 container" | "{n} containers"
+sections.backup.name_volumes           = "1 volume" | "{n} volumes"
+sections.backup.send_to                = "Send it to"
+sections.backup.plain_refused          = "A plain copy is not encrypted, so it cannot hold this backup"
+sections.backup.plain_ticked           = "{name} is a plain copy, and nothing written to it is encrypted. A run of this job stops before touching anything while it is ticked."
+sections.backup.destination_off        = "This destination is turned off"
+sections.backup.destination_gone       = "A destination that was chosen no longer exists"
+sections.backup.no_destinations        = "There is no destination yet. Make one under Destinations, then come back."
+sections.backup.no_repository          = "None of the destinations is encrypted, and this backup needs one that is. Make one under Destinations, then come back."
+sections.backup.schedule               = "Schedule"
+sections.backup.schedule_note          = "The job's editor has every other schedule."
+sections.backup.keep                   = "Kept for as long as each destination keeps its snapshots. The job's editor can give this job a rule of its own."
+sections.backup.encrypted              = "Encrypted on this PC before it is sent. Later runs upload only what changed."
+sections.backup.restore_txt            = "Each snapshot carries a RESTORE.txt with the commands that put it back by hand."
+sections.backup.cancel                 = "Cancel"
+sections.backup.back                   = "Back"
+sections.backup.continue               = "Continue — where and when"
+sections.backup.create                 = "Create job"
+sections.backup.create_and_run         = "Create and back up now"
+sections.backup.unlock_to_run          = "Unlock the vault to run it"
+sections.backup.service_gone           = "The background service is not answering, so the job cannot be made"
+sections.backup.nothing_chosen         = "Nothing is chosen yet"
+sections.backup.waiting_for_plan       = "Waiting to hear what a run would do"
+sections.backup.refused_short          = "A run of this would stop at once: the reason is on the sheet"
+sections.backup.no_destination_chosen  = "Choose where it goes"
+sections.backup.creating               = "Creating the job…"
+sections.backup.create_failed          = "The job was not created: {reason}"
+```
+
+#### The WSL sheet (S11)
+
+```
+sections.backup.title_wsl              = "Back up a distribution" | "Back up {name}"
+sections.backup.wsl_line               = "WSL {v} distribution · {disk} on disk · {state}" | "WSL distribution · {state}"
+sections.backup.wsl_result             = "The result is an ordinary job, and nothing runs until it is created."
+sections.backup.distribution           = "Distribution"
+sections.backup.no_distributions       = "There is no distribution of your own to back up."
+sections.backup.what_wsl               = "What to back up"
+sections.backup.whole                  = "The whole distribution"
+sections.backup.whole_body             = "Everything in it, as one export. Later runs upload only the parts that changed."
+sections.backup.must_stop              = "{name} has to be stopped while it is exported."
+sections.backup.must_stop_body         = "Everything running in it ends: terminals, servers and editor sessions."
+sections.backup.in_use                 = "If it is in use when a scheduled backup starts"
+sections.backup.wait                   = "Wait for it this long"
+sections.backup.wait_unit              = "minutes"
+sections.backup.by_hand_note           = "A run you start yourself does not wait: it exports."
+sections.backup.state_now              = "It is {state} now."
+sections.backup.wsl_down_about         = "The export takes about {time}"
+sections.backup.wsl_down_between       = "The export takes between {low} and {high}"
+sections.backup.wsl_down_note          = "The distribution cannot be used for that long. An estimate from the size of its disk: no export of it has been timed."
+sections.backup.wsl_down_unknown       = "How long the export takes is not known: the size of its disk was not read."
+```
+
+#### The Jobs list (S8)
+
+```
+sections.backup.col_backs_up           = "Backs up"
+sections.backup.type_all               = "All"
+sections.backup.type_folders           = "Folders"
+sections.backup.type_containers        = "Containers"
+sections.backup.type_wsl               = "WSL"
+sections.backup.type_keys              = "SSH keys"
+sections.backup.type_vault             = "Vault"
+sections.backup.backs_up               = "{kind} · {what}"
+sections.backup.folders                = "no folders" | "1 folder" | "{n} folders"
+sections.backup.subject_all            = "every container"
+sections.backup.subject_nothing        = "nothing chosen"
+sections.backup.subject_and_more       = "{first} +{more}"
+```
+
+#### The job editor's Sources, for these two kinds (S16)
+
+```
+sections.backup.editor_engine          = "On {label}."
+sections.backup.editor_engine_elsewhere = "On {label}. The window is showing {shown}, so what is on this job's engine is not listed here; what the job covers is shown as it was saved."
+sections.backup.editor_engine_off      = "On {label}. It is not answering, so what is on it is not listed here; what the job covers is shown as it was saved."
+```
+
+#### While it runs (S8)
+
+```
+sections.backup.phase                  = "Looking at what is there" | "Recording how each container is made" | "Saving images" | "Stopping what has to be stopped" | "Copying volumes to this PC's disk" | "Starting things again" | "Writing down what was backed up" | "Exporting the distribution"
+sections.backup.phase_upload           = "Sending it to the destinations"
+sections.backup.step                   = "Step: {words}"
+sections.backup.staged                 = "{done} of {total} copied to this PC's disk"
+sections.backup.down_now               = "Down for this backup right now: {names}"
+sections.backup.down_now_body          = "Each is started again as soon as its files are copied."
+sections.backup.wsl_down_now           = "{name} is stopped for this backup right now"
+sections.backup.wsl_down_now_body      = "Everything that was running in it has ended."
+sections.backup.left_stopped           = "A backup stopped this and could not start it again: {names}"
+sections.backup.left_stopped_containers = "Go to Containers"
+sections.backup.left_stopped_wsl       = "Go to Distributions"
+sections.backup.left_stopped_dismiss   = "Dismiss"
+```
+
+#### Snapshots
+
+```
+sections.backup.snap_job               = "Job"
+sections.backup.snap_when              = "When"
+sections.backup.snap_size              = "Size"
+sections.backup.snap_holds             = "Holds"
+sections.backup.snap_at                = "Destination"
+sections.backup.snap_unknown           = "—"
+sections.backup.snap_interrupted       = "interrupted"
+sections.backup.snap_interrupted_tooltip = "The run that made it did not finish, so it is not a whole copy"
+sections.backup.snapshots_locked       = "The vault is locked"
+sections.backup.snapshots_locked_body  = "Listing snapshots reads the destinations, and that needs it unlocked."
+sections.backup.snapshots_unlock       = "Unlock…"
+sections.backup.snapshots_no_service   = "The background service is not answering"
+sections.backup.snapshots_no_service_body = "It is what reads the destinations. The list comes back when it does."
+sections.backup.snapshots_no_job_containers = "No job backs up containers yet"
+sections.backup.snapshots_no_job_wsl   = "No job backs up a distribution yet"
+sections.backup.snapshots_no_job_body  = "A snapshot is made each time such a job runs."
+sections.backup.snapshots_none         = "No snapshots yet"
+sections.backup.snapshots_none_body    = "1 job makes them, and it has not finished a run." | "{n} jobs make them, and none has finished a run."
+sections.backup.snapshots_reading      = "Reading the destinations…"
+sections.backup.snapshots_failed       = "{destination} could not be read: {reason}"
+sections.backup.snapshots_again        = "Read again"
+sections.backup.snapshots_count        = "1 snapshot" | "{n} snapshots"
+sections.backup.snapshots_restore_note = "Restoring is done from a terminal for now: superbackup containers restore-plan, or superbackup wsl restore-plan, shows what would happen before anything is changed. Each snapshot also carries a RESTORE.txt with the commands that put it back by hand."
+sections.backup.holds_containers       = "1 container: {names}" | "{n} containers: {names}"
 ```

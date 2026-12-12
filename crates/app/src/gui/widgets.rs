@@ -861,7 +861,15 @@ pub fn checkbox(
         .vertical(|ui| {
             ui.spacing_mut().item_spacing.y = space::XS;
             let hit = ui.horizontal(|ui| {
-                let g = galley(ui, label, Type::Body, t.text_primary);
+                // A label that names something — a path, a destination — can
+                // be longer than the room there is. Laid out on one line it
+                // made whatever held it wider than its own header and
+                // buttons, so it wraps, and the box stays beside its first
+                // line.
+                let room = (ui.available_width() - 16.0 - space::M).max(120.0);
+                let fg = if enabled { t.text_primary } else { t.text_disabled };
+                let g = galley_wrapped(ui, label, Type::Body, fg, room);
+                let line = g.size().y / g.rows.len().max(1) as f32;
                 let w = 16.0 + space::M + g.size().x;
                 let h = g.size().y.max(20.0);
                 let (rect, response) = ui.allocate_exact_size(
@@ -872,24 +880,16 @@ pub fn checkbox(
                     *checked = !*checked;
                 }
                 if ui.is_rect_visible(rect) {
+                    let text_top = rect.top() + (h - g.size().y) / 2.0;
                     let box_rect = Rect::from_min_size(
-                        Pos2::new(rect.left(), rect.center().y - 8.0),
+                        Pos2::new(rect.left(), text_top + line / 2.0 - 8.0),
                         Vec2::splat(16.0),
                     );
                     paint_check_box(ui, box_rect, *checked, enabled, false);
                     if response.has_focus() {
                         focus_ring(ui, box_rect, CornerRadius::same(4));
                     }
-                    let fg = if enabled { t.text_primary } else { t.text_disabled };
-                    let g = galley(ui, label, Type::Body, fg);
-                    ui.painter().galley(
-                        Pos2::new(
-                            rect.left() + 16.0 + space::M,
-                            rect.center().y - g.size().y / 2.0,
-                        ),
-                        g,
-                        fg,
-                    );
+                    ui.painter().galley(Pos2::new(rect.left() + 16.0 + space::M, text_top), g, fg);
                 }
                 let checked_now = *checked;
                 response.widget_info(|| {
@@ -2807,6 +2807,8 @@ pub enum ModalSize {
     Small,
     Medium,
     Large,
+    /// The two-column sheets of `SECTIONS_SPEC.md` §6 and §9.3.
+    Wide,
 }
 
 impl ModalSize {
@@ -2815,6 +2817,7 @@ impl ModalSize {
             ModalSize::Small => size::MODAL_SMALL,
             ModalSize::Medium => size::MODAL_MEDIUM,
             ModalSize::Large => size::MODAL_LARGE,
+            ModalSize::Wide => size::MODAL_WIDE,
         }
     }
 }

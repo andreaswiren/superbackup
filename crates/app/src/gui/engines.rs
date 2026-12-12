@@ -503,7 +503,6 @@ impl Engines {
                 images: count(self.images.len()),
                 volumes: count(self.volumes.len()),
                 networks: count(self.networks.len()),
-                snapshots: 0,
                 // Starting an engine is not something the daemon offers, so
                 // the window does not offer it either.
                 can_start: false,
@@ -532,7 +531,6 @@ impl Engines {
                         own.iter().filter(|d| d.state == DistroRunState::Running).count(),
                     ),
                     distributions: count(own.len()),
-                    snapshots: 0,
                     managed: managed.iter().map(|d| d.name.clone()).collect(),
                 })
             }
