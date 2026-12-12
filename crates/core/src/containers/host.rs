@@ -24,6 +24,12 @@
 //! - the registry under `HKCU\…\Lxss`, and the size of each distribution's
 //!   virtual disk file.
 //!
+//! Five things do more than read, and each has an entry point of its own on
+//! [`Host`], a function of its own here, and a predicate of its own that
+//! judges the command by every word on its line: [`run_export`],
+//! [`run_start`], and — for a restore — [`run_import`], [`run_unregister`]
+//! and [`run_set_user`]. None of them will run another's command.
+//!
 //! # The account
 //!
 //! Docker contexts and WSL registrations both belong to a *user*. A daemon
@@ -126,6 +132,67 @@ pub trait Host: Send + Sync + std::fmt::Debug + 'static {
             Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "this host cannot start a distribution",
+            ))
+        })
+    }
+
+    /// Register a new distribution from a tar: `wsl --import`.
+    ///
+    /// Its own entry point, as an export has, and for the same reason: the
+    /// one place a distribution is created can be found by name, and nothing
+    /// that means to look, export or start can arrive here. Implementations
+    /// refuse any command that is not exactly what [`wsl::import`] builds.
+    /// Dropping the returned future stops the import.
+    ///
+    /// The default refuses: a host that was not written to import does not.
+    fn import_distro<'a>(
+        &'a self,
+        _command: &'a WslCommand,
+    ) -> Pending<'a, std::io::Result<WslOutput>> {
+        Box::pin(async {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "this host cannot import a distribution",
+            ))
+        })
+    }
+
+    /// Unregister a distribution, which **deletes it and its disk. There is
+    /// no undo.**
+    ///
+    /// Reached only from a restore that was asked, in so many words, to
+    /// replace a distribution. Implementations refuse any command that is
+    /// not exactly `--unregister <name>`, and refuse the names a container
+    /// engine keeps for itself whatever they were handed.
+    ///
+    /// The default refuses.
+    fn unregister_distro<'a>(
+        &'a self,
+        _command: &'a WslCommand,
+    ) -> Pending<'a, std::io::Result<WslOutput>> {
+        Box::pin(async {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "this host cannot unregister a distribution",
+            ))
+        })
+    }
+
+    /// Set the user a distribution opens as: `wsl --manage <name>
+    /// --set-default-user <user>`. An import always comes back opening as
+    /// root; this is how a restore puts that right.
+    ///
+    /// Implementations refuse any command that is not exactly that.
+    ///
+    /// The default refuses.
+    fn set_distro_user<'a>(
+        &'a self,
+        _command: &'a WslCommand,
+    ) -> Pending<'a, std::io::Result<WslOutput>> {
+        Box::pin(async {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "this host cannot change a distribution",
             ))
         })
     }
@@ -239,6 +306,27 @@ impl Host for SystemHost {
         Box::pin(run_start(command))
     }
 
+    fn import_distro<'a>(
+        &'a self,
+        command: &'a WslCommand,
+    ) -> Pending<'a, std::io::Result<WslOutput>> {
+        Box::pin(run_import(command))
+    }
+
+    fn unregister_distro<'a>(
+        &'a self,
+        command: &'a WslCommand,
+    ) -> Pending<'a, std::io::Result<WslOutput>> {
+        Box::pin(run_unregister(command))
+    }
+
+    fn set_distro_user<'a>(
+        &'a self,
+        command: &'a WslCommand,
+    ) -> Pending<'a, std::io::Result<WslOutput>> {
+        Box::pin(run_set_user(command))
+    }
+
     fn registered_distros(&self) -> Vec<RegisteredDistro> {
         wsl::registered()
     }
@@ -344,6 +432,66 @@ pub fn is_start(command: &WslCommand) -> bool {
         )
 }
 
+/// How long `wsl --unregister` may take. It deletes one file.
+pub const WSL_UNREGISTER_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// How long `wsl --manage … --set-default-user` may take.
+pub const WSL_MANAGE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The arguments as text, or `None` if any of them is not Unicode.
+fn words(command: &WslCommand) -> Option<Vec<&str>> {
+    command.args.iter().map(|a| a.to_str()).collect()
+}
+
+/// Whether [`run_import`] will run this: exactly what [`wsl::import`]
+/// builds — `--import <name> <folder> <file> --version 2` — with a name
+/// that is a name, a folder and a file that are not options, and a file
+/// that is a file and not this process's standard input.
+pub fn is_import(command: &WslCommand) -> bool {
+    if command.effect != Effect::CreatesDistribution || command.args.len() != 6 {
+        return false;
+    }
+    let text = |i: usize| command.args.get(i).and_then(|a| a.to_str());
+    let plain_path = |i: usize| {
+        command.args.get(i).is_some_and(|a| {
+            let lossy = a.to_string_lossy();
+            !lossy.is_empty() && !lossy.starts_with('-')
+        })
+    };
+    text(0) == Some("--import")
+        && text(1).is_some_and(|name| wsl::DistroName::parse(name).is_ok())
+        && plain_path(2)
+        && plain_path(3)
+        && text(4) == Some("--version")
+        && text(5) == Some("2")
+}
+
+/// Whether [`run_unregister`] will run this: `--unregister <name>` and
+/// nothing after it, declared as what it is, for a name that is a name and
+/// is **not** one a container engine keeps for itself.
+pub fn is_unregister(command: &WslCommand) -> bool {
+    command.effect == Effect::DestroysDistribution
+        && match words(command).as_deref() {
+            Some(["--unregister", name]) => {
+                wsl::DistroName::parse(name).is_ok() && wsl::classify(name) == wsl::DistroRole::User
+            }
+            _ => false,
+        }
+}
+
+/// Whether [`run_set_user`] will run this: `--manage <name>
+/// --set-default-user <user>`, with a name that is a name and a user that
+/// is a Linux user name.
+pub fn is_set_user(command: &WslCommand) -> bool {
+    command.effect == Effect::ChangesDistribution
+        && match words(command).as_deref() {
+            Some(["--manage", name, "--set-default-user", user]) => {
+                wsl::DistroName::parse(name).is_ok() && wsl::valid_user(user)
+            }
+            _ => false,
+        }
+}
+
 fn refuse(what: &str, command: &WslCommand) -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::InvalidInput,
@@ -394,6 +542,78 @@ pub async fn run_start(command: &WslCommand) -> std::io::Result<WslOutput> {
         std::io::Error::new(
             std::io::ErrorKind::TimedOut,
             format!("wsl.exe did not answer within {} seconds", WSL_START_TIMEOUT.as_secs()),
+        )
+    })??;
+    Ok(WslOutput { success: status.success(), stdout: Vec::new() })
+}
+
+/// Run `wsl.exe --import`, and nothing else.
+///
+/// It registers a new distribution and writes its disk into the folder
+/// named. WSL itself refuses when the name is taken, so this cannot replace
+/// anything; the restore checks first all the same. Reached only through
+/// [`Host::import_distro`], and checked twice, as an export is: by the
+/// effect the builder declared and by every word on the command line.
+///
+/// No time limit: a large distribution takes as long as its disk does. The
+/// caller stops it by dropping the future, which ends the process.
+pub async fn run_import(command: &WslCommand) -> std::io::Result<WslOutput> {
+    if !is_import(command) {
+        return Err(refuse("an import", command));
+    }
+    if !cfg!(windows) {
+        return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "WSL is part of Windows"));
+    }
+    let status = wsl_process(command).stdout(std::process::Stdio::null()).status().await?;
+    Ok(WslOutput { success: status.success(), stdout: Vec::new() })
+}
+
+/// Run `wsl.exe --unregister <name>`, and nothing else.
+///
+/// **This deletes the distribution and its disk, and there is no undo.** It
+/// is the only function in the application that does. It is reached only
+/// through [`Host::unregister_distro`], which only a restore that was asked
+/// to replace a distribution calls, and it refuses a container engine's own
+/// distribution whatever the caller believed about it.
+pub async fn run_unregister(command: &WslCommand) -> std::io::Result<WslOutput> {
+    if !is_unregister(command) {
+        return Err(refuse("the removal of one ordinary distribution", command));
+    }
+    if !cfg!(windows) {
+        return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "WSL is part of Windows"));
+    }
+    let status = tokio::time::timeout(
+        WSL_UNREGISTER_TIMEOUT,
+        wsl_process(command).stdout(std::process::Stdio::null()).status(),
+    )
+    .await
+    .map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("wsl.exe did not answer within {} seconds", WSL_UNREGISTER_TIMEOUT.as_secs()),
+        )
+    })??;
+    Ok(WslOutput { success: status.success(), stdout: Vec::new() })
+}
+
+/// Run `wsl.exe --manage <name> --set-default-user <user>`, and nothing
+/// else.
+pub async fn run_set_user(command: &WslCommand) -> std::io::Result<WslOutput> {
+    if !is_set_user(command) {
+        return Err(refuse("setting a distribution's default user", command));
+    }
+    if !cfg!(windows) {
+        return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "WSL is part of Windows"));
+    }
+    let status = tokio::time::timeout(
+        WSL_MANAGE_TIMEOUT,
+        wsl_process(command).stdout(std::process::Stdio::null()).status(),
+    )
+    .await
+    .map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("wsl.exe did not answer within {} seconds", WSL_MANAGE_TIMEOUT.as_secs()),
         )
     })??;
     Ok(WslOutput { success: status.success(), stdout: Vec::new() })
@@ -522,6 +742,179 @@ mod tests {
         // And the two that are run are the two that read.
         assert_eq!(wsl::list_verbose().effect, Effect::ReadOnly);
         assert_eq!(wsl::version().effect, Effect::ReadOnly);
+    }
+
+    fn every_command() -> Vec<(&'static str, WslCommand)> {
+        let distro = DistroName::parse("Ubuntu").expect("a valid name");
+        let caps = wsl::Capabilities::for_version(Some(wsl::WslVersion::new(2, 5, 7)));
+        vec![
+            ("list", wsl::list_verbose()),
+            ("version", wsl::version()),
+            ("start", wsl::start(&distro)),
+            ("terminate", wsl::terminate(&distro)),
+            ("unregister", wsl::unregister(&distro)),
+            (
+                "export",
+                wsl::export(
+                    &distro,
+                    &Stream::File(Path::new("out.tar").into()),
+                    ExportFormat::Tar,
+                    wsl::Capabilities::default(),
+                    None,
+                )
+                .expect("a plain export is always buildable"),
+            ),
+            (
+                "import",
+                wsl::import(
+                    &distro,
+                    Path::new("somewhere"),
+                    &Stream::File(Path::new("in.tar").into()),
+                ),
+            ),
+            (
+                "set_user",
+                wsl::set_default_user(&distro, "andreas", caps, None).expect("new enough"),
+            ),
+            ("user_of_uid", wsl::user_of_uid(&distro, 1000)),
+        ]
+    }
+
+    /// Each entry point runs its own command and no other. The table is
+    /// every command this application can build; each predicate must accept
+    /// exactly one row of it.
+    #[test]
+    fn each_entry_point_accepts_its_own_command_and_no_other() {
+        type Predicate = fn(&WslCommand) -> bool;
+        let predicates: [(&str, Predicate, &[&str]); 6] = [
+            ("read-only", is_read_only, &["list", "version"]),
+            ("export", is_export, &["export"]),
+            ("start", is_start, &["start"]),
+            ("import", is_import, &["import"]),
+            ("unregister", is_unregister, &["unregister"]),
+            ("set-user", is_set_user, &["set_user"]),
+        ];
+        for (what, accepts, own) in predicates {
+            for (name, command) in every_command() {
+                assert_eq!(
+                    accepts(&command),
+                    own.contains(&name),
+                    "the {what} entry point and the {name} command: {:?}",
+                    command.args_lossy()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn import_unregister_and_set_user_refuse_anything_else_before_a_process_exists() {
+        for (name, command) in every_command() {
+            if name != "import" {
+                let refused = run_import(&command).await.expect_err(name);
+                assert_eq!(refused.kind(), std::io::ErrorKind::InvalidInput, "{name}: {refused}");
+            }
+            if name != "unregister" {
+                let refused = run_unregister(&command).await.expect_err(name);
+                assert_eq!(refused.kind(), std::io::ErrorKind::InvalidInput, "{name}: {refused}");
+            }
+            if name != "set_user" {
+                let refused = run_set_user(&command).await.expect_err(name);
+                assert_eq!(refused.kind(), std::io::ErrorKind::InvalidInput, "{name}: {refused}");
+            }
+        }
+    }
+
+    /// A command is judged by every word on its line, not by what it says
+    /// it is.
+    #[test]
+    fn a_command_that_claims_the_right_effect_with_the_wrong_words_is_refused() {
+        let made = |effect: Effect, args: &[&str]| WslCommand {
+            program: "wsl.exe",
+            args: args.iter().map(std::ffi::OsString::from).collect(),
+            env: Vec::new(),
+            effect,
+        };
+        let import = |args: &[&str]| made(Effect::CreatesDistribution, args);
+        // The shape `wsl::import` builds is accepted...
+        assert!(is_import(&import(&["--import", "Ubuntu", "dir", "in.tar", "--version", "2"])));
+        for bad in [
+            // ...a name that would be read as an option is not,
+            &["--import", "--unregister", "dir", "in.tar", "--version", "2"][..],
+            &["--import", "-x", "dir", "in.tar", "--version", "2"],
+            // nor a folder or a file that would be,
+            &["--import", "Ubuntu", "--vhd", "in.tar", "--version", "2"],
+            &["--import", "Ubuntu", "dir", "-", "--version", "2"],
+            &["--import", "Ubuntu", "dir", "--vhd", "--version", "2"],
+            // nor WSL 1, nor anything extra, nor another verb.
+            &["--import", "Ubuntu", "dir", "in.tar", "--version", "1"],
+            &["--import", "Ubuntu", "dir", "in.tar", "--version", "2", "--vhd"],
+            &["--import-in-place", "Ubuntu", "dir", "in.tar", "--version", "2"],
+            &["--unregister", "Ubuntu"],
+        ] {
+            assert!(!is_import(&import(bad)), "{bad:?}");
+        }
+
+        let unregister = |args: &[&str]| made(Effect::DestroysDistribution, args);
+        assert!(is_unregister(&unregister(&["--unregister", "Ubuntu"])));
+        for bad in [
+            &["--unregister"][..],
+            &["--unregister", "Ubuntu", "Debian"],
+            &["--unregister", "--all"],
+            &["--unregister", ""],
+            &["--shutdown"],
+            &["--terminate", "Ubuntu"],
+        ] {
+            assert!(!is_unregister(&unregister(bad)), "{bad:?}");
+        }
+        // The right words with the wrong claim are refused too.
+        assert!(!is_unregister(&made(Effect::ReadOnly, &["--unregister", "Ubuntu"])));
+
+        let manage = |args: &[&str]| made(Effect::ChangesDistribution, args);
+        assert!(is_set_user(&manage(&["--manage", "Ubuntu", "--set-default-user", "andreas"])));
+        for bad in [
+            &["--manage", "Ubuntu", "--set-default-user", "-x"][..],
+            &["--manage", "Ubuntu", "--set-default-user", "a b"],
+            &["--manage", "Ubuntu", "--move", "elsewhere"],
+            &["--manage", "Ubuntu", "--set-sparse", "true"],
+            &["--set-default", "Ubuntu"],
+        ] {
+            assert!(!is_set_user(&manage(bad)), "{bad:?}");
+        }
+    }
+
+    /// A container engine's own distribution is never unregistered, whatever
+    /// the caller thought it was doing.
+    #[tokio::test]
+    async fn an_engine_s_own_distribution_is_never_unregistered() {
+        for name in [
+            "docker-desktop",
+            "docker-desktop-data",
+            "Docker-Desktop",
+            "kiri",
+            "kiri-data",
+            "rancher-desktop",
+            "podman-machine-default",
+        ] {
+            let command = wsl::unregister(&DistroName::parse(name).expect("a valid name"));
+            assert!(!is_unregister(&command), "{name}");
+            let refused = run_unregister(&command).await.expect_err(name);
+            assert_eq!(refused.kind(), std::io::ErrorKind::InvalidInput, "{name}: {refused}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_host_that_was_not_written_to_change_distributions_does_not() {
+        let host = NoHost;
+        let distro = DistroName::parse("Ubuntu").expect("a valid name");
+        let import =
+            wsl::import(&distro, Path::new("somewhere"), &Stream::File(Path::new("in.tar").into()));
+        for refused in [
+            host.import_distro(&import).await,
+            host.unregister_distro(&wsl::unregister(&distro)).await,
+            host.set_distro_user(&wsl::unregister(&distro)).await,
+        ] {
+            assert_eq!(refused.expect_err("refused").kind(), std::io::ErrorKind::Unsupported);
+        }
     }
 
     #[tokio::test]

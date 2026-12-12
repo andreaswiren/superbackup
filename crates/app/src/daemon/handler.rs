@@ -199,6 +199,136 @@ impl DaemonHandler {
         Ok(root)
     }
 
+    /// The containers or WSL snapshot a restore request means.
+    ///
+    /// A request names a job, a snapshot, or both. With a job and no
+    /// snapshot it is the job's newest complete one; with no job, the
+    /// destination and the snapshot must both be given — which is how a
+    /// backup whose job is gone, or was made on another computer, is
+    /// restored. Either way the snapshot must carry the tag a backup of
+    /// that kind writes: a snapshot of files is never read as one.
+    async fn backup_to_restore(
+        &self,
+        job: Option<String>,
+        destination: Option<String>,
+        snapshot: Option<String>,
+        wanted: JobContent,
+    ) -> Result<super::container_restore::Chosen> {
+        use superbackup_core::containers::manifest::TAG_KIND;
+        self.require_unlocked().await?;
+        let config = self.config().await;
+        let job = match job.as_deref().map(str::trim).filter(|j| !j.is_empty()) {
+            Some(needle) => {
+                let job = resolve_job(&config, needle)?.clone();
+                if job.content != wanted {
+                    return Err(Error::Validation(format!(
+                        "{} is a {} backup, not a {} backup.",
+                        job.name,
+                        job.content.noun(),
+                        wanted.noun()
+                    )));
+                }
+                Some(job)
+            }
+            None => None,
+        };
+        let snapshot = snapshot.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let needle =
+            match (destination.map(|d| d.trim().to_string()).filter(|d| !d.is_empty()), &job) {
+                (Some(named), _) => named,
+                (None, Some(job)) => job
+                    .destination_ids
+                    .iter()
+                    .filter_map(|id| config.destination(id))
+                    .find(|d| d.kind.is_repository())
+                    .map(|d| d.id.to_string())
+                    .ok_or_else(|| {
+                        Error::Validation(format!(
+                            "{} has no repository destination to restore from.",
+                            job.name
+                        ))
+                    })?,
+                (None, None) => {
+                    return Err(Error::Validation(
+                    "Give `job`, or `destination` and `snapshot`: there is nothing else to say \
+                     which backup to restore."
+                        .into(),
+                ));
+                }
+            };
+        if job.is_none() && snapshot.is_none() {
+            return Err(Error::Validation(
+                "Without a `job`, name the `snapshot` to restore: `snapshot.list` lists them."
+                    .into(),
+            ));
+        }
+        let (target, driver) = self.driver_ready(&needle).await?;
+        let manifests = driver.browse_roots(&RunContext::new()).await.map_err(kopia_to_error)?;
+        let kind = if wanted == JobContent::Wsl { "wsl" } else { "containers" };
+        let found = match &snapshot {
+            Some(wanted_id) => {
+                let matches: Vec<_> = manifests
+                    .iter()
+                    .filter(|m| m.id == *wanted_id || m.id.starts_with(wanted_id.as_str()))
+                    .collect();
+                match matches.as_slice() {
+                    [one] => *one,
+                    [] => {
+                        return Err(Error::Validation(format!(
+                            "No snapshot with id {wanted_id} is at {}.",
+                            target.name
+                        )));
+                    }
+                    _ => {
+                        return Err(Error::Validation(format!(
+                            "{wanted_id} matches {} snapshots at {}. Give more of the id.",
+                            matches.len(),
+                            target.name
+                        )));
+                    }
+                }
+            }
+            None => {
+                let job_id = job.as_ref().map(|j| j.id.to_string()).unwrap_or_default();
+                manifests
+                    .iter()
+                    .filter(|m| m.tag("superbackup-job") == Some(job_id.as_str()))
+                    .filter(|m| m.tag(TAG_KIND) == Some(kind) && m.is_complete())
+                    .max_by_key(|m| m.start_time)
+                    .ok_or_else(|| {
+                        Error::Validation(format!(
+                            "{} has no finished {} backup at {} to restore from.",
+                            job.as_ref().map(|j| j.name.as_str()).unwrap_or("That job"),
+                            wanted.noun(),
+                            target.name
+                        ))
+                    })?
+            }
+        };
+        if found.tag(TAG_KIND) != Some(kind) {
+            return Err(Error::Validation(format!(
+                "Snapshot {} is not a {} backup, so there is nothing of that kind in it to \
+                 restore. A snapshot of files is restored with `snapshot.restore`.",
+                found.id,
+                wanted.noun()
+            )));
+        }
+        let root = found.root_object_id().map(str::to_string).ok_or_else(|| {
+            Error::Validation(format!(
+                "Snapshot {} records no root directory, so there is nothing in it to restore. \
+                 A run that was interrupted before it finished can leave one like this.",
+                found.id
+            ))
+        })?;
+        Ok(super::container_restore::Chosen {
+            job,
+            destination: target,
+            driver,
+            snapshot: found.id.clone(),
+            root,
+        })
+    }
+
     async fn driver_for(
         &self,
         needle: &str,
@@ -1320,6 +1450,14 @@ impl Handler for DaemonHandler {
             fixed.push(journal.id.clone());
         }
         checks.push(journal);
+        // And whether a restore that never finished left something half
+        // made. The fix removes only what the engine confirms is that
+        // restore's own.
+        let (left, cleaned) = super::container_restore::doctor_check(&self.runtime, fix).await;
+        if cleaned {
+            fixed.push(left.id.clone());
+        }
+        checks.push(left);
 
         // Warnings do not clear `ok`; only failures do.
         let ok = !checks.iter().any(|c| c.status == CheckStatus::Fail);
@@ -1585,6 +1723,11 @@ impl Handler for DaemonHandler {
     async fn stop_run(&self, _ctx: &RequestContext, run_id: Uuid) -> Result<StoppedReply> {
         // Idempotent by contract: stopping a run that already finished is a
         // success with an empty list, not an error.
+        // A containers or WSL restore is not a run of a job, so the
+        // scheduler does not know it; it has a stop of its own.
+        if self.runtime.containers.stop_restore(&run_id) {
+            return Ok(StoppedReply { stopped: vec![run_id] });
+        }
         let Some(job_id) = self.runtime.job_for_run(&run_id) else {
             return Ok(StoppedReply { stopped: vec![] });
         };
@@ -1596,7 +1739,8 @@ impl Handler for DaemonHandler {
     async fn stop_all_runs(&self, _ctx: &RequestContext) -> Result<StoppedReply> {
         let runs = self.runtime.active_runs();
         let scheduler = self.runtime.require_scheduler()?;
-        let mut stopped = Vec::new();
+        // Restores first: "stop everything" means them too.
+        let mut stopped = self.runtime.containers.stop_restores();
         for run in runs {
             if scheduler.cancel_job(run.job_id).is_ok() {
                 stopped.push(run.run_id);
@@ -4576,6 +4720,92 @@ impl Handler for DaemonHandler {
         source: Option<Box<WslSource>>,
     ) -> Result<WslBackupPlanReply> {
         super::container_backup::wsl_plan(&self.runtime, job, source).await
+    }
+
+    async fn container_restore_plan(
+        &self,
+        _ctx: &RequestContext,
+        job: Option<String>,
+        destination: Option<String>,
+        snapshot: Option<String>,
+        engine: Option<String>,
+        only: Option<Vec<String>>,
+        options: Option<Box<ContainerRestoreOptions>>,
+    ) -> Result<ContainerRestorePlanReply> {
+        let chosen =
+            self.backup_to_restore(job, destination, snapshot, JobContent::Containers).await?;
+        super::container_restore::container_plan(
+            &self.runtime,
+            chosen,
+            engine,
+            only.unwrap_or_default(),
+            options.map(|o| *o).unwrap_or_default(),
+        )
+        .await
+    }
+
+    async fn container_restore(
+        &self,
+        _ctx: &RequestContext,
+        job: Option<String>,
+        destination: Option<String>,
+        snapshot: Option<String>,
+        engine: Option<String>,
+        only: Option<Vec<String>>,
+        options: Option<Box<ContainerRestoreOptions>>,
+        replaces: Option<Vec<String>>,
+    ) -> Result<StartedReply> {
+        let chosen =
+            self.backup_to_restore(job, destination, snapshot, JobContent::Containers).await?;
+        super::container_restore::start_containers(
+            &self.runtime,
+            chosen,
+            engine,
+            only.unwrap_or_default(),
+            options.map(|o| *o).unwrap_or_default(),
+            replaces.unwrap_or_default(),
+        )
+        .await
+    }
+
+    async fn wsl_restore_plan(
+        &self,
+        _ctx: &RequestContext,
+        job: Option<String>,
+        destination: Option<String>,
+        snapshot: Option<String>,
+        distro: Option<String>,
+        options: Option<Box<WslRestoreOptions>>,
+    ) -> Result<WslRestorePlanReply> {
+        let chosen = self.backup_to_restore(job, destination, snapshot, JobContent::Wsl).await?;
+        super::container_restore::wsl_plan(
+            &self.runtime,
+            chosen,
+            distro,
+            options.map(|o| *o).unwrap_or_default(),
+        )
+        .await
+    }
+
+    async fn wsl_restore(
+        &self,
+        _ctx: &RequestContext,
+        job: Option<String>,
+        destination: Option<String>,
+        snapshot: Option<String>,
+        distro: Option<String>,
+        options: Option<Box<WslRestoreOptions>>,
+        replaces: Option<Vec<String>>,
+    ) -> Result<StartedReply> {
+        let chosen = self.backup_to_restore(job, destination, snapshot, JobContent::Wsl).await?;
+        super::container_restore::start_wsl(
+            &self.runtime,
+            chosen,
+            distro,
+            options.map(|o| *o).unwrap_or_default(),
+            replaces.unwrap_or_default(),
+        )
+        .await
     }
 
     async fn wsl_terminal(

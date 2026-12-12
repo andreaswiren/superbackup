@@ -587,6 +587,50 @@ async fn every_command_answers_or_refuses_cleanly() {
         "wsl.backup_plan",
         Request::WslBackupPlan { job: Some("no-such-job".into()), source: None }
     );
+    run!(
+        "containers.restore_plan",
+        Request::ContainersRestorePlan {
+            job: Some("no-such-job".into()),
+            destination: None,
+            snapshot: None,
+            engine: None,
+            only: None,
+            options: None,
+        }
+    );
+    run!(
+        "containers.restore",
+        Request::ContainersRestore {
+            job: Some("no-such-job".into()),
+            destination: None,
+            snapshot: None,
+            engine: None,
+            only: None,
+            options: None,
+            replaces: None,
+        }
+    );
+    run!(
+        "wsl.restore_plan",
+        Request::WslRestorePlan {
+            job: Some("no-such-job".into()),
+            destination: None,
+            snapshot: None,
+            distro: None,
+            options: None,
+        }
+    );
+    run!(
+        "wsl.restore",
+        Request::WslRestore {
+            job: Some("no-such-job".into()),
+            destination: None,
+            snapshot: None,
+            distro: None,
+            options: None,
+            replaces: None,
+        }
+    );
     run!("wsl.list", Request::WslList {});
     run!("wsl.terminal", Request::WslTerminal { name: "Ubuntu".into(), user: None });
 

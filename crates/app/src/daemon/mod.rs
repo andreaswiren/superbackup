@@ -38,6 +38,7 @@
 //! let in-flight runs unwind (or cancel them), flush state, drop the lock.
 
 pub mod container_backup;
+pub mod container_restore;
 pub mod containers;
 pub mod content;
 pub mod dryrun;

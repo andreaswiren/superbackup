@@ -135,10 +135,14 @@
 //! well-behaved client can stay inside them rather than discovering them by
 //! being hung up on.
 
+pub use crate::containers::restore::{
+    ContainerRestoreOptions, RestorePlanReply as ContainerRestorePlanReply,
+};
 use crate::containers::view::{
     ContainerDetail, ContainerRow, DistroRow, EngineSummary, ImageRow, LogLine, NetworkRow,
     ProjectRow, SizesView, VolumeRow, WslAvailability, WslCapabilityView,
 };
+pub use crate::containers::wsl_restore::{WslRestoreOptions, WslRestorePlanReply};
 use crate::error::{Error, ErrorCode, Result};
 use crate::model::{
     BandwidthSettings, ContainerSource, Destination, EncryptionSettings, Job, SecretRef, Settings,
@@ -2179,6 +2183,10 @@ replies! {
         "What a containers backup would stop, copy and need, worked out without touching anything."
     "wsl_backup_plan" WslBackupPlan(WslBackupPlanReply)
         "What backing up a WSL distribution would stop and need, worked out without touching anything."
+    "container_restore_plan" ContainerRestorePlan(ContainerRestorePlanReply)
+        "What restoring a containers backup would create, replace, start and refuse, worked out without touching anything."
+    "wsl_restore_plan" WslRestorePlan(WslRestorePlanReply)
+        "What restoring a WSL distribution would register, unregister and need, worked out without touching anything."
     "subscribed" Subscribed(SubscribedReply)
         "A stream was opened on this request id."
 }
@@ -2273,6 +2281,11 @@ impl Reply {
             // engine's own error can end up in `refusal`.
             Reply::ContainerBackupPlan(r) => scrub_opt(&mut r.refusal),
             Reply::WslBackupPlan(r) => scrub_opt(&mut r.refusal),
+            // The same: names, sizes and sentences made from them. Nothing
+            // in either is read out of `inspect.json`'s environment or a
+            // label's value; an engine's own words can be in `refusal`.
+            Reply::ContainerRestorePlan(r) => scrub_opt(&mut r.refusal),
+            Reply::WslRestorePlan(r) => scrub_opt(&mut r.refusal),
             Reply::KopiaProbe(r) => {
                 // The invocations carry kopia's own bytes, already scrubbed
                 // where they were captured. Scrubbing again is free and
@@ -2738,7 +2751,7 @@ protocol! {
 
         "job.stop" JobStop => stop_run -> Stopped(StoppedReply)
             flags [mutating, operational]
-            doc "Cancel one in-flight run. Idempotent: stopping a finished run is not an error."
+            doc "Cancel one in-flight run, or one containers or WSL restore by the `run_id` it was started with. Idempotent: stopping a finished run is not an error."
             params {
                 run_id: Uuid = "The run to cancel, from `status` or a progress stream item.",
             }
@@ -3510,7 +3523,59 @@ protocol! {
                 source: Option<Box<ContainerSource>> = "A selection to plan without storing it, in the shape a job's `containers` has. Exactly one of `job` and `source`.",
             }
 
+        // A restore plan reads the repository (so it needs the vault) and
+        // the engine, and changes neither. It is what a person is shown
+        // before a restore, and what a restore that removes anything must
+        // be answered with: see `replaces`.
+        "containers.restore_plan" ContainersRestorePlan => container_restore_plan -> ContainerRestorePlan(ContainerRestorePlanReply)
+            flags [needs_unlock, elevated]
+            doc "What restoring a containers backup would do, before anything is touched: what would be created and under which names, what is already there and used as it is, what would be removed (only when `options.choice` asks for that), what would be started, every conflict with the choices there are for it, and how much local disk fetching the backup needs and has. Fetches the snapshot's manifest; reads the engine; changes nothing on either. No environment value and no label value is in the answer."
+            params {
+                job: Option<String> = "A containers job: its id, or a unique prefix of its name. Its newest snapshot is used unless `snapshot` names another.",
+                destination: Option<String> = "The destination to read from: its id, or a unique prefix of its name. Omit to use the job's first repository. Needed when no `job` is given.",
+                snapshot: Option<String> = "A snapshot id from `snapshot.list`. Needed when no `job` is given.",
+                engine: Option<String> = "The engine to restore onto, as for `containers.list`. Omit for the job's own engine, or the one the `docker` command would use.",
+                only: Option<Vec<String>> = "Restore only these containers, by the names they had when backed up. Omit for all of them.",
+                options: Option<Box<ContainerRestoreOptions>> = "Which of the five restores this is, and how. Omit for the default: new containers and volumes beside whatever is there, nothing removed, nothing started.",
+            }
+
+        "containers.restore" ContainersRestore => container_restore -> Started(StartedReply)
+            flags [mutating, needs_unlock, elevated]
+            doc "Restore a containers backup: fetch what is needed from the repository into a private staging folder, load images, create networks, create and fill volumes, recreate containers, and start those that were running if asked. Takes what `containers.restore_plan` takes. Nothing that exists is removed unless `options.choice` asks for it AND `replaces` repeats the `key` of every row of the plan's `replaces`; otherwise the request is refused before anything is touched. Returns as soon as it is accepted; follow `run_id` on the `events` topic, where it ends with `containers.restored` or `restore.failed`."
+            params {
+                job: Option<String> = "As for `containers.restore_plan`.",
+                destination: Option<String> = "As for `containers.restore_plan`.",
+                snapshot: Option<String> = "As for `containers.restore_plan`.",
+                engine: Option<String> = "As for `containers.restore_plan`.",
+                only: Option<Vec<String>> = "As for `containers.restore_plan`.",
+                options: Option<Box<ContainerRestoreOptions>> = "As for `containers.restore_plan`.",
+                replaces: Option<Vec<String>> = "The `key` of each thing the plan said would be removed, repeated back. The consent for removing it; nothing else is.",
+            }
+
         // ----------------------------------------------------------------- wsl
+        "wsl.restore_plan" WslRestorePlan => wsl_restore_plan -> WslRestorePlan(WslRestorePlanReply)
+            flags [needs_unlock, elevated]
+            doc "What restoring a WSL distribution would do, before anything is touched: the name it would be registered under and the folder its disk would be written to, whether a distribution of that name exists, whether it would be unregistered (only when `options.choice` is `replace`), and how much disk the import needs and has. Fetches the snapshot's manifest; runs only `wsl --list --verbose` and `wsl --version`."
+            params {
+                job: Option<String> = "A WSL job: its id, or a unique prefix of its name. Its newest snapshot is used unless `snapshot` names another.",
+                destination: Option<String> = "The destination to read from. Omit to use the job's first repository. Needed when no `job` is given.",
+                snapshot: Option<String> = "A snapshot id from `snapshot.list`. Needed when no `job` is given.",
+                distro: Option<String> = "Which distribution of the backup, by the name it had. Omit when the backup holds one.",
+                options: Option<Box<WslRestoreOptions>> = "The name, the folder and the choice. Omit for the default: a new distribution called NAME-restored, nothing unregistered.",
+            }
+
+        "wsl.restore" WslRestore => wsl_restore -> Started(StartedReply)
+            flags [mutating, needs_unlock, elevated]
+            doc "Restore a WSL distribution: fetch its export from the repository into a private staging folder and `wsl --import` it under a new name. An existing distribution is unregistered only when `options.choice` is `replace` AND `replaces` repeats the `key` the plan gave, and never when it is a container engine's own. Returns as soon as it is accepted; follow `run_id` on the `events` topic, where it ends with `wsl.restored` or `restore.failed`."
+            params {
+                job: Option<String> = "As for `wsl.restore_plan`.",
+                destination: Option<String> = "As for `wsl.restore_plan`.",
+                snapshot: Option<String> = "As for `wsl.restore_plan`.",
+                distro: Option<String> = "As for `wsl.restore_plan`.",
+                options: Option<Box<WslRestoreOptions>> = "As for `wsl.restore_plan`.",
+                replaces: Option<Vec<String>> = "The `key` of the distribution the plan said would be unregistered, repeated back. The consent for unregistering it; nothing else is.",
+            }
+
         "wsl.backup_plan" WslBackupPlan => wsl_backup_plan -> WslBackupPlan(WslBackupPlanReply)
             flags [elevated]
             doc "What backing up one WSL distribution would do, before anything is touched: whether it is running (an export force-stops it and everything in it), what a scheduled run and a run by hand would each do about that, whether it is started again, and how much local disk the export needs and has. Give `job` to plan a stored job, or `source` for one that is not stored yet. Runs only `wsl --list --verbose` and `wsl --version`."

@@ -354,7 +354,11 @@ async fn an_image_kept_in_full_is_saved_before_anything_is_stopped() {
     let done = bench.back_up(&options, CancelToken::new()).await.expect("the backup");
     let image = done.manifest.images.iter().find(|i| i.archived).expect("an archived image");
     let saved = read(bench.staging().join("images").join(format!("{}.tar", image.key)));
-    assert!(saved.starts_with(b"saved image "), "the image archive is not what the engine sent");
+    assert_eq!(
+        tar_files(&saved).first().map(|(name, _)| name.as_str()),
+        Some("manifest.json"),
+        "the image archive is not what the engine sent"
+    );
 
     let asked: Vec<String> = bench
         .fake

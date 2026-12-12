@@ -171,19 +171,23 @@ pub enum Command {
     Cred(CredCommand),
 
     // -- Containers and WSL -------------------------------------------------
-    /// Docker containers on this machine: what is there, and starting or
-    /// stopping one.
+    /// Docker containers on this machine: what is there, starting or
+    /// stopping one, and putting a backup of them back.
     ///
-    /// Everything here but `start`, `stop` and `restart` only reads. Nothing
-    /// here removes anything, and there is no way to name more than one
-    /// container at a time.
+    /// Everything here but `start`, `stop`, `restart` and `restore` only
+    /// reads, and those three act on one container, named by its id.
+    /// `restore` adds to an engine beside what is there; it removes
+    /// something only when run with `--replace` or `--replace-volumes`, and
+    /// says what before it does.
     #[command(subcommand, visible_alias = "container")]
     Containers(ContainersCommand),
 
-    /// WSL distributions on this machine. Nothing here changes one.
+    /// WSL distributions on this machine, and importing a backup of one.
     ///
     /// Backing one up is a job: `superbackup job add --name NAME --wsl
-    /// DISTRO`, and `wsl plan` says what running it would do.
+    /// DISTRO`, and `wsl plan` says what running it would do. Nothing here
+    /// changes a distribution but `restore`, which imports a backup under a
+    /// new name and unregisters one only when run with `--replace`.
     #[command(subcommand)]
     Wsl(WslCommand),
 
@@ -1426,6 +1430,129 @@ pub enum ContainersCommand {
     /// Make the job with `superbackup job add --name NAME --compose-project
     /// PROJECT -d DEST`, run it with `superbackup run NAME`.
     Plan(BackupPlanArgs),
+
+    /// Say what restoring a containers backup would do, and do none of it.
+    ///
+    /// What would be created and under which names, what is already there
+    /// and used as it is, what would be removed if you asked for that, and
+    /// everything that stands in the way with the options that get past it.
+    /// Reads the backup's description from the repository and reads the
+    /// engine; changes nothing on either.
+    ///
+    /// Takes the same options as `containers restore`, so the plan is for
+    /// exactly the restore you would run.
+    RestorePlan(ContainersRestoreArgs),
+
+    /// Put a containers backup back onto an engine.
+    ///
+    /// By default beside what is there: nothing that exists is stopped,
+    /// removed or written over, and a name that is taken gets `-restored`
+    /// added. Containers are created stopped unless `--start` is given.
+    ///
+    /// `--replace` removes the containers and volumes of the same names
+    /// first, and `--volumes-only --replace-volumes` the volumes. Either
+    /// prints what it removes before it does, and there is no question to
+    /// answer: the option is the consent. Run `containers restore-plan` with
+    /// the same options first to see it without doing it.
+    ///
+    /// Values of environment variables and labels go from the backup to the
+    /// engine and are never printed. `--extract` is the exception by its
+    /// nature: it writes the backup's own files, values and all, into a
+    /// folder you name.
+    Restore(ContainersRestoreArgs),
+}
+
+/// Which backup of a containers or WSL job.
+#[derive(Debug, Args, Clone)]
+pub struct WhichBackupArgs {
+    /// The job, by name, unique prefix or id.
+    #[arg(value_name = "JOB")]
+    pub job: String,
+
+    /// This snapshot instead of the job's newest finished one: its id, or
+    /// the start of it, as `superbackup snapshots JOB` prints it.
+    #[arg(long, value_name = "ID")]
+    pub snapshot: Option<String>,
+
+    /// The destination to read the backup from. Default: the first of the
+    /// job's destinations that keeps snapshots.
+    #[arg(long, short = 'd', value_name = "DEST")]
+    pub destination: Option<String>,
+}
+
+#[derive(Debug, Args, Clone)]
+pub struct ContainersRestoreArgs {
+    #[command(flatten)]
+    pub backup: WhichBackupArgs,
+
+    /// The Docker engine to restore onto, by context name or address, as
+    /// `containers engines` lists them. Default: the engine the job backs
+    /// up.
+    #[arg(long, value_name = "ENGINE")]
+    pub engine: Option<String>,
+
+    /// Only this container, by the name it was backed up under, with the
+    /// volumes, images and networks it needs. Repeatable. Default:
+    /// everything in the backup.
+    #[arg(long = "only", value_name = "NAME")]
+    pub only: Vec<String>,
+
+    /// Remove the existing containers and volumes of the same names and
+    /// put the backup in their place. What they hold now is lost.
+    #[arg(
+        long,
+        help_heading = "What to restore",
+        conflicts_with_all = ["volumes_only", "image_only", "extract"]
+    )]
+    pub replace: bool,
+
+    /// Restore the volumes and nothing else, under new names.
+    #[arg(
+        long,
+        help_heading = "What to restore",
+        conflicts_with_all = ["image_only", "extract"]
+    )]
+    pub volumes_only: bool,
+
+    /// With `--volumes-only`: delete the existing volumes of the same names
+    /// and make them again from the backup. Refused for a volume a
+    /// container uses.
+    #[arg(long, help_heading = "What to restore", requires = "volumes_only")]
+    pub replace_volumes: bool,
+
+    /// Load the images and nothing else.
+    #[arg(
+        long,
+        visible_alias = "images-only",
+        help_heading = "What to restore",
+        conflicts_with = "extract"
+    )]
+    pub image_only: bool,
+
+    /// Touch no engine: write the backup's files into this folder, which
+    /// must be new or empty. Volumes are unpacked as plain files and
+    /// folders; links, devices, owners and modes are not kept.
+    #[arg(long, value_name = "DIR", help_heading = "What to restore")]
+    pub extract: Option<PathBuf>,
+
+    /// Start the containers that were running when they were backed up.
+    /// Without this everything is created stopped.
+    #[arg(long, conflicts_with_all = ["volumes_only", "image_only", "extract"])]
+    pub start: bool,
+
+    /// Publish a container's port OLD on the computer's port NEW instead,
+    /// for a port something else already holds. Repeatable.
+    #[arg(long = "port", value_name = "OLD:NEW")]
+    pub ports: Vec<String>,
+
+    /// Let the engine download an image the backup holds only by name.
+    /// Uses the network and the engine's own registry sign-in.
+    #[arg(long)]
+    pub pull: bool,
+
+    /// What is added to a name that is taken. Default: `-restored`.
+    #[arg(long, value_name = "SUFFIX", allow_hyphen_values = true)]
+    pub suffix: Option<String>,
 }
 
 /// The job a plan is for.
@@ -1534,6 +1661,76 @@ pub enum WslCommand {
     /// Make the job with `superbackup job add --name NAME --wsl DISTRO -d
     /// DEST`, run it with `superbackup run NAME`.
     Plan(BackupPlanArgs),
+
+    /// Say what importing a WSL backup would do, and do none of it.
+    ///
+    /// The name it would be registered under, where its disk would go, how
+    /// much room that needs, the user it would open as, and anything that
+    /// stands in the way. Reads the backup's description from the
+    /// repository and runs `wsl --list` and `wsl --version`; changes
+    /// nothing.
+    ///
+    /// Takes the same options as `wsl restore`.
+    RestorePlan(WslRestoreArgs),
+
+    /// Import a WSL backup as a distribution.
+    ///
+    /// Under a new name, given with `--as`: nothing that exists is touched,
+    /// and a name that is taken is refused.
+    ///
+    /// `--replace` unregisters the existing distribution of that name first,
+    /// which deletes its disk and everything on it. It is exported to a
+    /// file beforehand unless `--no-safety-copy` is given, and what is about
+    /// to be unregistered is printed before it happens. There is no question
+    /// to answer: the option is the consent. A distribution that belongs to
+    /// Docker Desktop or another engine is never replaced.
+    Restore(WslRestoreArgs),
+}
+
+#[derive(Debug, Args, Clone)]
+pub struct WslRestoreArgs {
+    #[command(flatten)]
+    pub backup: WhichBackupArgs,
+
+    /// Which distribution of the backup, when it holds more than one.
+    #[arg(long, value_name = "NAME")]
+    pub distro: Option<String>,
+
+    /// The name to register it under. `restore` needs it unless `--replace`
+    /// or `--save` is given; `restore-plan` proposes the backed-up name
+    /// with `-restored` when it is left out.
+    #[arg(long = "as", value_name = "NEWNAME")]
+    pub name: Option<String>,
+
+    /// The folder for its disk. Default: a folder of its own under
+    /// superbackup's data folder; for `--replace`, where the old one was.
+    #[arg(long, value_name = "DIR", conflicts_with = "save")]
+    pub to: Option<PathBuf>,
+
+    /// Unregister the existing distribution of that name and import the
+    /// backup in its place. Without `--as`, the name it was backed up
+    /// under.
+    #[arg(long, conflicts_with = "save")]
+    pub replace: bool,
+
+    /// With `--replace`: do not export the existing distribution to a file
+    /// first.
+    #[arg(long, requires = "replace")]
+    pub no_safety_copy: bool,
+
+    /// Leave it opening as root, as every import does, instead of as the
+    /// user it opened as when it was backed up.
+    #[arg(long, conflicts_with = "save")]
+    pub as_root: bool,
+
+    /// Start it once after the import, to see that it boots.
+    #[arg(long, conflicts_with = "save")]
+    pub start: bool,
+
+    /// Import nothing: write the export, the file `wsl --export` made, to
+    /// this path, which must not exist.
+    #[arg(long, value_name = "FILE", conflicts_with = "name")]
+    pub save: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]

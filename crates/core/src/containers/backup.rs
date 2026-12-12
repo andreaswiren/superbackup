@@ -279,7 +279,7 @@ pub struct Survey {
 }
 
 /// One request, with a deadline of its own.
-async fn within<T>(
+pub(crate) async fn within<T>(
     limit: Duration,
     what: &str,
     request: impl std::future::Future<Output = Result<T, EngineError>>,
@@ -519,7 +519,7 @@ pub async fn back_up(request: BackupRequest<'_>) -> Result<Backup, BackupError> 
 }
 
 /// Race a read against the run being stopped.
-async fn cancellable<T>(
+pub(crate) async fn cancellable<T>(
     cancel: &CancelToken,
     work: impl std::future::Future<Output = T>,
 ) -> Result<T, BackupError> {

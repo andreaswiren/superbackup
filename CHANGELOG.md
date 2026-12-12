@@ -280,6 +280,75 @@ Nothing yet.
   service — `superbackup config show` lists them under `containers.` — and a
   new job starts from them.
 
+- **A containers or WSL backup can be put back, from the command line.**
+  The window does not offer this yet.
+
+  ```
+  superbackup containers restore-plan shop      # what a restore would do; changes nothing
+  superbackup containers restore shop           # beside what is there, under new names
+  superbackup containers restore shop --replace # removes the containers and deletes their volumes first
+  superbackup containers restore shop --extract D:\shop-files
+  superbackup wsl restore-plan ubuntu
+  superbackup wsl restore ubuntu --as Ubuntu-2
+  ```
+
+  **The plan comes first.** `containers restore-plan` and `wsl restore-plan`
+  read the backup's index and the engine (or `wsl --list`) and say what a
+  restore would create, what is already there and is used as it is, what is
+  in the way and each way past it, how much room it needs and how much there
+  is. They change nothing. `restore` makes the same plan, prints it, and
+  goes on only if nothing in it is a refusal.
+
+  **A restore adds; it removes only when told to.** Without `--replace`, a
+  container or volume whose name is taken is restored as `NAME-restored`,
+  what is there is not stopped or touched, and a volume that a container
+  outside the restore is using is refused. Containers are created stopped
+  unless `--start` is given; `--port OLD:NEW` moves a published port that is
+  taken. With `--replace`, the containers of that name are stopped and
+  removed and **their volumes deleted** before the backup's are put in their
+  place; nothing keeps a copy of a deleted volume. There is no question to
+  answer: the flag is the answer, the plan names each thing that will go,
+  `restore` prints those names again before it sends anything, and the
+  background service refuses a request that would remove something the
+  request does not name.
+
+  Also: `--volumes-only` (new volumes, no containers), `--image-only`,
+  `--only NAME` to restore some of a backup's containers, `--pull` to let the
+  engine download an image the backup kept by name only, and `--extract DIR`,
+  which needs no engine: it writes the backup out as ordinary files — each
+  container's description, each volume's files, the images — into a new or
+  empty folder. That folder then holds the containers' environment
+  variables, values and all, and the command says so.
+
+  **A WSL backup is imported as a new distribution.** `--as NAME` says what
+  to call it and `--to DIR` where its disk goes; it opens as the user it
+  opened as when it was backed up, where the installed WSL can set that.
+  `--replace` takes the place of the distribution of that name instead: it is
+  exported first to a file under superbackup's data folder — its whole
+  filesystem, unencrypted, kept until you delete it — then unregistered,
+  which deletes its disk, then the backup is imported. `--no-safety-copy`
+  skips the export. A distribution that belongs to Docker Desktop or another
+  engine is never created or replaced. `--save FILE` writes the backup's
+  export to a file and imports nothing.
+
+  **When a restore does not finish.** `superbackup stop RUN_ID` stops one.
+  A restore that only added removes what it had made — each thing only after
+  the engine confirms it carries that restore's label — and says so. One
+  that had already removed something keeps what it restored and says what is
+  there and what is gone. Images it loaded are left. If superbackup itself
+  is killed mid-restore, the next start starts again anything the restore
+  had stopped, deletes what it had fetched from the staging folder, and says
+  what it had made; `superbackup doctor --fix` removes those of them that
+  still carry its label. A half-imported distribution is reported and never
+  unregistered for you.
+
+  Archives from a backup are treated as data that somebody else may have
+  written. Before a volume or image archive is sent to an engine, every name
+  in it is read, and none of it is sent if a name is absolute, climbs out
+  with `..`, or lies beneath a link the archive itself makes. `--extract`
+  writes ordinary files and folders only — no links, no devices, nothing
+  outside the folder, nothing over an existing file.
+
 - **Starting a job begins with one question.** `New job`, `Ctrl+N` and every
   other way of starting one open a page that asks what you want to back up:
   folders, or a dev workspace with what can be rebuilt already left out —
@@ -454,10 +523,27 @@ Nothing yet.
   on a distribution you can afford to have stopped. The sizes a second
   backup adds to a repository were measured for the design, with Kopia
   directly, and have not been measured through a job.
-- **Restoring a container or a distribution is not in this version.** A
-  backup made now is complete and documented from the inside: each snapshot
-  carries a `RESTORE.txt` saying what each file is and which `docker` and
-  `wsl` commands put it back by hand.
+- **Restoring containers and distributions: what has and has not been
+  tried.** It is in this version from the command line only; the window
+  shows no restore for these backups yet. **None of it has been run against
+  a real Docker engine or a real `wsl.exe`.** Every step — fetching, loading
+  an image, creating a network, a volume and a container, filling a volume,
+  replacing, starting, cancelling, a failure at each step, the journal and
+  what `doctor --fix` removes — is tested against stand-ins for the engine
+  and for `wsl.exe`, on Windows. `wsl --import`, `wsl --unregister` and
+  `wsl --manage --set-default-user` have never been run by this code: what
+  they do, how long an import takes, and what a cancelled one leaves behind
+  are known from Microsoft's documentation only. What an engine does with a
+  volume archive that carries device files or unusual ownership, whether a
+  recreated container behaves as its original did, and restoring onto a
+  different engine or another machine's Docker are likewise untried on real
+  ones. Not built: restoring a Compose project as a project (its containers
+  are recreated one by one; the compose files are in the backup and
+  `--extract` writes them out), a volume's driver and driver options, and a
+  copy of a volume kept before `--replace` deletes it. Try a restore first
+  without `--replace` — it only adds, under new names — and look at what it
+  made. Each snapshot still carries a `RESTORE.txt` saying what each file is
+  and which `docker` and `wsl` commands put it back by hand.
 - A containers backup leaves one thing on the engine: an empty image named
   `superbackup/helper:1`, which it builds there itself (nothing is
   downloaded) to make the never-started container it reads a volume

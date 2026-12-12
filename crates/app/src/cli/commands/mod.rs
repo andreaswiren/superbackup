@@ -1,5 +1,6 @@
 //! One module per group of commands, and the dispatcher that reaches them.
 
+mod container_restore;
 pub mod containers;
 pub mod credentials;
 pub mod data;

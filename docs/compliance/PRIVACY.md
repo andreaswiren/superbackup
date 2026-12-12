@@ -189,6 +189,10 @@ to what is running is under [What a container or WSL backup
 holds](#what-a-container-or-wsl-backup-holds) below. Without such a job,
 nothing from a container or a distribution is at any destination.
 
+Such a backup can be put back: onto an engine, as a new WSL distribution, or
+into a folder as plain files. That is under [What a restore of containers or
+a distribution does](#what-a-restore-of-containers-or-a-distribution-does).
+
 ### What is looked at, and when
 
 | What | When | How |
@@ -199,6 +203,11 @@ nothing from a container or a distribution is at any destination.
 | `wsl.exe --export DISTRO FILE` | Only by a run of a WSL job | **Stops the distribution and everything running in it**, and writes its whole filesystem to a file in the staging folder. It has its own entry point, which runs an export and nothing else |
 | `wsl.exe --distribution DISTRO --exec true` | After an export, when the distribution was running before it and the job says to start it again; and when a run that died during an export is cleaned up after | Boots the distribution. It runs `true` in it and nothing else: what was running inside before is not brought back |
 | A container's stop, pause, start and unpause; a volume's contents; an image | Only by a run of a containers job, for what the job selects | See below |
+| A repository's snapshot of containers or of a distribution | When a restore of one is planned (its index, `manifest.json`, only) and when one is run (the parts that restore needs) | Fetched with Kopia into a private folder under the staging folder, which is removed when the plan or the restore ends. See [What a restore does](#what-a-restore-of-containers-or-a-distribution-does) |
+| Creating volumes, networks and containers on an engine, loading an image, writing a volume's files; and, only when the restore was asked to replace, stopping and removing a container and deleting a volume | Only by a restore, for what its plan listed | See below |
+| `wsl.exe --import NAME FOLDER FILE` | Only by a restore of a WSL backup | Registers a new distribution and writes its disk in the folder. Its own entry point, which runs an import and nothing else |
+| `wsl.exe --unregister NAME` | Only by a restore that was asked, by name, to replace that distribution | **Deletes the distribution's disk and everything on it.** Its own entry point; refused for a distribution that belongs to a container engine |
+| `wsl.exe --manage NAME --set-default-user USER` | After an import, to make the distribution open as the user it opened as when it was backed up | Its own entry point. Starts the distribution briefly, as that command does |
 | The registry under `HKCU\Software\Microsoft\Windows\CurrentVersion\Lxss`, and the size of each distribution's disk file | When WSL is listed | Read. Nothing is written, and no distribution is started by being looked at |
 | `PATH`, for a `docker` command | With the above | Looked up. Not run |
 
@@ -285,6 +294,76 @@ itself, with no registry involved, named `superbackup/helper:1`. That image
 stays: superbackup removes no image. A backup contacts no registry and never
 asks the engine to pull anything; the only thing it talks to is the engine's
 own pipe or socket.
+
+### What a restore of containers or a distribution does
+
+Nothing here happens unless you run a restore: from the command line in this
+version (`superbackup containers restore`, `superbackup wsl restore`); the
+window does not offer it yet.
+
+**It asks first, and changes nothing by asking.** `containers restore-plan`
+and `wsl restore-plan` fetch one small file from the repository — the
+backup's index, which holds names, sizes and the *names* of environment
+variables, not their values — read the engine or `wsl --list`, and say what a
+restore would create, what is already there, and what it would remove if you
+asked it to. A restore makes the same plan again before it does anything.
+
+**By default it only adds.** A container or volume whose name is taken is
+restored under that name with `-restored` added; what is there is not
+stopped, removed or written into. Containers are created stopped unless you
+ask for them to be started. A distribution is imported under a new name.
+
+**It removes only what you named.** Replacing a container, a volume or a
+distribution needs the option that says so on the command line, and the
+request that reaches the background service must repeat the name of each
+thing the plan said would go; the service makes the plan once more and
+refuses if anything else would be removed. A replaced volume is deleted,
+with what it held; superbackup does not copy it anywhere first. A replaced
+distribution is exported to a file first (below) unless you say not to. A
+distribution that belongs to Docker Desktop or another engine is never
+replaced.
+
+Where a restore puts things, and what protects them:
+
+| Where | What is there | Protected by |
+|---|---|---|
+| `staging/restore-<id>/` in the staging folder | The parts of the backup the restore needs — container descriptions with their environment values, volume archives, images, or a distribution's whole export — **unencrypted**, from the moment they are fetched until the restore ends | A folder private to your account, removed when the restore ends however it ends. A restore that is killed outright leaves it, and the next time superbackup starts it removes every such folder before it does anything else, and says in the activity log that it did. Until then the files are there |
+| The engine | New volumes, networks and containers, each labelled `com.superbackup.restore=<id>`; loaded images. A recreated container has the environment it had, values and all — that is what restoring it means | The engine |
+| `wsl/<name>/` in the data directory, or the folder you name | The imported distribution's disk | Filesystem permissions |
+| `wsl-replaced/<name>-before-restore-<time>.tar` in the data directory | When a distribution was replaced: **its whole filesystem as it was, unencrypted** | Filesystem permissions. **superbackup never deletes this file.** Delete it yourself once you are sure of the restore |
+| The folder you name, for "extract to a folder" | The backup's own files: every container description with its environment values, every volume's files, the images | Whatever protects that folder. The command says so when it writes it |
+| `containers/journal.jsonl` in the data directory | While a restore runs: the name of each thing it is about to make or has stopped, the engine's address, the folder of a distribution being imported. Cleared when the restore ends; kept if it is killed, so that the next start can say what was left | Filesystem permissions. No environment value or label value is written to it |
+| `events.ndjson` | That a restore ran, what it made, removed and started, by name and id | Filesystem permissions |
+
+Environment values and label values go from the repository to the staging
+folder and from there to the engine, and nowhere else: not into a plan, not
+into the activity log, not into superbackup's own log, not into a reply to
+the command line or the window, not into the journal. When an engine's
+refusal to create a container quotes one back, it is struck out before the
+message is repeated. Tests hold each of these with a marker planted in a
+container's environment.
+
+**Archives from a backup are read as data.** A volume's archive is unpacked
+by the engine, inside the volume; before it is sent, superbackup reads every
+name in it and sends none of it if any name is absolute, climbs out with
+`..`, or would land beneath a link the archive itself makes. "Extract to a
+folder" is the only case in which superbackup unpacks an archive onto this
+computer, and it writes ordinary files and folders only — never a link, a
+device or a file outside the folder you named, which must be new or empty. A
+WSL export is handed to `wsl --import` unopened.
+
+**A restore contacts a registry only if you allow it.** An image the backup
+kept by name only is downloaded by the engine, with the engine's own
+sign-in, when the restore is run with `--pull`; otherwise the restore stops
+before touching anything and says which image is missing.
+
+**After a restore that did not finish.** A restore beside what is there
+removes what it made, after the engine confirms each thing carries that
+restore's label. One that had already removed something keeps what it
+restored and says what is there and what is gone. If superbackup was killed
+mid-restore, the next start says what the journal shows it made; `doctor
+--fix` removes those things that still carry the label, and nothing else.
+superbackup never unregisters a WSL distribution to tidy up.
 
 ### What is written down
 

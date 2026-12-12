@@ -1788,6 +1788,26 @@ pub enum Conflict {
     VolumeWasCopiedLive {
         volume: String,
     },
+    /// The container mounts a named volume this backup does not hold, and a
+    /// volume of that name is on the engine. Restored beside what is there,
+    /// the new container would be attached to the volume in use now — two
+    /// databases on one set of files. Not done.
+    VolumeSharedWithExisting {
+        volume: String,
+        container: String,
+    },
+    /// The same, when the container is being replaced: the volume on the
+    /// engine stays exactly as it is and the new container uses it.
+    VolumeKeptAsIs {
+        volume: String,
+        container: String,
+    },
+    /// The container mounts a named volume this backup does not hold and
+    /// the engine does not have: the engine makes an empty one.
+    VolumeStartsEmpty {
+        volume: String,
+        container: String,
+    },
     /// Written by a newer superbackup; some parts may not be restored.
     FromNewerVersion,
 }
@@ -1795,7 +1815,12 @@ pub enum Conflict {
 impl Conflict {
     /// Whether the plan cannot be run until this is resolved.
     pub fn is_blocking(&self) -> bool {
-        matches!(self, Conflict::VolumeInUseByOther { .. } | Conflict::ImageMissing { .. })
+        matches!(
+            self,
+            Conflict::VolumeInUseByOther { .. }
+                | Conflict::ImageMissing { .. }
+                | Conflict::VolumeSharedWithExisting { .. }
+        )
     }
 
     pub fn message(&self) -> String {
@@ -1851,6 +1876,20 @@ impl Conflict {
             Conflict::VolumeWasCopiedLive { volume } => format!(
                 "The volume {volume} was copied while in use. Files that were being written \
                  at that moment may be damaged."
+            ),
+            Conflict::VolumeSharedWithExisting { volume, container } => format!(
+                "{container} uses the volume {volume}, which is not in this backup, and a volume \
+                 of that name is on the engine. Restored beside what is there, {container} \
+                 would be attached to the volume in use now, so it is not created. Restore it \
+                 on an engine that has no volume {volume}, or replace the existing container."
+            ),
+            Conflict::VolumeKeptAsIs { volume, container } => format!(
+                "The volume {volume} is not in this backup. The one on the engine is left as \
+                 it is and {container} uses it."
+            ),
+            Conflict::VolumeStartsEmpty { volume, container } => format!(
+                "The volume {volume} is not in this backup, so {container} starts with an \
+                 empty one."
             ),
             Conflict::FromNewerVersion => "This backup was made by a newer version of \
                                            superbackup. What this version understands will be \
@@ -2167,6 +2206,44 @@ pub fn plan_restore(
                 }
                 RestoreMode::Replace => record.name.clone(),
             };
+            // A named volume this plan does not restore. The engine would
+            // attach the new container to whatever has that name.
+            let mut shared = false;
+            for mount in record.mounts.iter().filter(|m| m.kind == MountKind::Volume) {
+                let Some(volume) = mount.volume.as_ref() else { continue };
+                let restored = plan
+                    .steps
+                    .iter()
+                    .any(|s| matches!(s, RestoreStep::CreateVolume { from, .. } if from == volume));
+                // An anonymous volume is the engine's to make afresh.
+                if restored || is_anonymous_volume_name(volume) {
+                    continue;
+                }
+                let exists = target.volumes.iter().any(|v| v.name == *volume);
+                let conflict = match (exists, replace) {
+                    (true, false) => {
+                        shared = true;
+                        Conflict::VolumeSharedWithExisting {
+                            volume: volume.clone(),
+                            container: record.name.clone(),
+                        }
+                    }
+                    (true, true) => Conflict::VolumeKeptAsIs {
+                        volume: volume.clone(),
+                        container: record.name.clone(),
+                    },
+                    (false, _) => Conflict::VolumeStartsEmpty {
+                        volume: volume.clone(),
+                        container: record.name.clone(),
+                    },
+                };
+                if !plan.conflicts.contains(&conflict) {
+                    plan.conflicts.push(conflict);
+                }
+            }
+            if shared {
+                continue;
+            }
             taken.insert(name.clone());
 
             let mut ports: BTreeMap<u16, u16> = BTreeMap::new();
@@ -2222,6 +2299,12 @@ pub fn plan_restore(
     plan.destructive = plan.steps.iter().any(RestoreStep::is_destructive);
     plan.blocked = plan.conflicts.iter().any(Conflict::is_blocking);
     plan
+}
+
+/// Whether a volume's name is one the engine invents for a volume nobody
+/// named: 64 hex digits.
+pub fn is_anonymous_volume_name(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Containers in the order to create and start them: what others depend on

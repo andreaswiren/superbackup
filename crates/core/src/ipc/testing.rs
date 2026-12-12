@@ -59,6 +59,7 @@ pub struct MockHandler {
     panic_on: Mutex<Option<String>>,
     /// Refuse to open new subscriptions.
     refuse_subscriptions: AtomicBool,
+    restores_fail: AtomicBool,
     /// Stalled handlers that were dropped before their sleep finished — i.e.
     /// tasks the transport actually aborted rather than merely stopped waiting
     /// for.
@@ -84,6 +85,9 @@ struct MockState {
     secret_refs: Vec<SecretRef>,
     /// The machine's display label, so a rename can be observed.
     machine_label: Option<String>,
+    /// Every restore that was accepted: the command, and what its request
+    /// named as allowed to be removed.
+    restores: Vec<(String, Vec<String>)>,
 }
 
 impl Default for MockHandler {
@@ -121,6 +125,7 @@ impl MockHandler {
             stall: Mutex::new(None),
             panic_on: Mutex::new(None),
             refuse_subscriptions: AtomicBool::new(false),
+            restores_fail: AtomicBool::new(false),
             aborted: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -136,6 +141,13 @@ impl MockHandler {
     /// How many times a command was dispatched.
     pub fn calls(&self, command: &str) -> u32 {
         self.state.lock().map(|s| s.calls.get(command).copied().unwrap_or(0)).unwrap_or(0)
+    }
+
+    /// Every containers and WSL restore that was accepted, in order: the
+    /// command, and the `replaces` its request carried. How a test sees that
+    /// a client sent back what the plan showed and nothing else.
+    pub fn restores_asked(&self) -> Vec<(String, Vec<String>)> {
+        self.state.lock().map(|s| s.restores.clone()).unwrap_or_default()
     }
 
     /// Every command that has been dispatched, with counts.
@@ -179,6 +191,13 @@ impl MockHandler {
     }
 
     /// Make `subscribe` fail.
+    /// Make every containers and WSL restore that is accepted from now on
+    /// end the way one that broke half-way does: a `containers.restore_left`
+    /// warning naming what it made, then `restore.failed`.
+    pub fn fail_restores(&self, fail: bool) {
+        self.restores_fail.store(fail, Ordering::Relaxed);
+    }
+
     pub fn refuse_subscriptions(&self, refuse: bool) {
         self.refuse_subscriptions.store(refuse, Ordering::Relaxed);
     }
@@ -328,6 +347,53 @@ impl MockHandler {
 
     fn started() -> StartedReply {
         StartedReply { run_id: Uuid::new_v4(), started: true, note: None }
+    }
+
+    /// Say, a moment from now, that a restore began and ended well: the
+    /// three events a real one ends with, under its run id. A client that
+    /// subscribed before it asked sees them; so does one that asks `status`
+    /// afterwards, which is where the real daemon keeps recent events.
+    fn finish_restore_soon(
+        &self,
+        run_id: Uuid,
+        kind: &'static str,
+        text: &'static str,
+        field: &'static str,
+        result: serde_json::Value,
+    ) {
+        let events = self.events.clone();
+        let fails = self.restores_fail.load(Ordering::Relaxed);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let say = |event: crate::state::Event| {
+                let _ = events.send(StreamItem::Event { event: Box::new(event.with_run(run_id)) });
+            };
+            say(crate::state::Event::info("restore.started", "The mock began a restore."));
+            say(crate::state::Event::info("restore.phase", "Restoring the mock backup: fetching.")
+                .with_field("phase", "stage"));
+            if fails {
+                let left = serde_json::json!({
+                    "made": [{ "kind": "volume", "name": "shop_db-restored", "id": null, "from": "shop_db" }],
+                    "removed": [],
+                    "undone": false,
+                });
+                say(crate::state::Event::warn(
+                    "containers.restore_left",
+                    "The restore of the mock backup did not finish. It made the volume \
+                     shop_db-restored, which is still there.",
+                )
+                .with_field("left", left.clone()));
+                say(crate::state::Event::error(
+                    "restore.failed",
+                    "The engine stopped answering while the volume was being filled.",
+                )
+                .with_field("cancelled", false)
+                .with_field("left", left));
+                return;
+            }
+            say(crate::state::Event::info(kind, text).with_field(field, result));
+            say(crate::state::Event::info("restore.finished", text));
+        });
     }
 }
 
@@ -1965,6 +2031,189 @@ impl Handler for MockHandler {
         })
     }
 
+    async fn container_restore_plan(
+        &self,
+        _ctx: &RequestContext,
+        job: Option<String>,
+        _destination: Option<String>,
+        snapshot: Option<String>,
+        _engine: Option<String>,
+        only: Option<Vec<String>>,
+        options: Option<Box<ContainerRestoreOptions>>,
+    ) -> Result<ContainerRestorePlanReply> {
+        let _guard = self.enter("containers.restore_plan").await?;
+        if job.is_none() && snapshot.is_none() {
+            return Err(Error::Validation("give a job, or a destination and a snapshot".into()));
+        }
+        let options = options.map(|o| *o).unwrap_or_default();
+        mock_container_restore_plan(&options, only.as_deref().unwrap_or_default())
+    }
+
+    async fn container_restore(
+        &self,
+        _ctx: &RequestContext,
+        job: Option<String>,
+        _destination: Option<String>,
+        snapshot: Option<String>,
+        _engine: Option<String>,
+        only: Option<Vec<String>>,
+        options: Option<Box<ContainerRestoreOptions>>,
+        replaces: Option<Vec<String>>,
+    ) -> Result<StartedReply> {
+        let _guard = self.enter("containers.restore").await?;
+        if job.is_none() && snapshot.is_none() {
+            return Err(Error::Validation("give a job, or a destination and a snapshot".into()));
+        }
+        let options = options.map(|o| *o).unwrap_or_default();
+        let plan = mock_container_restore_plan(&options, only.as_deref().unwrap_or_default())?;
+        if let Some(refusal) = plan.refusal.clone() {
+            return Err(Error::Validation(refusal));
+        }
+        if let Some(refusal) = crate::containers::restore::unnamed_refusal(
+            &plan.replaces,
+            replaces.as_deref().unwrap_or_default(),
+        ) {
+            return Err(Error::Validation(refusal));
+        }
+        if let Ok(mut s) = self.state.lock() {
+            s.restores.push(("containers.restore".into(), replaces.clone().unwrap_or_default()));
+        }
+        let run_id = Uuid::new_v4();
+        let made: Vec<crate::containers::restore::ThingRow> = plan
+            .items
+            .iter()
+            .filter(|item| item.sign == "+" && item.kind != "image" && item.kind != "file")
+            .map(|item| crate::containers::restore::ThingRow {
+                kind: item.kind.clone(),
+                name: item.name.clone(),
+                id: (item.kind == "container").then(|| "3".repeat(64)),
+                from: item.from.clone(),
+            })
+            .collect();
+        let removed = plan
+            .items
+            .iter()
+            .filter(|item| item.sign == "-")
+            .map(|item| crate::containers::restore::ThingRow {
+                kind: item.kind.clone(),
+                name: item.name.clone(),
+                id: None,
+                from: None,
+            })
+            .collect();
+        let result = crate::containers::restore::Restored {
+            made,
+            images: Vec::new(),
+            removed,
+            started: plan.starts.clone(),
+            not_started: Vec::new(),
+            warnings: plan.warnings.clone(),
+            notes: plan.notes.clone(),
+        };
+        if options.choice == crate::containers::restore::RestoreChoice::Extract {
+            let folder =
+                options.target.as_ref().map(|t| t.display().to_string()).unwrap_or_default();
+            let extracted = crate::containers::restore::ExtractedReply {
+                folder,
+                volumes: vec![crate::containers::restore::ExtractedVolume {
+                    name: "shop_db".into(),
+                    path: "volumes/shop_db-4e5f6a7b".into(),
+                    files: 1204,
+                    bytes: 48 * 1024 * 1024,
+                    skipped: 3,
+                    unusable_names: 0,
+                }],
+                files: vec!["containers/shop-db-1-0a1b2c3d/inspect.json".into()],
+                warnings: Vec::new(),
+            };
+            self.finish_restore_soon(
+                run_id,
+                "containers.restored",
+                "The mock wrote the containers backup into a folder.",
+                "extracted",
+                serde_json::to_value(&extracted).unwrap_or_default(),
+            );
+        } else {
+            self.finish_restore_soon(
+                run_id,
+                "containers.restored",
+                "The mock restored the containers backup.",
+                "result",
+                serde_json::to_value(&result).unwrap_or_default(),
+            );
+        }
+        Ok(StartedReply { run_id, started: true, note: None })
+    }
+
+    async fn wsl_restore_plan(
+        &self,
+        _ctx: &RequestContext,
+        job: Option<String>,
+        _destination: Option<String>,
+        snapshot: Option<String>,
+        distro: Option<String>,
+        options: Option<Box<WslRestoreOptions>>,
+    ) -> Result<WslRestorePlanReply> {
+        let _guard = self.enter("wsl.restore_plan").await?;
+        if job.is_none() && snapshot.is_none() {
+            return Err(Error::Validation("give a job, or a destination and a snapshot".into()));
+        }
+        let options = options.map(|o| *o).unwrap_or_default();
+        Ok(mock_wsl_restore_plan(&options, distro.as_deref()))
+    }
+
+    async fn wsl_restore(
+        &self,
+        _ctx: &RequestContext,
+        job: Option<String>,
+        _destination: Option<String>,
+        snapshot: Option<String>,
+        distro: Option<String>,
+        options: Option<Box<WslRestoreOptions>>,
+        replaces: Option<Vec<String>>,
+    ) -> Result<StartedReply> {
+        let _guard = self.enter("wsl.restore").await?;
+        if job.is_none() && snapshot.is_none() {
+            return Err(Error::Validation("give a job, or a destination and a snapshot".into()));
+        }
+        let options = options.map(|o| *o).unwrap_or_default();
+        let plan = mock_wsl_restore_plan(&options, distro.as_deref());
+        if let Some(refusal) = plan.refusal.clone() {
+            return Err(Error::Validation(refusal));
+        }
+        let replaces = replaces.unwrap_or_default();
+        if let Some(row) = plan.replaces.iter().find(|row| !replaces.contains(&row.key)) {
+            return Err(Error::Validation(format!(
+                "Nothing was changed. This restore would unregister the distribution {}, and \
+                 the request did not name it. Ask for the plan again and confirm what it shows.",
+                row.key.trim_start_matches("distro:")
+            )));
+        }
+        if let Ok(mut s) = self.state.lock() {
+            s.restores.push(("wsl.restore".into(), replaces.clone()));
+        }
+        let run_id = Uuid::new_v4();
+        let result = crate::containers::wsl_restore::WslRestored {
+            distro: plan.distro.clone(),
+            name: plan.name.clone(),
+            location: plan.location.clone(),
+            replaced: !plan.replaces.is_empty(),
+            safety_copy: plan.safety_copy.clone(),
+            opens_as: plan.opens_as.clone(),
+            started: options.start,
+            warnings: plan.warnings.clone(),
+            notes: plan.notes.clone(),
+        };
+        self.finish_restore_soon(
+            run_id,
+            "wsl.restored",
+            "The mock imported the distribution.",
+            "result",
+            serde_json::to_value(&result).unwrap_or_default(),
+        );
+        Ok(StartedReply { run_id, started: true, note: None })
+    }
+
     fn event_stream(
         &self,
         _ctx: &RequestContext,
@@ -1989,6 +2238,502 @@ pub const MOCK_CONTAINER: &str = "1111111111111111111111111111111111111111111111
 /// The id of the mock's stopped container, `scratch`.
 pub const MOCK_STOPPED_CONTAINER: &str =
     "2222222222222222222222222222222222222222222222222222222222222222";
+
+/// The snapshot the mock's restore plans are about.
+pub const MOCK_SNAPSHOT: &str = "k8f3a2c41d9e07b65a1c2d3e4f5061728";
+
+fn mock_engine_note() -> crate::containers::restore::EngineNote {
+    crate::containers::restore::EngineNote {
+        label: "Docker Desktop".into(),
+        endpoint: MOCK_ENGINE.into(),
+        context: Some("desktop-linux".into()),
+        os: "linux".into(),
+        arch: "amd64".into(),
+        version: "27.3.1".into(),
+    }
+}
+
+/// What the mock says restoring its one backup would do: `shop-db-1`, its
+/// volume `shop_db` and its image, onto an engine that still has all three.
+fn mock_container_restore_plan(
+    options: &ContainerRestoreOptions,
+    only: &[String],
+) -> Result<ContainerRestorePlanReply> {
+    use crate::containers::restore::{
+        PlanCheck, PlanChoice, PlanItem, ReplaceRow, RestoreChoice, RestoreStepRow,
+    };
+    options.validate().map_err(Error::Validation)?;
+    if let Some(unknown) = only.iter().find(|name| name.as_str() != "shop-db-1") {
+        return Err(Error::Validation(format!(
+            "This backup holds no container called {unknown:?}. It holds: shop-db-1."
+        )));
+    }
+    let item =
+        |sign: &str, kind: &str, name: &str, from: Option<&str>, detail: &str, bytes| PlanItem {
+            sign: sign.into(),
+            kind: kind.into(),
+            name: name.into(),
+            from: from.map(str::to_string),
+            detail: detail.into(),
+            bytes,
+        };
+    let step = |kind: &str, target: &str, text: &str| RestoreStepRow {
+        kind: kind.into(),
+        target: target.into(),
+        text: text.into(),
+    };
+    let check =
+        |code: &str, level: &str, target: &str, text: &str, choices: &[(&str, &str)]| PlanCheck {
+            code: code.into(),
+            level: level.into(),
+            target: target.into(),
+            text: text.into(),
+            choices: choices
+                .iter()
+                .map(|(option, text)| PlanChoice { option: (*option).into(), text: (*text).into() })
+                .collect(),
+        };
+    const VOLUME: u64 = 50_331_648;
+    let staging = "/var/lib/superbackup/staging/restore-(this run)";
+    let mut plan = ContainerRestorePlanReply {
+        choice: options.choice,
+        snapshot: MOCK_SNAPSHOT.into(),
+        taken_at: "2026-12-01T02:00:07Z".into(),
+        summary: "1 container (shop), 1 volume, 1 image".into(),
+        backed_up_on: mock_engine_note(),
+        restoring_to: Some(mock_engine_note()),
+        same_engine: true,
+        staging_bytes: VOLUME + VOLUME / 100 + 64 * 1024 * 1024,
+        staging_free_bytes: Some(200_000_000_000),
+        staging_dir: staging.into(),
+        ..ContainerRestorePlanReply::default()
+    };
+    plan.checks.push(check("engine", "ok", MOCK_ENGINE, "Docker Desktop is running.", &[]));
+    let fetch = step("stage", "", &format!("Fetch 48.0 MB of the backup into {staging}"));
+    let space = check(
+        "space",
+        "ok",
+        staging,
+        &format!("112.5 MB is needed in {staging} to fetch the backup; 186.3 GB is free."),
+        &[],
+    );
+    match options.choice {
+        RestoreChoice::AsNew => {
+            let container = format!("shop-db-1{}", options.container_suffix);
+            let volume = format!("shop_db{}", options.volume_suffix);
+            plan.items = vec![
+                item("=", "image", "postgres:16", None, "already on the engine", None),
+                item("=", "network", "shop_default", None, "already there, used as it is", None),
+                item(
+                    "+",
+                    "volume",
+                    &volume,
+                    Some("shop_db"),
+                    "a new volume, filled from the backup",
+                    Some(VOLUME),
+                ),
+                item("+", "container", &container, Some("shop-db-1"), "created stopped", None),
+            ];
+            plan.steps = vec![
+                fetch,
+                step("create_volume", &volume, &format!("Create the volume {volume}")),
+                step("fill_volume", &volume, &format!("Fill {volume} from the backup (48.0 MB)")),
+                step("create_container", &container, &format!("Create the container {container}")),
+            ];
+            plan.checks.push(check(
+                "volume",
+                "info",
+                &volume,
+                &format!(
+                    "A volume named shop_db already exists, so this one is restored as {volume}."
+                ),
+                &[("choice=replace", "Replace what is there instead")],
+            ));
+            plan.checks.push(check(
+                "name",
+                "info",
+                &container,
+                &format!(
+                    "A container named shop-db-1 already exists, so this one is restored as \
+                     {container}."
+                ),
+                &[("choice=replace", "Replace what is there instead")],
+            ));
+            match options.ports.get(&5432) {
+                Some(port) => {
+                    plan.checks.push(check(
+                        "port",
+                        "ok",
+                        &container,
+                        &format!("Port 5432 is published as {port} instead."),
+                        &[],
+                    ));
+                    if options.start {
+                        plan.steps.push(step("start", &container, &format!("Start {container}")));
+                        plan.starts.push(container.clone());
+                    }
+                }
+                None => {
+                    plan.checks.push(check(
+                        "port",
+                        "warning",
+                        &container,
+                        &format!(
+                            "Port 5432 is already used by shop-db-1, so {container} is created \
+                             but not started."
+                        ),
+                        &[
+                            ("ports", "Publish it on another port"),
+                            ("start=false", "Create it and leave it stopped"),
+                        ],
+                    ));
+                    if options.start {
+                        plan.left_stopped.push(container.clone());
+                    }
+                }
+            }
+            if !options.start {
+                plan.notes.push(
+                    "Nothing is started. Containers are created stopped, for you to look at first."
+                        .into(),
+                );
+            }
+            plan.checks.push(check(
+                "image",
+                "ok",
+                "postgres:16",
+                "postgres:16 is already on the engine.",
+                &[],
+            ));
+            plan.checks.push(check(
+                "network",
+                "ok",
+                "shop_default",
+                "The network shop_default exists and is used as it is.",
+                &[],
+            ));
+            plan.engine_bytes = VOLUME;
+            plan.checks.push(space);
+        }
+        RestoreChoice::Replace => {
+            plan.items = vec![
+                item("=", "image", "postgres:16", None, "already on the engine", None),
+                item("=", "network", "shop_default", None, "already there, used as it is", None),
+                item("-", "container", "shop-db-1", None, "stopped and removed", None),
+                item(
+                    "-",
+                    "volume",
+                    "shop_db",
+                    None,
+                    "deleted, with everything in it",
+                    Some(VOLUME),
+                ),
+                item(
+                    "+",
+                    "volume",
+                    "shop_db",
+                    None,
+                    "a new volume, filled from the backup",
+                    Some(VOLUME),
+                ),
+                item("+", "container", "shop-db-1", None, "created stopped", None),
+            ];
+            plan.steps = vec![
+                fetch,
+                step("stop", "shop-db-1", "Stop shop-db-1"),
+                step("remove_container", "shop-db-1", "Remove the container shop-db-1"),
+                step("remove_volume", "shop_db", "Delete the volume shop_db"),
+                step("create_volume", "shop_db", "Create the volume shop_db"),
+                step("fill_volume", "shop_db", "Fill shop_db from the backup (48.0 MB)"),
+                step("create_container", "shop-db-1", "Create the container shop-db-1"),
+            ];
+            if options.start {
+                plan.steps.push(step("start", "shop-db-1", "Start shop-db-1"));
+                plan.starts.push("shop-db-1".into());
+            }
+            plan.replaces = vec![
+                ReplaceRow {
+                    key: "container:shop-db-1".into(),
+                    text: "The container shop-db-1 is stopped and removed.".into(),
+                },
+                ReplaceRow {
+                    key: "volume:shop_db".into(),
+                    text: "The volume shop_db and everything in it is deleted.".into(),
+                },
+            ];
+            plan.checks.push(check(
+                "name",
+                "destructive",
+                "shop-db-1",
+                "The existing container shop-db-1 is stopped and removed. There is no undo.",
+                &[("choice=as_new", "Restore beside it instead")],
+            ));
+            plan.checks.push(check(
+                "volume",
+                "destructive",
+                "shop_db",
+                "The existing volume shop_db is deleted, with everything in it. There is no undo.",
+                &[("choice=as_new", "Restore beside it instead")],
+            ));
+            plan.engine_bytes = VOLUME;
+            plan.checks.push(space);
+        }
+        RestoreChoice::VolumesOnly if options.replace_volumes => {
+            plan.checks.push(check(
+                "volume",
+                "blocked",
+                "shop_db",
+                "The volume shop_db is in use by the container shop-db-1, which this restore does not replace. Stop and remove that container yourself, or choose replace.",
+                &[("choice=replace", "Replace shop-db-1 and its volumes")],
+            ));
+            plan.refusal = Some(
+                "Nothing was changed. The volume shop_db is in use by the container shop-db-1, \
+                 which this restore does not replace. Stop and remove that container yourself, \
+                 or choose replace."
+                    .into(),
+            );
+        }
+        RestoreChoice::VolumesOnly => {
+            let volume = format!("shop_db{}", options.volume_suffix);
+            plan.items = vec![item(
+                "+",
+                "volume",
+                &volume,
+                Some("shop_db"),
+                "a new volume, filled from the backup",
+                Some(VOLUME),
+            )];
+            plan.steps = vec![
+                fetch,
+                step("create_volume", &volume, &format!("Create the volume {volume}")),
+                step("fill_volume", &volume, &format!("Fill {volume} from the backup (48.0 MB)")),
+            ];
+            plan.engine_bytes = VOLUME;
+            plan.checks.push(space);
+        }
+        RestoreChoice::ImagesOnly => {
+            plan.items =
+                vec![item("=", "image", "postgres:16", None, "already on the engine", None)];
+            plan.staging_bytes = 64 * 1024 * 1024;
+            plan.notes.push(
+                "There is nothing to do: everything this would restore is already there.".into(),
+            );
+        }
+        RestoreChoice::Extract => {
+            let folder =
+                options.target.as_ref().map(|t| t.display().to_string()).unwrap_or_default();
+            plan.restoring_to = None;
+            plan.same_engine = false;
+            plan.checks.clear();
+            plan.items = vec![
+                item(
+                    "+",
+                    "folder",
+                    &folder,
+                    None,
+                    "ordinary files and folders; nothing on any engine is touched",
+                    None,
+                ),
+                item(
+                    "+",
+                    "file",
+                    "containers/shop-db-1-0a1b2c3d/inspect.json",
+                    None,
+                    "as recorded",
+                    None,
+                ),
+                item(
+                    "+",
+                    "volume",
+                    "volumes/shop_db-4e5f6a7b",
+                    Some("shop_db"),
+                    "the files of the volume shop_db",
+                    Some(VOLUME),
+                ),
+            ];
+            plan.steps = vec![
+                fetch,
+                step(
+                    "write_folder",
+                    "containers/shop-db-1-0a1b2c3d/inspect.json",
+                    "Write containers/shop-db-1-0a1b2c3d/inspect.json",
+                ),
+                step(
+                    "write_folder",
+                    "volumes/shop_db-4e5f6a7b",
+                    "Unpack the volume shop_db into volumes/shop_db-4e5f6a7b",
+                ),
+            ];
+            plan.checks.push(check(
+                "folder",
+                "ok",
+                &folder,
+                &format!("{folder} does not exist yet and is made."),
+                &[],
+            ));
+            plan.checks.push(space);
+            plan.notes.push(
+                "The descriptions written to the folder hold each container's environment \
+                 variables, which is where its passwords are. Keep the folder as private as \
+                 the backup."
+                    .into(),
+            );
+        }
+    }
+    Ok(plan)
+}
+
+/// What the mock says restoring its one WSL backup would do: `Ubuntu`, onto
+/// a machine that still has an `Ubuntu`.
+fn mock_wsl_restore_plan(options: &WslRestoreOptions, distro: Option<&str>) -> WslRestorePlanReply {
+    use crate::containers::restore::{PlanCheck, PlanChoice, ReplaceRow, RestoreStepRow};
+    use crate::containers::wsl_restore::WslRestoreChoice;
+    let step = |kind: &str, target: &str, text: String| RestoreStepRow {
+        kind: kind.into(),
+        target: target.into(),
+        text,
+    };
+    let check = |code: &str, level: &str, target: &str, text: String| PlanCheck {
+        code: code.into(),
+        level: level.into(),
+        target: target.into(),
+        text,
+        choices: Vec::new(),
+    };
+    const ARCHIVE: u64 = 3 * 1024 * 1024 * 1024;
+    let staging = "/var/lib/superbackup/staging";
+    let mut plan = WslRestorePlanReply {
+        choice: options.choice,
+        snapshot: MOCK_SNAPSHOT.into(),
+        taken_at: "2026-12-01T03:00:11Z".into(),
+        distro: "Ubuntu".into(),
+        wsl_then: Some("2.4.11".into()),
+        wsl_now: Some("2.4.11".into()),
+        archive_bytes: Some(ARCHIVE),
+        disk_bytes: Some(8 * 1024 * 1024 * 1024),
+        staging_bytes: Some(ARCHIVE + ARCHIVE / 100 + 64 * 1024 * 1024),
+        staging_free_bytes: Some(200_000_000_000),
+        staging_dir: staging.into(),
+        ..WslRestorePlanReply::default()
+    };
+    macro_rules! refuse {
+        ($($arg:tt)*) => {{
+            plan.refusal = Some(format!("Nothing was changed. {}", format!($($arg)*)));
+            return plan;
+        }};
+    }
+    if let Some(wanted) = distro.filter(|d| !d.eq_ignore_ascii_case("Ubuntu")) {
+        refuse!("This backup holds no distribution called {wanted:?}. It holds: Ubuntu.");
+    }
+    if options.choice == WslRestoreChoice::SaveExport {
+        let Some(target) = &options.target else {
+            refuse!("Saving the export needs a file to write.");
+        };
+        plan.location = target.display().to_string();
+        plan.steps = vec![
+            step("stage", "", format!("Fetch the export of Ubuntu (3.0 GB) into {staging}")),
+            step("save_file", &plan.location.clone(), format!("Write it to {}", plan.location)),
+        ];
+        return plan;
+    }
+    let replace = options.choice == WslRestoreChoice::Replace;
+    let wanted = options.name.clone().unwrap_or_else(|| {
+        if replace {
+            "Ubuntu".into()
+        } else {
+            "Ubuntu-restored".into()
+        }
+    });
+    let name = match crate::containers::wsl::DistroName::parse(&wanted) {
+        Ok(name) => name.to_string(),
+        Err(e) => refuse!("{e}"),
+    };
+    plan.name = name.clone();
+    if name.to_ascii_lowercase().starts_with("docker-desktop") {
+        refuse!("{}", crate::containers::wsl_restore::engine_refusal(&name, "Docker Desktop"));
+    }
+    plan.location = options
+        .location
+        .as_ref()
+        .map(|l| l.display().to_string())
+        .unwrap_or_else(|| format!("/var/lib/superbackup/wsl/{name}"));
+    plan.opens_as = options.default_user.then(|| "ada".to_string());
+    let exists = name.eq_ignore_ascii_case("Ubuntu");
+    plan.steps.push(step(
+        "stage",
+        "",
+        format!("Fetch the export of Ubuntu (3.0 GB) into {staging}"),
+    ));
+    match (exists, replace) {
+        (true, false) => {
+            let mut row = check(
+                "name",
+                "blocked",
+                &name,
+                format!(
+                    "A distribution called {name} is already registered. It is not touched. \
+                     Choose another name, or choose to replace it."
+                ),
+            );
+            row.choices = vec![
+                PlanChoice { option: "name".into(), text: "Import it under another name".into() },
+                PlanChoice { option: "choice=replace".into(), text: format!("Replace {name}") },
+            ];
+            plan.refusal = Some(format!("Nothing was changed. {}", row.text));
+            plan.checks.push(row);
+            return plan;
+        }
+        (true, true) => {
+            if options.safety_copy {
+                let safety = format!("/var/lib/superbackup/wsl-replaced/{name}-before-restore.tar");
+                plan.steps.push(step(
+                    "safety_copy",
+                    &name,
+                    format!("Export the existing {name} to {safety} first"),
+                ));
+                plan.safety_copy = Some(safety);
+            }
+            plan.steps.push(step("unregister", &name, format!("Unregister the existing {name}")));
+            plan.checks.push(check(
+                "name",
+                "destructive",
+                &name,
+                format!(
+                    "The existing distribution {name} is unregistered, which deletes its disk \
+                     and everything in it. It is running: everything running in it ends. There \
+                     is no undo."
+                ),
+            ));
+            plan.replaces.push(ReplaceRow {
+                key: format!("distro:{name}"),
+                text: format!("The distribution {name} is unregistered and its disk deleted."),
+            });
+        }
+        (false, _) => {
+            plan.checks.push(check(
+                "name",
+                "ok",
+                &name,
+                format!("No distribution is called {name}."),
+            ));
+        }
+    }
+    plan.steps.push(step(
+        "import",
+        &name,
+        format!("Import it as {name}, with its disk in {}", plan.location),
+    ));
+    if let Some(user) = &plan.opens_as {
+        plan.steps.push(step("set_user", &name, format!("Make it open as {user}")));
+    }
+    if options.start {
+        plan.steps.push(step("start", &name, format!("Start {name} once")));
+    }
+    plan.location_bytes = Some(8 * 1024 * 1024 * 1024);
+    plan.location_free_bytes = Some(200_000_000_000);
+    plan.checks.push(check("original", "ok", "Ubuntu", "No other distribution is touched.".into()));
+    plan
+}
 
 fn mock_engine(asked: Option<String>) -> String {
     asked.unwrap_or_else(|| MOCK_ENGINE.to_string())
