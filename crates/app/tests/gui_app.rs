@@ -621,6 +621,15 @@ fn shots_named() {
     }
 }
 
+/// Write only the sheet that shows the Containers list in every built-in
+/// theme.
+#[test]
+#[ignore = "writes design/screenshots"]
+fn containers_theme_strip() {
+    let path = format!("../../design/screenshots/{}.png", gui::render::CONTAINERS_STRIP);
+    gui::render::containers_strip().save(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+}
+
 /// Write only the icon sheets, which takes seconds where the whole gallery
 /// takes minutes.
 ///

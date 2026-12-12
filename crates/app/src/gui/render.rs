@@ -1571,6 +1571,9 @@ pub const THEME_STRIP: &str = "42-theme-strip";
 /// The same for the grouped sidebar and a settings page: every row, header,
 /// chip, card, switch and combo of the sections redesign in every theme.
 pub const SECTIONS_STRIP: &str = "79b-sections-theme-strip";
+/// And for the list every Containers and WSL screen is: pills, a group row,
+/// state marks, ticked and focused rows and row actions, in every theme.
+pub const CONTAINERS_STRIP: &str = "97b-containers-theme-strip";
 
 /// Render every shot into `dir`, with the icon sheets and the theme strip
 /// beside them.
@@ -1587,7 +1590,8 @@ pub fn write_gallery(dir: &Path) -> std::io::Result<()> {
         save(name, icon_sheet(pixels_per_point))?;
     }
     save(THEME_STRIP, theme_strip())?;
-    save(SECTIONS_STRIP, sections_strip())
+    save(SECTIONS_STRIP, sections_strip())?;
+    save(CONTAINERS_STRIP, containers_strip())
 }
 
 /// A custom theme for the Appearance shots: "Graphite Warm", the one the
@@ -1656,6 +1660,24 @@ pub fn sections_strip() -> image::RgbaImage {
         setup: |app| {
             app.show_machine(fixtures::engines());
             app.go(Route::Settings(SettingsSection::Containers));
+        },
+    })
+}
+
+/// The Containers list with one row ticked and the keyboard on another, in
+/// each theme.
+pub fn containers_strip() -> image::RgbaImage {
+    strip_of(Shot {
+        name: CONTAINERS_STRIP,
+        size: STRIP_TILE,
+        dark: true,
+        refine: None,
+        setup: |app| {
+            app.show_machine(fixtures::engines());
+            app.go(Route::Containers(super::nav::ContainersPage::Containers));
+            let list = &mut app.screens.containers.containers;
+            list.ticked.insert(fixtures::CONTAINER_DEV.to_string());
+            list.focus = app.engines.containers.last().map(|c| c.id.clone());
         },
     })
 }
