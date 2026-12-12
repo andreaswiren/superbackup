@@ -3,7 +3,7 @@
   "specVersion": "1.5",
   "version": 1,
   "metadata": {
-    "timestamp": "2026-12-10T02:54:07Z",
+    "timestamp": "2026-12-12T19:01:27Z",
     "lifecycles": [
       {
         "phase": "build"
@@ -348,16 +348,16 @@
     },
     {
       "type": "library",
-      "bom-ref": "registry+https://github.com/rust-lang/crates.io-index#ab_glyph@0.2.32",
+      "bom-ref": "registry+https://github.com/rust-lang/crates.io-index#ab_glyph@0.2.33",
       "author": "Alex Butler <alexheretic@gmail.com>",
       "name": "ab_glyph",
-      "version": "0.2.32",
+      "version": "0.2.33",
       "description": "API for loading, scaling, positioning and rasterizing OpenType font glyphs.",
       "scope": "required",
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "01c0457472c38ea5bd1c3b5ada5e368271cb550be7a4ca4a0b4634e9913f6cc2"
+          "content": "b197ad61b81eb8cd7e6feaab2e6c3bbca6c3a6f0ab37555c193658a7ff2bffe9"
         }
       ],
       "licenses": [
@@ -365,7 +365,7 @@
           "expression": "Apache-2.0"
         }
       ],
-      "purl": "pkg:cargo/ab_glyph@0.2.32",
+      "purl": "pkg:cargo/ab_glyph@0.2.33",
       "externalReferences": [
         {
           "type": "vcs",
@@ -12970,16 +12970,16 @@
     },
     {
       "type": "library",
-      "bom-ref": "registry+https://github.com/rust-lang/crates.io-index#owned_ttf_parser@0.25.1",
+      "bom-ref": "registry+https://github.com/rust-lang/crates.io-index#owned_ttf_parser@0.25.3",
       "author": "Alex Butler <alexheretic@gmail.com>",
       "name": "owned_ttf_parser",
-      "version": "0.25.1",
+      "version": "0.25.3",
       "description": "ttf-parser plus support for owned data",
       "scope": "required",
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "36820e9051aca1014ddc75770aab4d68bc1e9e632f0f5627c4086bc216fb583b"
+          "content": "9940e65afd456f5d960fb31337ddc19f3ab0d29683527145bde9b68d6a1cf17f"
         }
       ],
       "licenses": [
@@ -12987,7 +12987,7 @@
           "expression": "Apache-2.0"
         }
       ],
-      "purl": "pkg:cargo/owned_ttf_parser@0.25.1",
+      "purl": "pkg:cargo/owned_ttf_parser@0.25.3",
       "externalReferences": [
         {
           "type": "vcs",
@@ -24227,10 +24227,10 @@
       ]
     },
     {
-      "ref": "registry+https://github.com/rust-lang/crates.io-index#ab_glyph@0.2.32",
+      "ref": "registry+https://github.com/rust-lang/crates.io-index#ab_glyph@0.2.33",
       "dependsOn": [
         "registry+https://github.com/rust-lang/crates.io-index#ab_glyph_rasterizer@0.1.10",
-        "registry+https://github.com/rust-lang/crates.io-index#owned_ttf_parser@0.25.1"
+        "registry+https://github.com/rust-lang/crates.io-index#owned_ttf_parser@0.25.3"
       ]
     },
     {
@@ -25398,7 +25398,7 @@
     {
       "ref": "registry+https://github.com/rust-lang/crates.io-index#epaint@0.31.1",
       "dependsOn": [
-        "registry+https://github.com/rust-lang/crates.io-index#ab_glyph@0.2.32",
+        "registry+https://github.com/rust-lang/crates.io-index#ab_glyph@0.2.33",
         "registry+https://github.com/rust-lang/crates.io-index#ahash@0.8.12",
         "registry+https://github.com/rust-lang/crates.io-index#bytemuck@1.25.2",
         "registry+https://github.com/rust-lang/crates.io-index#ecolor@0.31.1",
@@ -26846,7 +26846,7 @@
       ]
     },
     {
-      "ref": "registry+https://github.com/rust-lang/crates.io-index#owned_ttf_parser@0.25.1",
+      "ref": "registry+https://github.com/rust-lang/crates.io-index#owned_ttf_parser@0.25.3",
       "dependsOn": [
         "registry+https://github.com/rust-lang/crates.io-index#ttf-parser@0.25.1"
       ]
@@ -27436,7 +27436,7 @@
     {
       "ref": "registry+https://github.com/rust-lang/crates.io-index#sctk-adwaita@0.10.1",
       "dependsOn": [
-        "registry+https://github.com/rust-lang/crates.io-index#ab_glyph@0.2.32",
+        "registry+https://github.com/rust-lang/crates.io-index#ab_glyph@0.2.33",
         "registry+https://github.com/rust-lang/crates.io-index#log@0.4.34",
         "registry+https://github.com/rust-lang/crates.io-index#memmap2@0.9.11",
         "registry+https://github.com/rust-lang/crates.io-index#smithay-client-toolkit@0.19.2",
@@ -29280,5 +29280,5 @@
       ]
     }
   ],
-  "serialNumber": "urn:uuid:98ba8308-ab92-5f02-a8d9-ff999f0f3085"
+  "serialNumber": "urn:uuid:409745ff-e27b-5263-af77-48cc3612c646"
 }
