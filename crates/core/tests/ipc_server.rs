@@ -484,7 +484,7 @@ async fn a_request_that_cannot_be_read_is_answered_under_its_id_without_its_text
             "The request could not be read: it names a command this daemon does not know.",
         ),
         (
-            format!(r#"{{"type":"request","id":14,"body":{{"cmd":"job.run"}}}}"#),
+            r#"{"type":"request","id":14,"body":{"cmd":"job.run"}}"#.to_string(),
             14,
             "The `job.run` request could not be read: it has no `job`.",
         ),
