@@ -506,6 +506,25 @@ async fn one_container_is_stopped_started_and_restarted_by_its_id() {
     assert_eq!(events.matches("containers.started").count(), 1);
     assert_eq!(events.matches("containers.restarted").count(), 1);
     assert!(events.contains("shop-db-1"));
+
+    // Each says which container as a field of its own, and not only in its
+    // sentence: a "left stopped" notice is cleared by the name.
+    let named: Vec<(String, String)> = harness
+        .runtime
+        .recent_events()
+        .into_iter()
+        .filter(|e| e.kind.starts_with("containers.") && e.kind.ends_with("ed"))
+        .map(|e| {
+            let name = e.fields.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+            (e.kind, name)
+        })
+        .collect();
+    for kind in ["containers.started", "containers.restarted", "containers.stopped"] {
+        assert!(
+            named.contains(&(kind.to_string(), "shop-db-1".to_string())),
+            "{kind} does not name the container: {named:?}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
