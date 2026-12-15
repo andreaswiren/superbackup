@@ -1770,6 +1770,23 @@ fn a_containers_restore_beside_what_is_there_names_nothing_to_remove() {
     }
     assert!(done.stderr.contains("Waiting for the restore of shop"), "{}", done.stderr);
     assert!(!done.stderr.contains("removes"), "nothing is removed: {}", done.stderr);
+    assert!(!done.stderr.contains("copied to a file"), "nothing is deleted: {}", done.stderr);
+    // What the container would be allowed is said before the restore is sent.
+    let allowed = done
+        .stderr
+        .find(
+            "This restore creates containers that are allowed more than an ordinary container is:",
+        )
+        .unwrap_or_else(|| panic!("what a container is allowed was not said: {}", done.stderr));
+    let waiting = done.stderr.find("Waiting for the restore").expect("the wait");
+    assert!(allowed < waiting, "it is said before the restore is sent: {}", done.stderr);
+    assert!(
+        done.stderr[allowed..waiting].contains(
+            "shop-db-1-restored mounts the folder /srv/shop/conf of the computer the engine runs on"
+        ),
+        "{}",
+        done.stderr
+    );
     // A note the plan carried is not said a second time when it is done.
     assert_eq!(done.stderr.matches("Nothing is started.").count(), 1, "{}", done.stderr);
     assert_eq!(
@@ -1792,6 +1809,14 @@ fn a_containers_restore_beside_what_is_there_names_nothing_to_remove() {
     assert_ne!(refused.code, exit::OK);
     assert!(refused.stderr.contains("never-there"), "{}", refused.stderr);
     assert_eq!(harness.handler.calls("containers.restore"), before);
+
+    // Neither `--quiet` nor `--json` silences what a container is allowed.
+    for extra in ["--quiet", "--json"] {
+        let done = run(&harness, &["containers", "restore", "shop", extra]);
+        assert_eq!(done.code, exit::OK, "{extra}: {}", done.stderr);
+        assert!(done.stderr.contains("allowed more than an ordinary container"), "{extra}");
+        assert!(done.stderr.contains("mounts the folder /srv/shop/conf"), "{extra}");
+    }
 }
 
 /// Replacing: said on the command line, printed before anything is sent, and
@@ -1822,13 +1847,92 @@ fn replacing_containers_is_said_before_it_is_done_and_sent_as_the_plan_showed_it
         "the request names exactly what the plan showed"
     );
 
-    // `--quiet` and `--json` do not silence the one line that matters.
+    // Where the volume is copied first is said with it, and what the copy is.
+    let file = "shop_db-before-restore-20261201-020007.tar";
+    let kept = done
+        .stderr
+        .find("Each volume is copied to a file first. The file is not encrypted, and superbackup never deletes it:")
+        .unwrap_or_else(|| panic!("the copy was not said: {}", done.stderr));
+    assert!(said < kept && kept < waiting, "{}", done.stderr);
+    assert!(done.stderr[kept..waiting].contains(file), "{}", done.stderr);
+    // The plan shows the copy as a step, before anything is removed.
+    let copy_at = done.stdout.find("Copy the volume shop_db as it is now to").expect("the step");
+    let remove_at = done.stdout.find("Remove the container shop-db-1").expect("the removal");
+    assert!(copy_at < remove_at, "{}", done.stdout);
+    // And the outcome says where the copy is.
+    let done_at = done.stdout.find("The mock restored the containers backup.").expect("the end");
+    assert!(done.stdout[done_at..].contains("Safety copy"), "{}", done.stdout);
+    assert!(done.stdout[done_at..].contains(file), "{}", done.stdout);
+    assert!(
+        done.stderr[waiting..].contains("A safety copy is not encrypted, and superbackup never"),
+        "{}",
+        done.stderr
+    );
+
+    // `--quiet` and `--json` do not silence the lines that matter.
     for extra in ["--quiet", "--json"] {
         let done = run(&harness, &["containers", "restore", "shop", "--replace", extra]);
         assert_eq!(done.code, exit::OK, "{extra}: {}", done.stderr);
         assert!(done.stderr.contains("This restore removes"), "{extra}: {}", done.stderr);
         assert!(done.stderr.contains("shop_db"), "{extra}: {}", done.stderr);
+        assert!(done.stderr.contains("copied to a file first"), "{extra}: {}", done.stderr);
+        assert!(done.stderr.contains(file), "{extra}: {}", done.stderr);
     }
+    let done = run(&harness, &["containers", "restore", "shop", "--replace", "--json"]);
+    assert_clean_json(&done);
+    let data = done.data();
+    assert_eq!(data["plan"]["safety_copies"][0]["volume"], "shop_db");
+    assert_eq!(data["result"]["safety_copies"][0]["volume"], "shop_db");
+    assert!(data["result"]["safety_copies"][0]["file"].as_str().is_some_and(|f| f.ends_with(file)));
+
+    // Told to keep no copy: none is planned, none is made, and that is said
+    // where what is removed is said.
+    let bare = run(
+        &harness,
+        &["containers", "restore", "shop", "--replace", "--no-safety-copy", "--json"],
+    );
+    assert_clean_json(&bare);
+    let data = bare.data();
+    assert_eq!(data["plan"]["safety_copies"], serde_json::json!([]));
+    assert_eq!(data["result"]["safety_copies"], serde_json::json!([]));
+    assert!(
+        bare.stderr.contains("No copy of a deleted volume is kept (--no-safety-copy)"),
+        "{}",
+        bare.stderr
+    );
+    assert!(!bare.stderr.contains("copied to a file first"), "{}", bare.stderr);
+    let plan =
+        run(&harness, &["containers", "restore-plan", "shop", "--replace", "--no-safety-copy"]);
+    assert_eq!(plan.code, exit::OK, "{}", plan.stderr);
+    assert!(!plan.stdout.contains("Copy the volume"), "{}", plan.stdout);
+    assert!(
+        plan.stdout.contains("this backup is the only copy of what was there")
+            || plan.stderr.contains("this backup is the only copy of what was there"),
+        "{}{}",
+        plan.stdout,
+        plan.stderr
+    );
+    // The plan that keeps a copy says what the copy is.
+    let plan = run(&harness, &["containers", "restore-plan", "shop", "--replace"]);
+    assert!(plan.stdout.contains(", unencrypted"), "{}", plan.stdout);
+    assert!(
+        format!("{}{}", plan.stdout, plan.stderr)
+            .contains("That file is not encrypted, and superbackup never deletes it"),
+        "{}{}",
+        plan.stdout,
+        plan.stderr
+    );
+
+    // The option means nothing where no volume is deleted.
+    let before = harness.handler.calls("containers.restore_plan");
+    let refused = run(&harness, &["containers", "restore", "shop", "--no-safety-copy"]);
+    assert_eq!(refused.code, exit::USAGE, "{}", refused.stderr);
+    assert!(
+        refused.stderr.contains("--no-safety-copy goes with --replace or --replace-volumes"),
+        "{}",
+        refused.stderr
+    );
+    assert_eq!(harness.handler.calls("containers.restore_plan"), before);
 
     // A plan that says it would refuse is not sent to be refused.
     let before = harness.handler.calls("containers.restore");

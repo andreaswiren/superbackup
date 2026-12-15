@@ -1520,6 +1520,13 @@ pub struct ContainersRestoreArgs {
     #[arg(long, help_heading = "What to restore", requires = "volumes_only")]
     pub replace_volumes: bool,
 
+    /// With `--replace` or `--replace-volumes`: do not copy each volume to
+    /// a file on this computer before it is deleted. Without this a copy
+    /// is kept, unencrypted, in superbackup's data folder, and superbackup
+    /// never deletes it.
+    #[arg(long, help_heading = "What to restore")]
+    pub no_safety_copy: bool,
+
     /// Load the images and nothing else.
     #[arg(
         long,

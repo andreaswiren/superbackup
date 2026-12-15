@@ -2109,6 +2109,15 @@ impl Handler for MockHandler {
             not_started: Vec::new(),
             warnings: plan.warnings.clone(),
             notes: plan.notes.clone(),
+            // What the plan said would be written is what was.
+            safety_copies: plan
+                .safety_copies
+                .iter()
+                .map(|copy| crate::containers::restore::KeptCopy {
+                    bytes: Some(50_340_864),
+                    ..copy.clone()
+                })
+                .collect(),
         };
         if options.choice == crate::containers::restore::RestoreChoice::Extract {
             let folder =
@@ -2260,7 +2269,7 @@ fn mock_container_restore_plan(
     only: &[String],
 ) -> Result<ContainerRestorePlanReply> {
     use crate::containers::restore::{
-        PlanCheck, PlanChoice, PlanItem, ReplaceRow, RestoreChoice, RestoreStepRow,
+        KeptCopy, PlanCheck, PlanChoice, PlanItem, ReplaceRow, RestoreChoice, RestoreStepRow,
     };
     options.validate().map_err(Error::Validation)?;
     if let Some(unknown) = only.iter().find(|name| name.as_str() != "shop-db-1") {
@@ -2295,6 +2304,20 @@ fn mock_container_restore_plan(
         };
     const VOLUME: u64 = 50_331_648;
     let staging = "/var/lib/superbackup/staging/restore-(this run)";
+    // What the one container's recorded description asks for that an
+    // ordinary container does not have, as a real plan words it.
+    let privilege = |container: &str| {
+        check(
+            "privilege",
+            "warning",
+            container,
+            &format!(
+                "{container} mounts the folder /srv/shop/conf of the computer the engine runs \
+                 on: whatever runs in it can read everything in that folder."
+            ),
+            &[],
+        )
+    };
     let mut plan = ContainerRestorePlanReply {
         choice: options.choice,
         snapshot: MOCK_SNAPSHOT.into(),
@@ -2359,6 +2382,7 @@ fn mock_container_restore_plan(
                 ),
                 &[("choice=replace", "Replace what is there instead")],
             ));
+            plan.checks.push(privilege(&container));
             match options.ports.get(&5432) {
                 Some(port) => {
                     plan.checks.push(check(
@@ -2425,7 +2449,11 @@ fn mock_container_restore_plan(
                     "volume",
                     "shop_db",
                     None,
-                    "deleted, with everything in it",
+                    if options.safety_copy {
+                        "copied to a file on this computer, then deleted"
+                    } else {
+                        "deleted, with everything in it"
+                    },
                     Some(VOLUME),
                 ),
                 item(
@@ -2438,15 +2466,41 @@ fn mock_container_restore_plan(
                 ),
                 item("+", "container", "shop-db-1", None, "created stopped", None),
             ];
-            plan.steps = vec![
-                fetch,
-                step("stop", "shop-db-1", "Stop shop-db-1"),
+            // Stopped, then copied, and only then is anything removed.
+            let kept_in = "/var/lib/superbackup/volumes-replaced";
+            let kept_file = format!("{kept_in}/shop_db-before-restore-20261201-020007.tar");
+            plan.steps = vec![fetch, step("stop", "shop-db-1", "Stop shop-db-1")];
+            if options.safety_copy {
+                plan.steps.push(step(
+                    "safety_copy",
+                    "shop_db",
+                    &format!("Copy the volume shop_db as it is now to {kept_file}, unencrypted"),
+                ));
+                plan.safety_copies = vec![KeptCopy {
+                    volume: "shop_db".into(),
+                    file: kept_file,
+                    bytes: Some(VOLUME),
+                }];
+                plan.safety_free_bytes = Some(200_000_000_000);
+                plan.notes.push(format!(
+                    "Before a volume is deleted it is copied, as it is now, to a file in \
+                     {kept_in}. That file is not encrypted, and superbackup never deletes it: \
+                     delete it yourself once you are sure of the restore."
+                ));
+            } else {
+                plan.warnings.push(
+                    "No copy is kept of the volume shop_db before deleting. Once that is done, \
+                     this backup is the only copy of what was there."
+                        .into(),
+                );
+            }
+            plan.steps.extend([
                 step("remove_container", "shop-db-1", "Remove the container shop-db-1"),
                 step("remove_volume", "shop_db", "Delete the volume shop_db"),
                 step("create_volume", "shop_db", "Create the volume shop_db"),
                 step("fill_volume", "shop_db", "Fill shop_db from the backup (48.0 MB)"),
                 step("create_container", "shop-db-1", "Create the container shop-db-1"),
-            ];
+            ]);
             if options.start {
                 plan.steps.push(step("start", "shop-db-1", "Start shop-db-1"));
                 plan.starts.push("shop-db-1".into());
@@ -2475,8 +2529,21 @@ fn mock_container_restore_plan(
                 "The existing volume shop_db is deleted, with everything in it. There is no undo.",
                 &[("choice=as_new", "Restore beside it instead")],
             ));
+            plan.checks.push(privilege("shop-db-1"));
             plan.engine_bytes = VOLUME;
             plan.checks.push(space);
+            if options.safety_copy {
+                plan.checks.push(check(
+                    "space",
+                    "ok",
+                    kept_in,
+                    &format!(
+                        "Keeping a copy of the volume shop_db before deleting needs about 48.0 \
+                         MB in {kept_in}; 186.3 GB is free."
+                    ),
+                    &[],
+                ));
+            }
         }
         RestoreChoice::VolumesOnly if options.replace_volumes => {
             plan.checks.push(check(

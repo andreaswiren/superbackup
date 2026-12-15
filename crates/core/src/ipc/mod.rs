@@ -73,6 +73,8 @@
 //! * [`codec`] — line framing, with the size cap enforced.
 //! * [`security`] — endpoint hardening, per platform.
 //! * [`server`] — the daemon side: accept, dispatch, stream, shut down.
+//! * `unread` — what is said to a client whose line could not be read as a
+//!   request: under its id, and with nothing of the line in it.
 //! * [`client`] — the front-end side, async and blocking.
 //! * [`testing`] — a [`MockHandler`](testing::MockHandler) for tests in this
 //!   crate and in the daemon.
@@ -84,6 +86,7 @@ pub mod schema;
 pub mod security;
 pub mod server;
 pub mod testing;
+mod unread;
 
 pub use client::{AutoStart, BlockingClient, Client, Subscription};
 pub use protocol::{

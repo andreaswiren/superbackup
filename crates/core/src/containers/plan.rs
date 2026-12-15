@@ -2137,6 +2137,10 @@ pub fn plan_restore(
     }
 
     // --- destructive steps, all together and first --------------------------------
+    // Everything is stopped before anything is removed. A container that
+    // will not stop is then found while nothing is gone yet, and whatever
+    // is to be kept of a volume first is copied from one nothing is
+    // writing to, with every container still there to start again.
     for existing in &replaced {
         plan.conflicts.push(Conflict::ContainerWillBeRemoved { name: existing.name.clone() });
         if existing.state != RunState::Stopped {
@@ -2145,6 +2149,8 @@ pub fn plan_restore(
                 name: existing.name.clone(),
             });
         }
+    }
+    for existing in &replaced {
         plan.steps.push(RestoreStep::RemoveContainer {
             id: existing.id.clone(),
             name: existing.name.clone(),

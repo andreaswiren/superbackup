@@ -74,6 +74,7 @@ use super::protocol::{
     SubscribedReply, Topic,
 };
 use super::security;
+use super::unread::{unread, Unread};
 use super::Limits;
 use super::{KDF_FAILURE_DELAY, MAX_CONCURRENT_KDF, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION};
 
@@ -629,15 +630,12 @@ async fn connection_loop<H: Handler>(
                     Err(e) => {
                         // Malformed input is answered, never fatal: a client
                         // one version ahead sending an unknown command must
-                        // get a useful error, not a dropped socket.
-                        if out.send(ServerFrame::Error {
-                            id: RequestId(0),
-                            body: ErrorPayload::new(
-                                ErrorCode::Ipc,
-                                format!("malformed request: {e}"),
-                            )
-                            .with_hint("Send `{\"cmd\":\"schema\"}` for the accepted requests."),
-                        }).await.is_err() {
+                        // get a useful error, not a dropped socket. It is
+                        // answered under the id the line carried, so the
+                        // caller that is waiting hears of it, and in words
+                        // that hold nothing of the line: see `unread`.
+                        let Unread { id, body } = unread(&line, &e);
+                        if out.send(ServerFrame::Error { id, body }).await.is_err() {
                             break None;
                         }
                         continue;

@@ -313,6 +313,55 @@ impl Rig {
             .unwrap_or_default()
     }
 
+    /// The recorded description of the one container the pretend kopia
+    /// kept: the file a restore recreates the container from.
+    fn description(&self) -> PathBuf {
+        let folder = self.kept.join("containers");
+        let mut found: Vec<PathBuf> = std::fs::read_dir(&folder)
+            .unwrap_or_else(|e| panic!("{}: {e}", folder.display()))
+            .flatten()
+            .map(|entry| entry.path().join("inspect.json"))
+            .filter(|path| path.is_file())
+            .collect();
+        assert_eq!(found.len(), 1, "one container was backed up: {found:?}");
+        found.remove(0)
+    }
+
+    /// Change what the backup says of that container, as somebody who could
+    /// write to the repository might.
+    fn rewrite_description(&self, change: impl FnOnce(&mut serde_json::Value)) {
+        let path = self.description();
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).expect("read the description"))
+                .expect("the description is JSON");
+        change(&mut document);
+        std::fs::write(&path, serde_json::to_vec(&document).expect("serialise"))
+            .expect("write the description");
+    }
+
+    /// The folder a replaced volume is copied to, and the files in it.
+    fn kept_copies(&self) -> (PathBuf, Vec<String>) {
+        let folder = self.harness.paths.data_dir.join("volumes-replaced");
+        let mut names: Vec<String> = std::fs::read_dir(&folder)
+            .map(|entries| {
+                entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        (folder, names)
+    }
+
+    /// How often kopia was asked for the descriptions of a backup's
+    /// containers, on their own.
+    fn descriptions_fetched(&self) -> usize {
+        self.harness
+            .invocations()
+            .iter()
+            .filter(|args| args.contains(&"restore".to_string()))
+            .filter(|args| args.iter().any(|a| a == "kdeadbeef/containers"))
+            .count()
+    }
+
     /// Stop the daemon and read everything it wrote under its home.
     async fn written(&mut self) -> String {
         self.harness.shutdown().await.expect("a clean shutdown");
@@ -540,6 +589,24 @@ async fn nothing_is_replaced_until_the_request_repeats_what_the_plan_showed() {
     assert_eq!(keys, ["container:shop-db-1", "volume:shop_db"], "{:#?}", plan.replaces);
     assert!(plan.checks.iter().any(|c| c.level == "destructive"), "{:#?}", plan.checks);
     assert!(plan.refusal.is_none(), "a plan is not refused for what a request must confirm");
+    // The plan says the volume is copied first, where to, and what the copy is.
+    let (folder, none) = rig.kept_copies();
+    assert!(none.is_empty(), "asking for a plan wrote a copy: {none:?}");
+    let kinds: Vec<&str> = plan.steps.iter().map(|s| s.kind.as_str()).collect();
+    let step = |kind: &str| kinds.iter().position(|k| *k == kind).unwrap_or(usize::MAX);
+    assert!(step("stop") < step("safety_copy"), "{kinds:?}");
+    assert!(step("safety_copy") < step("remove_container"), "{kinds:?}");
+    assert!(step("safety_copy") < step("remove_volume"), "{kinds:?}");
+    assert_eq!(plan.safety_copies.len(), 1, "{:#?}", plan.safety_copies);
+    assert_eq!(plan.safety_copies[0].volume, "shop_db");
+    let planned = PathBuf::from(&plan.safety_copies[0].file);
+    assert_eq!(planned.parent(), Some(folder.as_path()), "{}", planned.display());
+    assert!(plan.safety_free_bytes.is_some());
+    assert!(
+        plan.notes.iter().any(|n| n.contains("not encrypted") && n.contains("never deletes")),
+        "{:#?}",
+        plan.notes
+    );
 
     // Choosing replace is not enough.
     let refused = rig
@@ -601,6 +668,236 @@ async fn nothing_is_replaced_until_the_request_repeats_what_the_plan_showed() {
     assert!(at("DELETE /volumes/shop_db") < at("POST /volumes/create"));
     assert!(engine.state(|s| s.received.contains_key("shop_db")), "the volume was not refilled");
     no_secret("the replace's events", &format!("{events:?}"));
+
+    // The volume was copied before anything of it was removed, to the
+    // folder the plan named, and the result says which file.
+    let helper = at("POST /containers/create");
+    assert!(helper < at(&format!("DELETE /containers/{DB_ID}")), "{after:#?}");
+    let (folder, copies) = rig.kept_copies();
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    assert!(
+        copies[0].starts_with("shop_db-before-restore-") && copies[0].ends_with(".tar"),
+        "{copies:?}"
+    );
+    let file = folder.join(&copies[0]);
+    assert!(std::fs::metadata(&file).expect("the copy").len() > 0);
+    let restored = events.iter().find(|e| e.kind == "containers.restored").expect("the result");
+    let said = &restored.fields["result"]["safety_copies"][0];
+    assert_eq!(said["volume"], "shop_db");
+    assert_eq!(said["file"].as_str().map(PathBuf::from), Some(file.clone()));
+    assert!(
+        restored.message.contains(&file.display().to_string())
+            && restored.message.contains("not encrypted"),
+        "{}",
+        restored.message
+    );
+    assert!(
+        engine
+            .state(|s| s.created.clone())
+            .iter()
+            .any(|c| c["HostConfig"]["Binds"][0] == "shop_db:/superbackup/volume:ro"),
+        "the volume was not mounted read-only for the copy"
+    );
+}
+
+/// Told to keep no copy, a replace keeps none — and the plan said what that
+/// means before anybody agreed to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replace_told_to_keep_no_copy_writes_none() {
+    if skip_without_kopia() {
+        return;
+    }
+    let (rig, engine, _host) = shop("ct-replace-bare").await;
+    let replace = ContainerRestoreOptions {
+        choice: RestoreChoice::Replace,
+        safety_copy: false,
+        ..Default::default()
+    };
+    let plan = expect!(
+        Reply::ContainerRestorePlan,
+        rig.call(rig.plan_request("shop containers", replace.clone())).await
+    );
+    assert!(plan.safety_copies.is_empty(), "{:#?}", plan.safety_copies);
+    assert!(!plan.steps.iter().any(|s| s.kind == "safety_copy"), "{:#?}", plan.steps);
+    assert!(
+        plan.warnings.iter().any(|w| w.contains("No copy is kept")
+            && w.contains("shop_db")
+            && w.contains("this backup is the only copy")),
+        "{:#?}",
+        plan.warnings
+    );
+    let keys: Vec<String> = plan.replaces.iter().map(|r| r.key.clone()).collect();
+    let started = expect!(
+        Reply::Started,
+        rig.call(rig.restore_request("shop containers", replace, keys)).await
+    );
+    let events = rig.ended(started.run_id).await;
+    let last = events.iter().find(|e| e.kind.starts_with("restore.f")).expect("an end");
+    assert_eq!(last.kind, "restore.finished", "{}", last.message);
+    assert!(engine.changes().iter().any(|c| c == "DELETE /volumes/shop_db"));
+    assert_eq!(rig.kept_copies().1, Vec::<String>::new(), "a copy was written all the same");
+    let restored = events.iter().find(|e| e.kind == "containers.restored").expect("the result");
+    assert!(!restored.message.contains("copy of the volume"), "{}", restored.message);
+}
+
+// ---------------------------------------------------------------------------
+// What a container would be allowed
+// ---------------------------------------------------------------------------
+
+/// The plan reads what the backup says of each container it would create,
+/// and says what that container would be allowed — before anything is
+/// fetched to stay, and without keeping what it read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_plan_says_what_a_container_from_this_backup_would_be_allowed() {
+    if skip_without_kopia() {
+        return;
+    }
+    let (mut rig, engine, _host) = shop("ct-powers").await;
+    rig.rewrite_description(|document| {
+        document["HostConfig"]["Privileged"] = serde_json::json!(true);
+        let binds = document["HostConfig"]["Binds"].as_array().cloned().unwrap_or_default();
+        let mut binds = binds;
+        binds.push(serde_json::json!("/var/run/docker.sock:/var/run/docker.sock"));
+        document["HostConfig"]["Binds"] = serde_json::json!(binds);
+    });
+    let before = engine.changes();
+
+    // A plan that creates no container reads no description.
+    let volumes =
+        ContainerRestoreOptions { choice: RestoreChoice::VolumesOnly, ..Default::default() };
+    let plan = expect!(
+        Reply::ContainerRestorePlan,
+        rig.call(rig.plan_request("shop containers", volumes)).await
+    );
+    assert!(!plan.checks.iter().any(|c| c.code == "privilege"), "{:#?}", plan.checks);
+    assert_eq!(rig.descriptions_fetched(), 0, "descriptions were fetched for nothing");
+
+    let reply =
+        rig.call(rig.plan_request("shop containers", ContainerRestoreOptions::default())).await;
+    no_secret("the plan", &format!("{reply:?}"));
+    let plan = expect!(Reply::ContainerRestorePlan, reply);
+    let powers: Vec<_> = plan.checks.iter().filter(|c| c.code == "privilege").collect();
+    assert_eq!(powers.len(), 2, "{:#?}", plan.checks);
+    for check in &powers {
+        assert_eq!(check.level, "warning", "{check:?}");
+        assert_eq!(check.target, "shop-db-1-restored", "{check:?}");
+        assert!(check.text.starts_with("shop-db-1-restored "), "{check:?}");
+    }
+    assert!(
+        powers[0].text.contains("the engine's own socket (/var/run/docker.sock)"),
+        "the socket is not said first: {:#?}",
+        powers
+    );
+    assert!(powers[1].text.contains("is created privileged"), "{:#?}", powers);
+    assert!(plan.refusal.is_none(), "a warning refused the plan: {:?}", plan.refusal);
+    assert_eq!(rig.descriptions_fetched(), 1);
+    assert_eq!(engine.changes(), before, "asking for a plan changed the engine");
+    assert_eq!(
+        rig.restore_folders(),
+        Vec::<String>::new(),
+        "the plan left what it read of the containers"
+    );
+
+    // The restore is held to that plan, and makes the container it described.
+    let started = expect!(
+        Reply::Started,
+        rig.call(rig.restore_request(
+            "shop containers",
+            ContainerRestoreOptions::default(),
+            vec![]
+        ))
+        .await
+    );
+    let events = rig.ended(started.run_id).await;
+    no_secret("the restore's events", &format!("{events:?}"));
+    let last = events.iter().find(|e| e.kind.starts_with("restore.f")).expect("an end");
+    assert_eq!(last.kind, "restore.finished", "{}", last.message);
+    // The run's own record says what it was held to, before anything is made.
+    let kinds: Vec<&str> = events.iter().map(|e| e.kind.as_str()).collect();
+    let at = |kind: &str| kinds.iter().position(|k| *k == kind).unwrap_or(usize::MAX);
+    let allows: Vec<&Event> =
+        events.iter().filter(|e| e.kind == "containers.restore_allows").collect();
+    assert_eq!(allows.len(), 2, "{kinds:?}");
+    // Each is the plan's sentence, whole.
+    assert_eq!(allows[0].message, powers[0].text);
+    assert_eq!(allows[1].message, powers[1].text);
+    assert!(allows[0].message.ends_with("can do anything on the computer it runs on."));
+    for event in &allows {
+        assert_eq!(event.fields["name"], "shop-db-1-restored");
+    }
+    assert!(at("restore.started") < at("containers.restore_allows"), "{kinds:?}");
+    assert!(at("containers.restore_allows") < at("restore.phase"), "{kinds:?}");
+    assert!(at("containers.restore_allows") < at("containers.restore_made"), "{kinds:?}");
+    let run = started.run_id.to_string();
+    let made = engine
+        .state(|s| s.created.clone())
+        .into_iter()
+        .find(|c| {
+            c.pointer("/Labels/com.superbackup.restore").and_then(|v| v.as_str()) == Some(&run)
+        })
+        .expect("the container");
+    assert_eq!(made["HostConfig"]["Privileged"], true);
+
+    let written = rig.written().await;
+    no_secret("a file under the daemon's home", &written);
+}
+
+/// A description that is of some other container is not a warning: the
+/// plan says it cannot be used, and a restore asked for all the same is
+/// refused before a run exists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_description_of_some_other_container_stops_the_restore_before_it_begins() {
+    if skip_without_kopia() {
+        return;
+    }
+    let (rig, engine, _host) = shop("ct-mismatch").await;
+    rig.rewrite_description(|document| {
+        document["Name"] = serde_json::json!("/somebody-elses");
+    });
+    let before = engine.changes();
+
+    let plan = expect!(
+        Reply::ContainerRestorePlan,
+        rig.call(rig.plan_request("shop containers", ContainerRestoreOptions::default())).await
+    );
+    let check = plan
+        .checks
+        .iter()
+        .find(|c| c.code == "description")
+        .unwrap_or_else(|| panic!("no check says so: {:#?}", plan.checks));
+    assert_eq!(check.level, "blocked");
+    assert!(
+        check.text.starts_with("shop-db-1-restored cannot be created from this backup:"),
+        "{check:?}"
+    );
+    assert!(
+        check.choices.iter().any(|c| c.option == "choice=volumes_only"),
+        "the way out is not offered: {check:?}"
+    );
+    assert!(plan.refusal.is_some(), "a blocked check did not refuse the plan");
+
+    let refused = rig
+        .client
+        .request(rig.restore_request("shop containers", ContainerRestoreOptions::default(), vec![]))
+        .await
+        .expect_err("a restore from a description of another container must be refused");
+    assert_eq!(refused.code(), ErrorCode::Validation);
+    assert!(refused.to_string().contains("cannot be created"), "{refused}");
+    assert_eq!(engine.changes(), before, "a refused restore changed the engine");
+    assert!(
+        !rig.harness.runtime.recent_events().iter().any(|e| e.kind == "restore.started"),
+        "a refused restore was recorded as begun"
+    );
+    assert_eq!(rig.restore_folders(), Vec::<String>::new());
+
+    // The volumes can still be had: nothing of the description is used.
+    let volumes =
+        ContainerRestoreOptions { choice: RestoreChoice::VolumesOnly, ..Default::default() };
+    let plan = expect!(
+        Reply::ContainerRestorePlan,
+        rig.call(rig.plan_request("shop containers", volumes)).await
+    );
+    assert!(plan.refusal.is_none(), "{:?}", plan.refusal);
 }
 
 // ---------------------------------------------------------------------------

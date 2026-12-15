@@ -144,8 +144,9 @@ where
 /// Malformed JSON is a peer error, never a panic and never a reason to drop
 /// the connection: the caller answers with an `error` frame and reads the next
 /// line. A client that is one version ahead and sends a command this build
-/// does not know gets `unknown variant`, which is the correct, actionable
-/// answer.
+/// does not know is told so under its request's id. The error returned here
+/// quotes the line, which can hold a secret: it is for deciding what to
+/// say, and is never itself sent or logged.
 pub fn parse<T: DeserializeOwned>(line: &[u8]) -> std::result::Result<T, serde_json::Error> {
     serde_json::from_slice(line)
 }

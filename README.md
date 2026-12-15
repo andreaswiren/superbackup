@@ -180,7 +180,7 @@ Putting one back starts with a plan, which changes nothing:
 superbackup containers restore-plan shop           # what would be created, what is in the way, what each way past it is
 superbackup containers restore shop                # beside what is there: shop-db-1-restored, shop_db-restored; created stopped
 superbackup containers restore shop --only shop-db-1 --start --port 5432:5433
-superbackup containers restore shop --replace      # stops and removes the containers and DELETES their volumes first
+superbackup containers restore shop --replace      # stops and removes the containers and DELETES their volumes, each copied to a file first
 superbackup containers restore shop --volumes-only # also --image-only, --extract DIR (plain files, no engine needed)
 superbackup wsl restore-plan ubuntu
 superbackup wsl restore ubuntu --as Ubuntu-2       # a new distribution; --to DIR says where its disk goes
@@ -193,10 +193,15 @@ running is stopped, and containers are created stopped for you to look at.
 `--replace` is the only way anything is removed. There is no "are you sure?":
 the flag is the answer, the plan lists each thing that will go, and `restore`
 prints that list again before it sends the request. A replaced volume is
-deleted and not kept anywhere; a replaced distribution is first exported to
-`wsl-replaced\` in superbackup's data folder — unencrypted, and yours to
-delete — unless you pass `--no-safety-copy`. A distribution that belongs to
-Docker Desktop is never replaced. `superbackup stop RUN_ID` stops a restore;
+first copied to a file in `volumes-replaced\` in superbackup's data folder,
+and a replaced distribution exported to `wsl-replaced\` there — unencrypted,
+never deleted by superbackup, and yours to delete — unless you pass
+`--no-safety-copy`; if the copy cannot be made, nothing is removed. A
+distribution that belongs to Docker Desktop is never replaced. The plan also
+says what each container it would create is allowed that an ordinary one is
+not — privileged mode, a folder of your computer, the engine's own socket —
+read from the backup's description of it, and `restore` prints that again on
+stderr before it sends the request. `superbackup stop RUN_ID` stops a restore;
 one that only added removes what it had made, one that had already removed
 something keeps what it restored and says what is there. **None of this has
 yet been run against a real Docker engine or a real `wsl.exe`** — see the

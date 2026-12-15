@@ -122,8 +122,15 @@ fn container_options(args: &ContainersRestoreArgs) -> CliResult<ContainerRestore
         replace_volumes: args.replace_volumes,
         pull: args.pull,
         target: args.extract.as_deref().map(super::objects::absolute),
+        safety_copy: !args.no_safety_copy,
         ..ContainerRestoreOptions::default()
     };
+    if args.no_safety_copy && !options.replaces_existing() {
+        return Err(CliError::usage(
+            "--no-safety-copy goes with --replace or --replace-volumes: nothing else deletes a \
+             volume",
+        ));
+    }
     if let Some(suffix) = &args.suffix {
         options.container_suffix = suffix.clone();
         options.volume_suffix = suffix.clone();
@@ -173,6 +180,8 @@ fn flag_for(option: &str) -> &str {
     match option {
         "choice=replace" => "--replace",
         "choice=as_new" => "leave out --replace",
+        "choice=volumes_only" => "--volumes-only",
+        "safety_copy=false" => "--no-safety-copy",
         "ports" => "--port OLD:NEW",
         "start=false" => "leave out --start",
         "pull=true" => "--pull",
@@ -514,7 +523,9 @@ pub(super) fn containers_restore(
     let plan = container_plan(daemon, &job, destination.clone(), &args, &options)?;
     print_container_plan(ctx, &job, &plan, false);
     refuse_if_refused(plan.refusal.as_deref(), "containers", &job)?;
+    say_what_it_allows(ctx, &plan.checks);
     let replaces = say_what_goes(ctx, &plan.replaces);
+    say_what_is_kept(ctx, &plan);
 
     let request = Request::ContainersRestore {
         job: Some(job.id.to_string()),
@@ -620,6 +631,48 @@ fn say_what_goes(ctx: &mut Ctx, replaces: &[ReplaceRow]) -> Vec<String> {
         ctx.ui.announce(format!("  - {}", plain(&row.text)));
     }
     replaces.iter().map(|row| row.key.clone()).collect()
+}
+
+/// Print what the containers about to be created are allowed that an
+/// ordinary container is not: the plan's `privilege` checks.
+///
+/// On stderr, and not silenced by `--quiet` or `--json`, as what is removed
+/// is: a container that is handed the engine's socket is as much to be found
+/// afterwards as a volume that was deleted.
+fn say_what_it_allows(ctx: &mut Ctx, checks: &[PlanCheck]) {
+    let powers: Vec<&PlanCheck> = checks.iter().filter(|c| c.code == "privilege").collect();
+    if powers.is_empty() {
+        return;
+    }
+    ctx.ui.announce(
+        "This restore creates containers that are allowed more than an ordinary container is:",
+    );
+    for check in powers {
+        ctx.ui.announce(format!("  - {}", plain(&check.text)));
+    }
+}
+
+/// Print where each volume about to be deleted is copied first, or that it
+/// is not. On stderr, with what is removed.
+fn say_what_is_kept(ctx: &mut Ctx, plan: &RestorePlanReply) {
+    let deleted = plan.replaces.iter().any(|row| row.key.starts_with("volume:"));
+    if !deleted {
+        return;
+    }
+    if plan.safety_copies.is_empty() {
+        ctx.ui.announce(
+            "No copy of a deleted volume is kept (--no-safety-copy): this backup is then the \
+             only copy of what was in it.",
+        );
+        return;
+    }
+    ctx.ui.announce(
+        "Each volume is copied to a file first. The file is not encrypted, and superbackup \
+         never deletes it:",
+    );
+    for copy in &plan.safety_copies {
+        ctx.ui.announce(format!("  - {} -> {}", plain(&copy.volume), plain(&copy.file)));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -969,6 +1022,20 @@ fn print_restored(ctx: &mut Ctx, ended: &Ended) {
             pad,
         );
     }
+    let copies = rows(result, "safety_copies");
+    for copy in copies {
+        ctx.ui.field(
+            "Safety copy",
+            format!("the volume {} as it was: {}", text_of(copy, "volume"), text_of(copy, "file")),
+            pad,
+        );
+    }
+    if !copies.is_empty() {
+        ctx.ui.note(
+            "A safety copy is not encrypted, and superbackup never deletes it. Delete it \
+             yourself once you are sure of the restore.",
+        );
+    }
     print_notes(ctx, ended, result);
 }
 
@@ -1017,6 +1084,8 @@ mod tests {
     fn every_choice_a_plan_offers_has_a_spelling_a_person_can_type() {
         for (option, flag) in [
             ("choice=replace", "--replace"),
+            ("choice=volumes_only", "--volumes-only"),
+            ("safety_copy=false", "--no-safety-copy"),
             ("ports", "--port OLD:NEW"),
             ("pull=true", "--pull"),
             ("name", "--as NEWNAME"),

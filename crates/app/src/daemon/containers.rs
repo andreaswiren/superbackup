@@ -1448,14 +1448,20 @@ impl DaemonHandler {
                 ),
                 _ => format!("Container {name} ({short}) was {}.", verb_past(verb)),
             };
-            self.runtime.record_event(Event::info(
-                match verb {
-                    ContainerVerb::Start => "containers.started",
-                    ContainerVerb::Stop => "containers.stopped",
-                    ContainerVerb::Restart => "containers.restarted",
-                },
-                what,
-            ));
+            // The name is a field as well as part of the sentence, so that
+            // whatever is showing "this container was left stopped" can see
+            // that it has been started again.
+            self.runtime.record_event(
+                Event::info(
+                    match verb {
+                        ContainerVerb::Start => "containers.started",
+                        ContainerVerb::Stop => "containers.stopped",
+                        ContainerVerb::Restart => "containers.restarted",
+                    },
+                    what,
+                )
+                .with_field("name", name.as_str()),
+            );
         }
         Ok(reply)
     }

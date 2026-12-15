@@ -1251,10 +1251,11 @@ fn replace_removes_what_is_there_and_marks_every_step_that_does() {
     assert_eq!(
         names_of(&plan),
         vec![
-            // What depends on the database goes before it.
+            // What depends on the database goes before it, and everything
+            // is stopped before anything is removed.
             "stop shop-web-1",
-            "remove shop-web-1",
             "stop shop-db-1",
+            "remove shop-web-1",
             "remove shop-db-1",
             "delete volume shop_pgdata",
             "volume shop_pgdata",

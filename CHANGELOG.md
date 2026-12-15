@@ -14,6 +14,80 @@ rather than mangling it.
 
 Nothing yet.
 
+## [0.13.0] - not yet released
+
+### Added
+
+- **A volume is copied before `--replace` deletes it.** Every container
+  being replaced is stopped, then each volume that will be deleted is copied
+  as it is to a file — `volumes-replaced\NAME-before-restore-TIME.tar` in
+  superbackup's data folder — and only then is anything removed. If a copy
+  cannot be made, or you stop the restore while it is being made, nothing is
+  removed and what was stopped is started again. The plan shows the copy as
+  a step, the file it goes to, how much room it needs and how much there is,
+  and refuses with those two numbers when it does not fit. **The file is not
+  encrypted, and superbackup never deletes it**, not even when the restore
+  fails afterwards: the result and every later error say where it is, and it
+  is yours to delete once you are sure of the restore. `--no-safety-copy`
+  skips it; the plan then says that the backup is the only copy of what was
+  there. A request from a program that does not mention the option gets the
+  copy.
+
+- **The plan says what a container would be allowed.** A container is
+  recreated from the description the backup holds of it, and a description
+  can ask for more than an ordinary container has. The plan now reads each
+  description and says so, one sentence each, naming the container:
+  privileged mode; added capabilities; devices; the computer's own network,
+  processes, shared memory, host name or users; confinement turned off; a
+  folder of the computer it mounts; a volume or a network the backup does
+  not hold; and, first and loudest, the engine's own socket, which lets
+  whatever runs in the container do anything the engine can. `restore`
+  prints these again on stderr before it sends anything, and neither
+  `--quiet` nor `--json` silences them; the background service writes them
+  into the activity log as the restore begins. They are warnings: your own
+  containers have these things, and the restore goes ahead. What is refused
+  is a description that is not of the container the backup's list names —
+  another name, image or set of volumes — and a restore whose fetched
+  description asks for something its plan did not say: nothing is created
+  and nothing is changed. To read the descriptions a plan fetches them into
+  a private folder for a moment; they hold the containers' environment
+  values, and the folder is removed before the plan is shown.
+
+### Changed
+
+- **A restored container keeps three more settings it had.** Its own or the
+  computer's host-name and user namespaces (`UTSMode`, `UsernsMode`) and its
+  rules for whole kinds of device (`DeviceCgroupRules`) were dropped when a
+  container was recreated from a backup, without a word. They are put back
+  now, and the plan says so where one of them reaches into the computer.
+  Still not put back: GPU requests, the cgroup namespace mode and a
+  non-default runtime.
+
+- **Starting, stopping and restarting a container says which one in the
+  event's own fields**, as `name`, and not only in its sentence — for
+  programs that follow the activity stream.
+
+### Fixed
+
+- **A request the background service could not read was never answered to
+  whoever sent it.** The answer went back under no request's number, so the
+  program that asked waited a minute and then said only that the service had
+  not answered. It is now answered at once, under the request's own number,
+  with what is wrong: "The `job.run` request could not be read: it has no
+  `job`." The old answer also repeated the parser's own message, which
+  quotes the request — and a request can hold a passphrase. The new one is
+  built from names superbackup defines and never from what was sent, and a
+  message that would contain any text of the request is not sent at all.
+
+### Notes
+
+- **Nothing in this version has been run against a real Docker engine or a
+  real `wsl.exe`.** The copy of a volume kept before `--replace` deletes it,
+  the reading of what a container would be allowed, and the refusals that go with them were made and
+  tested against stand-ins for an engine, for WSL and for the background
+  service. The first restore against your own engine is yours: ask for the
+  plan first, and restore beside what is there before you replace anything.
+
 ## [0.12.0] - 2026-12-15
 
 ### Added

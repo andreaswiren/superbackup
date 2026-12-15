@@ -626,9 +626,13 @@ async fn read_loop<R>(
             ServerFrame::Ok { id, body } => resolve(&pending, id, Ok(*body)),
             ServerFrame::Error { id, body } => {
                 if id == RequestId(0) {
-                    // Not attributable to a request: a malformed line we sent,
-                    // or a connection-level refusal.
-                    tracing::warn!(code = ?body.code, message = %body.message, "IPC error");
+                    // Not attributable to a request: a line the daemon could
+                    // find no id in, or a connection-level refusal. Nothing
+                    // this client sends is such a line, so nobody here is
+                    // waiting for it. Only the code is logged: a daemon older
+                    // than this client wrote its parser's words into the
+                    // message, and those quote the request.
+                    tracing::warn!(code = ?body.code, "IPC error that names no request");
                     continue;
                 }
                 resolve(&pending, id, Err(body));
@@ -951,5 +955,82 @@ fn classify_connect_error(e: &std::io::Error) -> Error {
             ),
             _ => Error::Ipc(format!("could not reach the superbackup daemon: {e}")),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::ErrorCode;
+    use crate::ipc::unread::{unread, Unread};
+
+    /// The line a daemon writes back for `line`, which it could not read.
+    fn refusal_of(line: &str) -> ServerFrame {
+        let error = codec::parse::<ClientFrame>(line.as_bytes()).expect_err("an unreadable line");
+        let Unread { id, body } = unread(line.as_bytes(), &error);
+        ServerFrame::Error { id, body }
+    }
+
+    /// A request the daemon could not read used to be answered under id 0,
+    /// which this loop logs and drops: whoever asked waited out the whole
+    /// timeout and was told only that the daemon had not answered. The answer
+    /// now carries the request's id, and must reach the caller at once, as
+    /// the daemon's own error.
+    #[tokio::test]
+    async fn what_the_daemon_says_of_a_request_it_could_not_read_reaches_whoever_asked() {
+        const SECRET: &str = "hunter2-correct-horse";
+        let (mut daemon, socket) = tokio::io::duplex(64 * 1024);
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let (asked, answer) = oneshot::channel();
+        let (other_asked, mut other_answer) = oneshot::channel();
+        {
+            let mut map = pending.lock().expect("the table");
+            map.insert(RequestId(7), Pending::Once(asked));
+            map.insert(RequestId(8), Pending::Once(other_asked));
+        }
+        let (_open, closed) = watch::channel(false);
+        let dead = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reading = tokio::spawn(read_loop(
+            BufReader::new(socket),
+            Vec::new(),
+            Arc::clone(&pending),
+            closed,
+            Arc::clone(&dead),
+        ));
+
+        // One with no id to answer under first: it is nobody's, and must
+        // neither end the loop nor be handed to a request it is not about.
+        codec::write_line(&mut daemon, &refusal_of(&format!("passphrase={SECRET}")))
+            .await
+            .expect("write");
+        let line = format!(
+            r#"{{"type":"request","id":7,"body":{{"cmd":"job.run","job":"docs","dry_run":"{SECRET}"}}}}"#
+        );
+        codec::write_line(&mut daemon, &refusal_of(&line)).await.expect("write");
+
+        let payload = tokio::time::timeout(Duration::from_secs(5), answer)
+            .await
+            .expect("the caller was left waiting")
+            .expect("the caller was dropped without an answer")
+            .expect_err("an unreadable request was answered as done");
+        let error = payload.into_error();
+        assert_eq!(error.code(), ErrorCode::Ipc);
+        let said = format!("{error} {:?}", error.hint_owned());
+        assert!(
+            said.contains(
+                "The `job.run` request could not be read: it holds text where a boolean was \
+                 expected."
+            ),
+            "{said}"
+        );
+        assert!(said.contains("schema"), "the way to find out what is accepted is lost: {said}");
+        assert!(!said.contains(SECRET), "{said}");
+        // The other request is still waiting for its own answer.
+        assert!(other_answer.try_recv().is_err(), "an answer went to a request it was not for");
+        assert!(pending.lock().expect("the table").contains_key(&RequestId(8)));
+        assert!(!dead.load(std::sync::atomic::Ordering::Acquire));
+
+        drop(daemon);
+        reading.await.expect("the loop ends with the connection");
     }
 }

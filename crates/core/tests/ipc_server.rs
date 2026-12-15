@@ -451,6 +451,90 @@ async fn malformed_input_is_answered_and_the_connection_survives() {
     h.stop().await;
 }
 
+/// A request the daemon cannot read is answered at once, under the id it
+/// came with, and in words that hold nothing of the request: it can carry a
+/// passphrase, and the answer is what a client prints and logs.
+#[tokio::test]
+async fn a_request_that_cannot_be_read_is_answered_under_its_id_without_its_text() {
+    use superbackup_core::ipc::ServerFrame;
+    const SECRET: &str = "hunter2-correct-horse";
+
+    let h = Harness::start("unread");
+    let mut raw = RawClient::connect(&h.endpoint).await;
+    raw.expect_hello().await;
+
+    for (line, id, says) in [
+        (
+            format!(
+                r#"{{"type":"request","id":11,"body":{{"cmd":"vault.change_passphrase","current":"{SECRET}","replacement":["{SECRET}"]}}}}"#
+            ),
+            11,
+            "The `vault.change_passphrase` request could not be read: it holds a list where ",
+        ),
+        (
+            format!(
+                r#"{{"type":"request","id":12,"body":{{"cmd":"job.run","job":"docs","dry_run":"{SECRET}"}}}}"#
+            ),
+            12,
+            "The `job.run` request could not be read: it holds text where a boolean was expected.",
+        ),
+        (
+            format!(r#"{{"type":"request","id":13,"body":{{"cmd":"{SECRET}"}}}}"#),
+            13,
+            "The request could not be read: it names a command this daemon does not know.",
+        ),
+        (
+            r#"{"type":"request","id":14,"body":{"cmd":"job.run"}}"#.to_string(),
+            14,
+            "The `job.run` request could not be read: it has no `job`.",
+        ),
+        (
+            format!(
+                r#"{{"type":"request","id":15,"body":{{"cmd":"vault.unlock","passphrase":"{SECRET}"#
+            ),
+            0,
+            "The request could not be read: the line is not JSON: it ends before it is complete.",
+        ),
+    ] {
+        let asked = std::time::Instant::now();
+        assert!(raw.write_raw(&line).await, "writing a line");
+        let frame = raw.read_frame().await.expect("the daemon dropped the connection");
+        assert!(asked.elapsed() < Duration::from_secs(5), "the answer was not prompt");
+        let text = serde_json::to_string(&frame).expect("serialise");
+        assert!(!text.contains(SECRET), "the answer repeats the request: {text}");
+        assert!(!text.contains("hunter2"), "{text}");
+        match frame {
+            ServerFrame::Error { id: answered, body } => {
+                assert_eq!(answered, RequestId(id), "{text}");
+                assert_eq!(body.code, superbackup_core::ErrorCode::Ipc);
+                assert!(body.message.starts_with(says), "{}", body.message);
+                assert!(body.hint.is_some_and(|hint| hint.contains("schema")));
+            }
+            other => panic!("expected an error, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        h.handler.calls("vault.change_passphrase"),
+        0,
+        "an unreadable request reached the daemon"
+    );
+    assert_eq!(h.handler.calls("job.run"), 0);
+
+    // And the connection is still good for a request that can be read.
+    raw.write_frame(&ClientFrame::Request {
+        id: RequestId(16),
+        protocol: superbackup_core::ipc::PROTOCOL_VERSION,
+        body: Request::Ping {},
+    })
+    .await;
+    assert!(matches!(
+        raw.read_frame().await.expect("a reply"),
+        ServerFrame::Ok { id: RequestId(16), .. }
+    ));
+
+    h.stop().await;
+}
+
 #[tokio::test]
 async fn a_protocol_mismatch_is_refused_per_request_with_a_clear_message() {
     let h = Harness::start("version");

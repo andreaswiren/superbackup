@@ -7,7 +7,11 @@
 //!    *now* — the plan a person was shown may be minutes old;
 //! 2. anything the fresh plan would remove that the request did not name is
 //!    a refusal, before anything is touched;
-//! 3. the steps run in the plan's order: images, networks, what a replace
+//! 3. every container's recorded description is read, compared with the
+//!    backup's index, and judged for what it would let the container do
+//!    ([`super::powers`]); one that asks for something the plan did not say
+//!    is a refusal, before anything is touched;
+//! 4. the steps run in the plan's order: images, networks, what a replace
 //!    removes, volumes, containers, and starting.
 //!
 //! # What is never done
@@ -16,6 +20,11 @@
 //!   chose the option that says so**, and named the thing. Restoring beside
 //!   what is there is the default, and it only ever *adds*: a name that is
 //!   taken gets a suffix.
+//! * **A volume is not deleted until a copy of it is on this computer**,
+//!   unless the request said to keep none. The copy is the engine's own
+//!   archive of the volume, written through a helper that is never started,
+//!   after everything using the volume has been stopped and before anything
+//!   is removed. A copy that fails or is stopped deletes nothing.
 //! * **A volume is only ever filled if this run made it.** An engine answers
 //!   "created" when asked for a volume that already exists, so the volume
 //!   that comes back is checked for this run's label before a byte goes in.
@@ -64,12 +73,12 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::io::{AsyncRead, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
 
 use super::backup::{
     cancellable, human, survey, within, BackupError, Engine, Engines, HelperOptions, Limits,
 };
-use super::docker::client::{helper_body, HelperSpec, LABEL_RESTORE};
+use super::docker::client::{helper_body, valid_volume_name, HelperSpec, LABEL_RESTORE};
 use super::docker::types::LoadedImage;
 use super::docker::{Client, EngineError};
 use super::journal::{made_key, Entry, EntryKind, Journal, MadeKind};
@@ -78,6 +87,7 @@ use super::plan::{
     plan_restore, Conflict, EngineState, PortHandling, RestoreMode, RestoreOptions, RestorePlan,
     RestoreScope, RestoreStep,
 };
+use super::powers::{self, Descriptions, Shown};
 use super::restore_body::{container_body, network_body, ContainerSpec, Redactor};
 use super::tarsafe;
 use crate::engine::CancelToken;
@@ -90,6 +100,10 @@ const MAX_RECORD: u64 = 16 * 1024 * 1024;
 
 fn default_suffix() -> String {
     DEFAULT_SUFFIX.to_string()
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// Which of the five things a containers restore can be.
@@ -158,6 +172,12 @@ pub struct ContainerRestoreOptions {
     /// For `extract`: the folder to write into. New or empty.
     #[serde(default)]
     pub target: Option<PathBuf>,
+    /// Before a volume is deleted (`replace`, or `volumes_only` with
+    /// `replace_volumes`), copy it to a file on this computer. On unless a
+    /// request turns it off. The file is not encrypted and is never deleted
+    /// by superbackup.
+    #[serde(default = "yes")]
+    pub safety_copy: bool,
 }
 
 /// [`ContainerRestoreOptions::ports`] as a list of moves.
@@ -206,6 +226,7 @@ impl Default for ContainerRestoreOptions {
             replace_volumes: false,
             pull: false,
             target: None,
+            safety_copy: true,
         }
     }
 }
@@ -347,8 +368,9 @@ pub struct PlanItem {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestoreStepRow {
     /// `stage`, `load_image`, `pull_image`, `create_network`, `stop`,
-    /// `remove_container`, `remove_volume`, `create_volume`, `fill_volume`,
-    /// `create_container`, `start` or `write_folder`. Branch on this.
+    /// `safety_copy`, `remove_container`, `remove_volume`, `create_volume`,
+    /// `fill_volume`, `create_container`, `start` or `write_folder`. Branch
+    /// on this.
     pub kind: String,
     #[serde(default)]
     pub target: String,
@@ -359,7 +381,10 @@ pub struct RestoreStepRow {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanCheck {
     /// What it is about: `name`, `volume`, `port`, `image`, `network`,
-    /// `folder`, `engine`, `space`, `consistency` or `version`.
+    /// `folder`, `engine`, `space`, `consistency`, `version`, `privilege`
+    /// (the container would be created with a power an ordinary one does not
+    /// have; always a `warning`) or `description` (a container's recorded
+    /// description cannot be used; always `blocked`).
     pub code: String,
     /// `ok`, `info`, `warning`, `destructive` (it removes something, and the
     /// request asked for that) or `blocked` (the restore will not run).
@@ -376,7 +401,8 @@ pub struct PlanCheck {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanChoice {
     /// The option to set, as `name=value` in the request's `options`:
-    /// `choice=replace`, `choice=as_new`, `pull=true`, `ports`, `start=false`.
+    /// `choice=replace`, `choice=as_new`, `choice=volumes_only`, `pull=true`,
+    /// `ports`, `start=false`, `safety_copy=false`.
     pub option: String,
     pub text: String,
 }
@@ -389,6 +415,19 @@ pub struct ReplaceRow {
     /// `container:NAME`, `volume:NAME` or `image:REFERENCE`.
     pub key: String,
     pub text: String,
+}
+
+/// A volume as it was before a restore deleted it, in a file on this
+/// computer. The file is the engine's own archive of the volume. It is
+/// **not encrypted**, and superbackup never deletes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptCopy {
+    pub volume: String,
+    pub file: String,
+    /// In a plan, what the engine last measured the volume at, when it has.
+    /// In a result, what was written.
+    #[serde(default)]
+    pub bytes: Option<u64>,
 }
 
 /// The engine a backup was taken on, or the one it would be restored to.
@@ -437,6 +476,13 @@ pub struct RestorePlanReply {
     /// started although starting was asked for: a port is taken.
     #[serde(default)]
     pub left_stopped: Vec<String>,
+    /// The file each volume this would delete is copied to first. Empty
+    /// when nothing is deleted, and when the request said to keep no copy.
+    #[serde(default)]
+    pub safety_copies: Vec<KeptCopy>,
+    /// What is free where those files go, when that could be read.
+    #[serde(default)]
+    pub safety_free_bytes: Option<u64>,
     /// Local disk the staging folder would need, with headroom.
     pub staging_bytes: u64,
     #[serde(default)]
@@ -589,6 +635,162 @@ pub struct OutlineContext<'a> {
     /// Whether a folder of this computer exists; `None` when that cannot be
     /// told from here.
     pub folder_exists: &'a (dyn Fn(&str) -> Option<bool> + Sync),
+    /// Each container's recorded description, read and judged. `None` when
+    /// they were not looked at: the plan then says nothing of what a
+    /// container would be allowed, and a restore held to it creates only
+    /// containers that are allowed nothing out of the ordinary.
+    pub descriptions: Option<&'a Descriptions>,
+    /// Where a volume is copied before it is deleted. `None` when there is
+    /// nowhere: a plan that would need it is then blocked.
+    pub safety: Option<&'a SafetyPlace>,
+}
+
+/// Where volumes are copied before a restore deletes them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SafetyPlace {
+    pub dir: PathBuf,
+    /// What tells one restore's files from another's: when it was, as
+    /// `20261201-020007`.
+    pub stamp: String,
+    /// Bytes free there; `None` when the platform would not say.
+    pub free: Option<u64>,
+}
+
+impl SafetyPlace {
+    /// In `dir`, as of now.
+    pub fn now(dir: PathBuf, free: Option<u64>) -> SafetyPlace {
+        SafetyPlace { dir, stamp: chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string(), free }
+    }
+
+    /// The file for one volume. `None` for a name no engine gives a volume:
+    /// it would not be a file name either.
+    pub fn file(&self, volume: &str) -> Option<PathBuf> {
+        valid_volume_name(volume)
+            .then(|| self.dir.join(format!("{volume}-before-restore-{}.tar", self.stamp)))
+    }
+}
+
+/// The volumes a plan deletes, in the order it deletes them.
+fn doomed_volumes(plan: &RestorePlan) -> Vec<&str> {
+    plan.steps
+        .iter()
+        .filter_map(|s| match s {
+            RestoreStep::RemoveVolume { name } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn the_volumes(names: &[&str]) -> String {
+    match names {
+        [one] => format!("the volume {one}"),
+        many => format!("the volumes {}", many.join(", ")),
+    }
+}
+
+/// Whether copies of `doomed` fit where they go: one check, `blocked` when
+/// they do not.
+fn safety_room(state: &EngineState, doomed: &[&str], place: &SafetyPlace) -> PlanCheck {
+    let dir = place.dir.display().to_string();
+    let what = the_volumes(doomed);
+    if let Some(unusable) = doomed.iter().find(|name| place.file(name).is_none()) {
+        return check(
+            "space",
+            "blocked",
+            &dir,
+            format!(
+                "The volume {unusable:?} has a name no file can be given, so no copy of it can \
+                 be kept before it is deleted."
+            ),
+        );
+    }
+    let sizes: Vec<Option<u64>> = doomed
+        .iter()
+        .map(|name| state.volumes.iter().find(|v| v.name == *name).and_then(|v| v.size))
+        .collect();
+    let known: u64 = sizes.iter().flatten().sum();
+    let unknown = sizes.iter().filter(|s| s.is_none()).count();
+    let unmeasured = match unknown {
+        0 => String::new(),
+        n if n == doomed.len() => " The engine has not said how large that is.".to_string(),
+        n => format!(" The engine has not said how large {n} of them are; that is on top."),
+    };
+    match place.free {
+        Some(free) if free < known => {
+            let mut row = check(
+                "space",
+                "blocked",
+                &dir,
+                format!(
+                    "Keeping a copy of {what} before deleting needs about {} in {dir} and {} is \
+                     free there.{unmeasured}",
+                    human(known),
+                    human(free)
+                ),
+            );
+            row.choices.push(choice("safety_copy=false", "Delete without keeping a copy"));
+            row
+        }
+        Some(free) => check(
+            "space",
+            if unknown == 0 { "ok" } else { "info" },
+            &dir,
+            format!(
+                "Keeping a copy of {what} before deleting needs about {} in {dir}; {} is \
+                 free.{unmeasured}",
+                human(known),
+                human(free)
+            ),
+        ),
+        None => check(
+            "space",
+            "info",
+            &dir,
+            format!(
+                "Keeping a copy of {what} before deleting needs about {} in {dir}; how much is \
+                 free there could not be read.{unmeasured}",
+                human(known)
+            ),
+        ),
+    }
+}
+
+/// The check for a restore that has to keep copies and has nowhere to.
+fn no_safety_place(doomed: &[&str]) -> PlanCheck {
+    let mut row = check(
+        "space",
+        "blocked",
+        "",
+        format!(
+            "There is nowhere on this computer to keep a copy of {} before deleting.",
+            the_volumes(doomed)
+        ),
+    );
+    row.choices.push(choice("safety_copy=false", "Delete without keeping a copy"));
+    row
+}
+
+/// What a plan says of one container's description: its powers, or why it
+/// cannot be used.
+fn description_checks(descriptions: &Descriptions, identity: &str, name: &str) -> Vec<PlanCheck> {
+    match descriptions.get(identity) {
+        Ok(described) => described
+            .powers
+            .iter()
+            .map(|power| check(powers::CHECK_CODE, "warning", name, power.sentence(name)))
+            .collect(),
+        Err(why) => {
+            let mut row = check(
+                powers::DESCRIPTION_CODE,
+                "blocked",
+                name,
+                format!("{name} cannot be created from this backup: {why}."),
+            );
+            row.choices
+                .push(choice("choice=volumes_only", "Restore the volumes without the containers"));
+            vec![row]
+        }
+    }
 }
 
 impl std::fmt::Debug for OutlineContext<'_> {
@@ -720,7 +922,42 @@ pub fn outline(
     let mut engine_bytes = 0u64;
     let mut starts = Vec::new();
     let mut ok_checks: Vec<PlanCheck> = Vec::new();
+    // What is deleted, and the file each is copied to first.
+    let doomed = doomed_volumes(&plan);
+    let keeping = options.safety_copy && !doomed.is_empty();
+    let copies: Vec<KeptCopy> = match ctx.safety {
+        Some(place) if keeping => doomed
+            .iter()
+            .filter_map(|name| {
+                Some(KeptCopy {
+                    volume: (*name).to_string(),
+                    file: place.file(name)?.display().to_string(),
+                    bytes: state.volumes.iter().find(|v| v.name == *name).and_then(|v| v.size),
+                })
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let mut copies_said = false;
+    let mut described: Vec<PlanCheck> = Vec::new();
     for s in &plan.steps {
+        // Everything being replaced has been stopped by now and nothing has
+        // been removed: this is where the copies are made.
+        if matches!(s, RestoreStep::RemoveContainer { .. } | RestoreStep::RemoveVolume { .. })
+            && !copies_said
+        {
+            copies_said = true;
+            for copy in &copies {
+                step(
+                    "safety_copy",
+                    &copy.volume,
+                    format!(
+                        "Copy the volume {} as it is now to {}, unencrypted",
+                        copy.volume, copy.file
+                    ),
+                );
+            }
+        }
         match s {
             RestoreStep::LoadImage { key, reference } => {
                 let bytes = manifest.image(key).and_then(|i| i.size);
@@ -760,7 +997,12 @@ pub fn outline(
                 step("remove_container", name, format!("Remove the existing container {name}"));
             }
             RestoreStep::RemoveVolume { name } => {
-                item("-", "volume", name, None, "deleted, with everything in it", None);
+                let detail = if copies.iter().any(|c| c.volume == *name) {
+                    "copied to a file on this computer, then deleted"
+                } else {
+                    "deleted, with everything in it"
+                };
+                item("-", "volume", name, None, detail, None);
                 step("remove_volume", name, format!("Delete the existing volume {name}"));
             }
             RestoreStep::CreateVolume { name, from } => {
@@ -791,6 +1033,9 @@ pub fn outline(
                 let from = manifest.container(identity).map(|c| c.name.as_str());
                 item("+", "container", name, from, "created, not started", None);
                 step("create_container", name, format!("Create the container {name}"));
+                if let Some(descriptions) = ctx.descriptions {
+                    described.extend(description_checks(descriptions, identity, name));
+                }
                 if from == Some(name.as_str()) && !reply_has_removed(&plan, name) {
                     ok_checks.push(check(
                         "name",
@@ -979,7 +1224,33 @@ pub fn outline(
         row.choices.dedup();
         reply.checks.push(row);
     }
+    // --- what each container would be allowed ----------------------------------------
+    reply.checks.extend(described);
     reply.checks.extend(ok_checks);
+
+    // --- what is kept of a volume that is deleted --------------------------------------
+    if keeping {
+        match ctx.safety {
+            Some(place) => {
+                reply.checks.push(safety_room(state, &doomed, place));
+                reply.safety_free_bytes = place.free;
+                reply.notes.push(format!(
+                    "Before a volume is deleted it is copied, as it is now, to a file in {}. \
+                     That file is not encrypted, and superbackup never deletes it: delete it \
+                     yourself once you are sure of the restore.",
+                    place.dir.display()
+                ));
+            }
+            None => reply.checks.push(no_safety_place(&doomed)),
+        }
+        reply.safety_copies = copies;
+    } else if !doomed.is_empty() {
+        reply.warnings.push(format!(
+            "No copy is kept of {} before deleting. Once that is done, this backup is the only \
+             copy of what was there.",
+            the_volumes(&doomed)
+        ));
+    }
 
     // --- volumes that come back as something plainer ---------------------------------
     for s in &plan.steps {
@@ -1457,6 +1728,10 @@ pub struct Restored {
     pub not_started: Vec<NotStarted>,
     pub warnings: Vec<String>,
     pub notes: Vec<String>,
+    /// The file each deleted volume was copied to first. Not encrypted;
+    /// never deleted by superbackup.
+    #[serde(default)]
+    pub safety_copies: Vec<KeptCopy>,
 }
 
 /// What a restore that did not finish left on the engine.
@@ -1469,11 +1744,34 @@ pub struct Left {
     /// Whether everything the run made was taken away again, so that the
     /// engine holds nothing of it.
     pub undone: bool,
+    /// Copies of volumes the run wrote before deleting anything. They are
+    /// there whether or not the volume was then deleted.
+    #[serde(default)]
+    pub safety_copies: Vec<KeptCopy>,
 }
 
 impl Left {
     pub fn is_empty(&self) -> bool {
         self.made.is_empty() && self.removed.is_empty()
+    }
+}
+
+/// Where the copies of deleted volumes are: one sentence, empty when there
+/// are none. Said in a result and in every error after a copy was written.
+pub fn safety_sentence(copies: &[KeptCopy]) -> String {
+    let places: Vec<String> =
+        copies.iter().map(|c| format!("the volume {} is at {}", c.volume, c.file)).collect();
+    match places.as_slice() {
+        [] => String::new(),
+        [one] => format!(
+            "A copy of {one}, as it was before this restore: it is not encrypted, and \
+             superbackup does not delete it."
+        ),
+        many => format!(
+            "Copies as they were before this restore: {}. They are not encrypted, and \
+             superbackup does not delete them.",
+            many.join("; ")
+        ),
     }
 }
 
@@ -1549,6 +1847,11 @@ pub fn left_sentence(left: &Left) -> String {
             }
         ));
     }
+    let kept = safety_sentence(&left.safety_copies);
+    if !kept.is_empty() {
+        text.push(' ');
+        text.push_str(&kept);
+    }
     text
 }
 
@@ -1573,6 +1876,15 @@ pub struct RestoreRequest<'a> {
     pub notify: RestoreNotify,
     pub limits: Limits,
     pub helper: HelperOptions,
+    /// What the plan this restore was asked against said each container
+    /// would be allowed: [`Descriptions::shown`] of the descriptions that
+    /// plan was made from. A container whose staged description asks for
+    /// anything not in here is not created, and neither is anything else.
+    pub shown: &'a Shown,
+    /// Where a volume is copied before it is deleted. `None` is nowhere: a
+    /// restore that deletes a volume and was not told to keep no copy is
+    /// then refused.
+    pub safety: Option<&'a SafetyPlace>,
 }
 
 impl std::fmt::Debug for RestoreRequest<'_> {
@@ -1588,6 +1900,13 @@ impl std::fmt::Debug for RestoreRequest<'_> {
 enum Stop {
     Cancelled,
     Failed(String),
+}
+
+/// How a copy of a volume ended early. `made` is whether the file is this
+/// run's to take away again.
+enum Keep {
+    Cancelled { made: bool },
+    Failed { why: String, made: bool },
 }
 
 impl From<String> for Stop {
@@ -1640,6 +1959,12 @@ struct Run<'a> {
     replacing: bool,
     /// Names written down as "about to be replaced", to forget at the end.
     markers: Vec<(MadeKind, String)>,
+    /// Every description a container is created from, read and judged
+    /// before the first step ran. Nothing is read from the staging folder
+    /// for a container after that.
+    descriptions: Descriptions,
+    /// The copies of what is deleted have been made, or were not wanted.
+    kept: bool,
 }
 
 impl<'a> Run<'a> {
@@ -1755,6 +2080,14 @@ impl<'a> Run<'a> {
             if self.request.cancel.is_cancelled() {
                 return Err(Stop::Cancelled);
             }
+            if matches!(
+                step,
+                RestoreStep::RemoveContainer { .. } | RestoreStep::RemoveVolume { .. }
+            ) {
+                // Before the first thing is removed, and after everything
+                // being replaced was stopped.
+                self.keep_all(plan).await?;
+            }
             match step {
                 RestoreStep::LoadImage { key, reference } => {
                     self.phase(RestorePhase::Images, format!("Loading the image {reference}"));
@@ -1800,9 +2133,9 @@ impl<'a> Run<'a> {
                     self.phase(RestorePhase::Volumes, format!("Unpacking into the volume {into}"));
                     self.fill(key, into).await?;
                 }
-                RestoreStep::CreateContainer { identity, key, name, volumes, ports } => {
+                RestoreStep::CreateContainer { identity, name, volumes, ports, .. } => {
                     self.phase(RestorePhase::Containers, format!("Creating {name}"));
-                    self.create(identity, key, name, volumes, ports).await?;
+                    self.create(identity, name, volumes, ports).await?;
                 }
                 RestoreStep::StartContainer { name } => {
                     self.phase(RestorePhase::Start, format!("Starting {name}"));
@@ -2103,7 +2436,200 @@ impl<'a> Run<'a> {
         }
     }
 
+    /// Copy every volume the plan deletes to a file, once, before anything
+    /// is removed. Any that fails stops the restore with nothing removed.
+    async fn keep_all(&mut self, plan: &RestorePlan) -> Result<(), Stop> {
+        if std::mem::replace(&mut self.kept, true) || !self.request.options.safety_copy {
+            return Ok(());
+        }
+        for volume in doomed_volumes(plan) {
+            if self.request.cancel.is_cancelled() {
+                return Err(Stop::Cancelled);
+            }
+            self.phase(
+                RestorePhase::Volumes,
+                format!("Copying the volume {volume} to a file before it is deleted"),
+            );
+            self.keep(volume).await?;
+        }
+        Ok(())
+    }
+
+    /// Copy one volume, as it is, to its file. The engine's own archive of
+    /// it, through a helper that is never started; nothing here opens it.
+    async fn keep(&mut self, volume: &str) -> Result<(), Stop> {
+        let file = self.request.safety.and_then(|place| place.file(volume)).ok_or_else(|| {
+            Stop::Failed(format!(
+                "There is nowhere to keep a copy of the volume {volume}, so it was not deleted \
+                 and nothing was removed."
+            ))
+        })?;
+        let shown = file.display().to_string();
+        let kept = |why: String| {
+            Stop::Failed(format!(
+                "The volume {volume} could not be copied to {shown} first, so it was not \
+                 deleted and nothing was removed: {why}"
+            ))
+        };
+        let limits = self.request.limits.clone();
+        // Asked to mount a name it does not know, an engine makes an empty
+        // volume of that name. One that has gone since the plan was made
+        // has nothing to copy, and nothing to delete either.
+        match within(limits.listing, "looking at a volume", self.client().inspect_volume(volume))
+            .await
+        {
+            Ok(_) => {}
+            Err(EngineError::NotFound { .. }) => return Ok(()),
+            Err(e) => return Err(kept(e.to_string())),
+        }
+        if let Some(dir) = file.parent() {
+            tokio::fs::create_dir_all(dir).await.map_err(|e| {
+                kept(format!("the folder {} could not be made ({e}).", dir.display()))
+            })?;
+            // A copy of a volume is as private as the volume.
+            if let Err(e) = crate::paths::harden_dir(dir) {
+                tracing::warn!(error = %e, "could not restrict the folder for safety copies");
+            }
+        }
+        let image = self.helper_image().await.map_err(|stop| match stop {
+            Stop::Failed(why) => kept(why),
+            Stop::Cancelled => Stop::Cancelled,
+        })?;
+        let name = format!(
+            "{}-{}-{}",
+            self.request.helper.name_prefix,
+            self.request.run_id.chars().take(12).collect::<String>(),
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        );
+        let spec = HelperSpec {
+            run_id: self.request.run_id.clone(),
+            image,
+            volume: volume.to_string(),
+            read_only: true,
+            labels: self.request.helper.labels.clone(),
+        };
+        let body = helper_body(&spec).map_err(|e| kept(e.to_string()))?;
+        let entry = self.tagged(Entry::new(
+            EntryKind::Helper,
+            self.request.run_id.clone(),
+            self.url(),
+            name.as_str(),
+            name.as_str(),
+        ));
+        self.request.journal.record(entry).map_err(|e| kept(e.to_string()))?;
+
+        let outcome = self.keep_through(&name, &body, &file, volume).await;
+
+        // Whatever happened, the helper goes.
+        let removed =
+            within(limits.lifecycle, "removing a helper", self.client().remove_helper(&name)).await;
+        match removed {
+            Ok(()) | Err(EngineError::NotFound { .. }) | Err(EngineError::Declined(_)) => {
+                if let Err(e) = self.request.journal.clear(self.url(), &name) {
+                    tracing::warn!(error = %e, "could not clear a helper's journal entry");
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "a helper container could not be removed"),
+        }
+        match outcome {
+            Ok(bytes) => {
+                self.done.safety_copies.push(KeptCopy {
+                    volume: volume.to_string(),
+                    file: shown,
+                    bytes: Some(bytes),
+                });
+                Ok(())
+            }
+            Err(ended) => {
+                let (made, stop) = match ended {
+                    Keep::Failed { why, made } => (made, kept(why)),
+                    Keep::Cancelled { made } => (made, Stop::Cancelled),
+                };
+                // Half a copy is not a copy, and must not be taken for one.
+                // A file that was there already is somebody's, and stays.
+                if made {
+                    let _ = tokio::fs::remove_file(&file).await;
+                }
+                Err(stop)
+            }
+        }
+    }
+
+    /// Stream one volume's archive into `file`, which must not exist.
+    async fn keep_through(
+        &mut self,
+        helper: &str,
+        body: &Value,
+        file: &Path,
+        volume: &str,
+    ) -> Result<u64, Keep> {
+        // Never over a file that is there: it may be the only copy of
+        // something.
+        let mut out =
+            tokio::fs::OpenOptions::new().write(true).create_new(true).open(file).await.map_err(
+                |e| Keep::Failed { why: format!("the file could not be made ({e})."), made: false },
+            )?;
+        let failed = |why: String| Keep::Failed { why, made: true };
+        if let Err(e) = crate::paths::harden_file(file) {
+            tracing::warn!(error = %e, "could not restrict a safety copy");
+        }
+        within(
+            self.request.limits.lifecycle,
+            "making a helper",
+            self.client().create_container(Some(helper), body),
+        )
+        .await
+        .map_err(|e| failed(e.to_string()))?;
+        let cancel = self.request.cancel.clone();
+        let mut stream = match cancellable(&cancel, self.client().helper_archive(helper)).await {
+            Err(_) => return Err(Keep::Cancelled { made: true }),
+            Ok(stream) => stream.map_err(|e| failed(e.to_string()))?,
+        };
+        let total = self.state.volumes.iter().find(|v| v.name == volume).and_then(|v| v.size);
+        let what = format!("copy of the volume {volume}");
+        let unwritten = |e: std::io::Error| failed(format!("the file could not be written ({e})."));
+        let mut bytes = 0u64;
+        let mut last: Option<std::time::Instant> = None;
+        loop {
+            let chunk = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(Keep::Cancelled { made: true }),
+                chunk = stream.next() => chunk.map_err(|e| failed(e.to_string()))?,
+            };
+            let Some(chunk) = chunk else { break };
+            out.write_all(&chunk).await.map_err(unwritten)?;
+            bytes += chunk.len() as u64;
+            if last.is_none_or(|at| at.elapsed() >= Duration::from_millis(250)) {
+                last = Some(std::time::Instant::now());
+                self.notify(RestoreNotice::Copying { what: what.clone(), bytes, total });
+            }
+        }
+        // On the disk before the volume goes.
+        out.flush().await.map_err(unwritten)?;
+        out.sync_all().await.map_err(unwritten)?;
+        self.notify(RestoreNotice::Copying { what, bytes, total });
+        Ok(bytes)
+    }
+
     async fn remove_volume(&mut self, name: &str) -> Result<(), Stop> {
+        if self.request.options.safety_copy
+            && !self.done.safety_copies.iter().any(|c| c.volume == name)
+        {
+            // Not there when the copies were made. If it is there now it is
+            // not the volume the plan meant, and no copy of it exists.
+            let now = within(
+                self.request.limits.listing,
+                "looking at a volume",
+                self.client().inspect_volume(name),
+            )
+            .await;
+            return match now {
+                Err(EngineError::NotFound { .. }) => Ok(()),
+                _ => Err(Stop::Failed(format!(
+                    "The volume {name} was not deleted: no copy of it had been made first."
+                ))),
+            };
+        }
         self.mark_replacing(MadeKind::Volume, name)?;
         let removed = within(
             self.request.limits.lifecycle,
@@ -2316,7 +2842,6 @@ impl<'a> Run<'a> {
     async fn create(
         &mut self,
         identity: &str,
-        key: &str,
         name: &str,
         volumes: &BTreeMap<String, String>,
         ports: &BTreeMap<u16, u16>,
@@ -2325,7 +2850,13 @@ impl<'a> Run<'a> {
         let record = manifest.container(identity).ok_or_else(|| {
             Stop::Failed(format!("The backup's list has no container for {name}."))
         })?;
-        let inspect = self.read_record(&manifest::paths::container_inspect(key), name).await?;
+        // Read, compared with the index and judged before the first step:
+        // what is created is what was looked at.
+        let inspect = self
+            .descriptions
+            .get(identity)
+            .map(|described| described.document().clone())
+            .map_err(|why| Stop::Failed(format!("{name} was not created: {why}.")))?;
         let image = self.image_for(record);
         let mut known: Vec<&str> = vec![name, &record.name, &record.image_ref, &image];
         known.extend(volumes.keys().map(String::as_str));
@@ -2465,7 +2996,11 @@ impl<'a> Run<'a> {
                 Err(e) => tracing::warn!(error = %e, container = %name, "could not start again"),
             }
         }
-        let mut left = Left { removed: self.done.removed.clone(), ..Left::default() };
+        let mut left = Left {
+            removed: self.done.removed.clone(),
+            safety_copies: self.done.safety_copies.clone(),
+            ..Left::default()
+        };
         if self.destroyed {
             // Kept, and said: `left` goes back in the error. The journal is
             // for runs that could not say anything.
@@ -2556,6 +3091,67 @@ pub async fn restore(request: RestoreRequest<'_>) -> Result<Restored, RestoreErr
             });
         }
     }
+    // Every description a container is made from: the one the backup's index
+    // says it is, asking for nothing the plan did not say.
+    let creates: Vec<(&str, &str)> = plan
+        .steps
+        .iter()
+        .filter_map(|s| match s {
+            RestoreStep::CreateContainer { identity, name, .. } => {
+                Some((identity.as_str(), name.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    let descriptions = if creates.is_empty() {
+        Descriptions::default()
+    } else {
+        let folder = request.staging.to_path_buf();
+        let manifest = request.manifest.clone();
+        let identities: Vec<String> = creates.iter().map(|(i, _)| (*i).to_string()).collect();
+        tokio::task::spawn_blocking(move || {
+            Descriptions::read(&folder, &manifest, Some(&identities))
+        })
+        .await
+        .map_err(|e| RestoreError::Failed {
+            message: format!(
+                "Nothing was changed. The backup's descriptions of its containers could not be \
+                 read: {e}."
+            ),
+            left: Left::default(),
+        })?
+    };
+    for (identity, name) in &creates {
+        let described = descriptions.get(identity).map_err(|why| {
+            RestoreError::Refused(format!("Nothing was changed. {name} was not created: {why}."))
+        })?;
+        let said = request.shown.get(*identity);
+        let unsaid: Vec<String> = described
+            .powers
+            .iter()
+            .filter(|power| !said.is_some_and(|keys| keys.contains(&power.key)))
+            .map(|power| power.sentence(name))
+            .collect();
+        if !unsaid.is_empty() {
+            return Err(RestoreError::Refused(format!(
+                "Nothing was changed. The backup's description of {name} asks for what the plan \
+                 for this restore did not say: {} Ask for the plan again and read what it says \
+                 of {name}.",
+                unsaid.join(" ")
+            )));
+        }
+    }
+    // Room for a copy of everything that is deleted.
+    let doomed = doomed_volumes(&plan);
+    if options.safety_copy && !doomed.is_empty() {
+        let row = match request.safety {
+            Some(place) => safety_room(&surveyed.state, &doomed, place),
+            None => no_safety_place(&doomed),
+        };
+        if row.level == "blocked" {
+            return Err(RestoreError::Refused(format!("Nothing was changed. {}", row.text)));
+        }
+    }
     if request.cancel.is_cancelled() {
         return Err(RestoreError::Cancelled(Left { undone: true, ..Left::default() }));
     }
@@ -2575,6 +3171,8 @@ pub async fn restore(request: RestoreRequest<'_>) -> Result<Restored, RestoreErr
         destroyed: false,
         replacing: plan.destructive,
         markers: Vec::new(),
+        descriptions,
+        kept: false,
     };
     match run.execute(&plan).await {
         Ok(()) => {
@@ -3084,9 +3682,53 @@ mod tests {
             made: vec![row("volume", "db")],
             removed: vec![row("container", "db-1")],
             undone: false,
+            safety_copies: Vec::new(),
         };
         let text = left_sentence(&replaced);
         assert!(text.contains("already removed the container db-1"), "{text}");
         assert!(text.contains("Run the same restore again"), "{text}");
+        assert!(!text.contains("copy"), "{text}");
+
+        // Once a copy of a volume has been written, every ending says where.
+        let copy = |volume: &str| KeptCopy {
+            volume: volume.into(),
+            file: format!("/data/volumes-replaced/{volume}-before-restore-20261201-020007.tar"),
+            bytes: Some(1),
+        };
+        let kept = Left { safety_copies: vec![copy("db")], ..replaced.clone() };
+        let text = left_sentence(&kept);
+        assert!(
+            text.ends_with(
+                "A copy of the volume db is at \
+                 /data/volumes-replaced/db-before-restore-20261201-020007.tar, as it was before \
+                 this restore: it is not encrypted, and superbackup does not delete it."
+            ),
+            "{text}"
+        );
+        let both = safety_sentence(&[copy("db"), copy("files")]);
+        assert!(both.contains("the volume db is at") && both.contains("; the volume files is at"));
+        assert!(both.ends_with("superbackup does not delete them."), "{both}");
+    }
+
+    /// A request written before there was a safety copy keeps one: the
+    /// option is on unless it is turned off.
+    #[test]
+    fn a_request_that_does_not_mention_the_safety_copy_keeps_one() {
+        let old: ContainerRestoreOptions =
+            serde_json::from_str(r#"{"choice":"replace","start":true}"#).expect("an old request");
+        assert!(old.safety_copy);
+        let off: ContainerRestoreOptions =
+            serde_json::from_str(r#"{"choice":"replace","safety_copy":false}"#).expect("off");
+        assert!(!off.safety_copy);
+        assert!(ContainerRestoreOptions::default().safety_copy);
+        // A file is only ever named for a name an engine gives a volume.
+        let place = SafetyPlace { dir: PathBuf::from("kept"), stamp: "s".into(), free: None };
+        assert_eq!(
+            place.file("shop_db"),
+            Some(Path::new("kept").join("shop_db-before-restore-s.tar"))
+        );
+        for bad in ["", "../up", "a/b", "a:b", ".hidden"] {
+            assert_eq!(place.file(bad), None, "{bad:?}");
+        }
     }
 }
