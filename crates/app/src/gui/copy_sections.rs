@@ -1246,7 +1246,8 @@ pub mod backup {
 pub mod restore {
     // -- the ways in ---------------------------------------------------------
     pub const RESTORE: &str = "Restore…";
-    pub const NO_JOB: &str = "The job that made this snapshot no longer exists, so it cannot be restored from here";
+    pub const NO_JOB: &str =
+        "The job that made this snapshot no longer exists, so it cannot be restored from here";
 
     // -- the page ------------------------------------------------------------
     pub const TITLE_CONTAINERS: &str = "Restore containers";
@@ -1300,10 +1301,12 @@ pub mod restore {
     pub const CONTAINER_SUFFIX: &str = "A container whose name is taken gets the ending";
     pub const VOLUME_SUFFIX: &str = "A volume whose name is taken gets the ending";
     pub const START: &str = "Start what was running when it was backed up";
-    pub const START_NOTE: &str = "Unticked, everything is created stopped, for you to look at first.";
+    pub const START_NOTE: &str =
+        "Unticked, everything is created stopped, for you to look at first.";
     pub const PULL: &str = "Let the engine download an image that is not in the backup";
     pub const PORTS: &str = "Publish on other ports";
-    pub const PORTS_NOTE: &str = "A port as the snapshot recorded it, and the port to publish it on instead.";
+    pub const PORTS_NOTE: &str =
+        "A port as the snapshot recorded it, and the port to publish it on instead.";
     pub const PORT_FROM: &str = "Port in the snapshot";
     pub const PORT_TO: &str = "Publish it on";
     pub const PORT_ADD: &str = "Add a port";
@@ -1340,10 +1343,10 @@ pub mod restore {
     pub const SAFETY_COPY: &str = "Export what is there now to a file first";
     pub const SAFETY_COPY_NOTE: &str =
         "The file stays on this PC. It is not encrypted, and superbackup never deletes it.";
-    pub const SAFETY_COPY_OFF: &str =
-        "Unticked, nothing is kept of what is there now.";
+    pub const SAFETY_COPY_OFF: &str = "Unticked, nothing is kept of what is there now.";
     pub const FILE: &str = "File to write";
-    pub const FILE_NOTE: &str = "A file that does not exist yet, in a folder that does, given in full.";
+    pub const FILE_NOTE: &str =
+        "A file that does not exist yet, in a folder that does, given in full.";
 
     // -- what the background service says -------------------------------------
     pub const WHAT_IS_RESTORED: &str = "What is restored";

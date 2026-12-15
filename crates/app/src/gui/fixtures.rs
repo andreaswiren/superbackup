@@ -1670,11 +1670,7 @@ pub fn restore_plan_as_new() -> superbackup_core::ipc::protocol::ContainerRestor
             &format!("Create the container {container}"),
         ));
     }
-    plan.steps.push(plan_step(
-        "start",
-        "proxyman-dev-1-restored",
-        "Start proxyman-dev-1-restored",
-    ));
+    plan.steps.push(plan_step("start", "proxyman-dev-1-restored", "Start proxyman-dev-1-restored"));
     let replace = [("choice=replace", "Replace what is there instead")];
     plan.checks = vec![
         plan_check("engine", "ok", ENGINE, "desktop-linux is running.", &[]),

@@ -780,15 +780,18 @@ impl Open {
             None => (None, None),
         };
         if self.wsl {
-            Subject::Wsl { job, destination, snapshot, distro: None, options: self.distro.options() }
+            Subject::Wsl {
+                job,
+                destination,
+                snapshot,
+                distro: None,
+                options: self.distro.options(),
+            }
         } else {
             let options = self.containers.options();
             // Extracting needs no engine, and names none.
-            let engine = self
-                .containers
-                .engine
-                .clone()
-                .filter(|_| options.choice != RestoreChoice::Extract);
+            let engine =
+                self.containers.engine.clone().filter(|_| options.choice != RestoreChoice::Extract);
             Subject::Containers {
                 job,
                 destination,
@@ -952,7 +955,9 @@ pub struct State {
 impl State {
     /// A spinner is turning: a restore is being sent, or is running.
     pub fn busy(&self) -> bool {
-        self.open.as_ref().is_some_and(|open| open.sending || open.run.as_ref().is_some_and(Run::live))
+        self.open
+            .as_ref()
+            .is_some_and(|open| open.sending || open.run.as_ref().is_some_and(Run::live))
     }
 }
 
@@ -1527,8 +1532,7 @@ impl App {
                         // again is what finishes the job (`CONTAINERS.md`
                         // §8.13). Otherwise nothing is missing, and closing
                         // is as good a way on.
-                        let unfinished =
-                            run.left().is_some_and(|left| !left.removed.is_empty());
+                        let unfinished = run.left().is_some_and(|left| !left.removed.is_empty());
                         ui.horizontal(|ui| {
                             if unfinished && Button::primary(say::AGAIN).show(ui).clicked() {
                                 pressed.rerun = true;
@@ -1614,9 +1618,8 @@ fn timeline(ui: &mut Ui, open: &mut Open, job: &str, places: &[String], max_heig
                 None => place.to_string(),
             };
             let when = format::relative_past(row.created_at, now);
-            let response =
-                widgets::radio(ui, open.picked == Some(index), &when, Some(&line), true)
-                    .on_hover_text(format::absolute_zoned(row.created_at));
+            let response = widgets::radio(ui, open.picked == Some(index), &when, Some(&line), true)
+                .on_hover_text(format::absolute_zoned(row.created_at));
             if response.clicked() {
                 pick = Some(index);
             }
@@ -1675,6 +1678,8 @@ fn option_card(
                 widgets::paragraph_at(ui, body, Type::Small, t.text_secondary, width);
             });
             if selected {
+                // What belongs to the choice, a step below what it is.
+                ui.add_space(space::M);
                 ui.horizontal(|ui| {
                     ui.add_space(INSET);
                     ui.vertical(|ui| {
@@ -1698,7 +1703,13 @@ fn options(ui: &mut Ui, open: &mut Open, engines: &[(String, String)]) {
 }
 
 /// A folder or a file, typed or chosen.
-fn path_field(ui: &mut Ui, label: &str, note: &str, value: &mut String, choose: fn() -> Option<PathBuf>) {
+fn path_field(
+    ui: &mut Ui,
+    label: &str,
+    note: &str,
+    value: &mut String,
+    choose: fn() -> Option<PathBuf>,
+) {
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = space::M;
         let room = (ui.available_width() - 110.0).clamp(140.0, 420.0);
@@ -1738,7 +1749,8 @@ fn container_options(ui: &mut Ui, open: &mut Open, engines: &[(String, String)])
         for (name, on) in &mut form.held {
             widgets::checkbox(ui, on, &shown(name), None, true);
         }
-        let note = if form.held.iter().any(|(_, on)| *on) { say::ONLY_NOTE } else { say::ONLY_NONE };
+        let note =
+            if form.held.iter().any(|(_, on)| *on) { say::ONLY_NOTE } else { say::ONLY_NONE };
         ui.add_space(space::XS);
         widgets::paragraph(ui, note, Type::Small, t.text_muted);
         ui.add_space(space::L);
@@ -1757,7 +1769,8 @@ fn container_options(ui: &mut Ui, open: &mut Open, engines: &[(String, String)])
             ui.spacing_mut().item_spacing.x = space::M;
             widgets::text(ui, say::ENGINE, Type::Small, t.text_secondary);
             if widgets::combo(ui, "engine-restore-engine", &mut selected, &labels, 240.0, true) {
-                form.engine = selected.checked_sub(1).and_then(|i| engines.get(i)).map(|e| e.1.clone());
+                form.engine =
+                    selected.checked_sub(1).and_then(|i| engines.get(i)).map(|e| e.1.clone());
             }
         });
         ui.add_space(space::L);
@@ -1888,19 +1901,16 @@ fn distro_options(ui: &mut Ui, open: &mut Open) {
     let form = &mut open.distro;
     let choice = form.choice;
     let mut pick = None;
-    let mut card = |ui: &mut Ui,
-                    form: &mut DistroForm,
-                    this: WslRestoreChoice,
-                    title: &str,
-                    body: &str| {
-        let danger = this == WslRestoreChoice::Replace;
-        let clicked = option_card(ui, choice == this, danger, title, body, |ui| {
-            distro_values(ui, form, focus, name.as_deref(), location.as_deref());
-        });
-        if clicked {
-            pick = Some(this);
-        }
-    };
+    let mut card =
+        |ui: &mut Ui, form: &mut DistroForm, this: WslRestoreChoice, title: &str, body: &str| {
+            let danger = this == WslRestoreChoice::Replace;
+            let clicked = option_card(ui, choice == this, danger, title, body, |ui| {
+                distro_values(ui, form, focus, name.as_deref(), location.as_deref());
+            });
+            if clicked {
+                pick = Some(this);
+            }
+        };
     card(ui, form, WslRestoreChoice::AsNew, say::WSL_AS_NEW, say::WSL_AS_NEW_BODY);
     card(ui, form, WslRestoreChoice::Replace, say::WSL_REPLACE, say::WSL_REPLACE_BODY);
     card(ui, form, WslRestoreChoice::SaveExport, say::WSL_SAVE, say::WSL_SAVE_BODY);
@@ -2099,11 +2109,11 @@ fn consent(
             ui.add_space(space::M);
             let label = say::type_to_confirm(word);
             let width = (ui.available_width() - 24.0).clamp(120.0, 260.0);
-            widgets::Field::new()
-                .label(&label)
-                .width(width)
-                .mono()
-                .show_with_id(ui, consent_id(), typed);
+            widgets::Field::new().label(&label).width(width).mono().show_with_id(
+                ui,
+                consent_id(),
+                typed,
+            );
         });
 }
 
@@ -2547,7 +2557,13 @@ fn finished(ui: &mut Ui, run: &Run) {
         }
         if let Some(path) = &done.safety_copy {
             ui.add_space(space::XS);
-            plan_line(ui, Icon::Archive, t.text_muted, &say::safety_kept(&shown(path)), Type::Small);
+            plan_line(
+                ui,
+                Icon::Archive,
+                t.text_muted,
+                &say::safety_kept(&shown(path)),
+                Type::Small,
+            );
         }
         ui.add_space(space::L);
         let warnings: Vec<String> = done.warnings.iter().map(|w| shown(w)).collect();

@@ -6467,8 +6467,9 @@ mod containers_and_wsl {
         assert_eq!(app.engine_restore_blocked(), None);
         tall_click(&mut app, &ctx, rsay::GO_REPLACE);
         until(&mut app, &ctx, "the restore was sent", |_| script.count("containers.restore") == 1);
-        let Request::ContainersRestore { job, destination, snapshot, only, options, replaces, .. } =
-            script.sent("containers.restore").remove(0)
+        let Request::ContainersRestore {
+            job, destination, snapshot, only, options, replaces, ..
+        } = script.sent("containers.restore").remove(0)
         else {
             panic!()
         };
@@ -7240,10 +7241,10 @@ mod containers_and_wsl {
         let options = options.expect("options");
         assert_eq!(options.choice, WslRestoreChoice::Replace);
         assert_eq!(options.name.as_deref(), Some("Ubuntu"));
-        assert_eq!(script.handler.restores_asked(), vec![(
-            "wsl.restore".to_string(),
-            vec!["distro:Ubuntu".to_string()]
-        )]);
+        assert_eq!(
+            script.handler.restores_asked(),
+            vec![("wsl.restore".to_string(), vec!["distro:Ubuntu".to_string()])]
+        );
 
         until(&mut app, &ctx, "it finished", |app| {
             page(app).run.as_ref().is_some_and(|run| !run.live())

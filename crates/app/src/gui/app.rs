@@ -1660,10 +1660,8 @@ impl App {
             // A restore of containers or of a distribution is followed on
             // its page by the run id it is answered with, and a refusal is
             // said there: its answer has to come back as its own.
-            let restore = matches!(
-                *request,
-                Request::ContainersRestore { .. } | Request::WslRestore { .. }
-            );
+            let restore =
+                matches!(*request, Request::ContainersRestore { .. } | Request::WslRestore { .. });
             if restore {
                 self.restore_resent();
             }

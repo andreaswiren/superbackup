@@ -1630,11 +1630,16 @@ pub fn gallery() -> Vec<Shot> {
         },
         Shot {
             name: "112-restore-containers-extract",
-            size: [1280.0, 900.0],
+            // Two columns at this width, and tall enough that the chosen
+            // way, the last of the five, is in the picture.
+            size: [1280.0, 1500.0],
             dark: false,
             refine: None,
             setup: |app| {
                 restore_containers(app, |open| {
+                    for (name, on) in &mut open.containers.held {
+                        *on = matches!(name.as_str(), "proxyman/dev" | "proxyman/haproxy");
+                    }
                     open.containers.choice = RestoreChoice::Extract;
                     open.containers.target = fixtures::restore_folder();
                     Answer::Containers(Box::new(fixtures::restore_plan_extract()))
@@ -1643,7 +1648,7 @@ pub fn gallery() -> Vec<Shot> {
         },
         Shot {
             name: "113-restore-containers-refused",
-            size: [1280.0, 900.0],
+            size: [1280.0, 1400.0],
             dark: true,
             refine: None,
             setup: |app| {
