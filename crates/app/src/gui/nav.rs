@@ -530,6 +530,13 @@ pub enum Route {
     Wsl(WslPage),
     /// One distribution's page, by name.
     Distribution(String),
+    /// Restoring a containers backup, pushed over Containers › Snapshots
+    /// (`SECTIONS_SPEC.md` §8). Which snapshot, and what has been chosen
+    /// about it, is the page's own state, for the reason
+    /// [`Route::ThemeEditor`] gives.
+    ContainerRestore,
+    /// The same for a distribution, pushed over WSL › Snapshots.
+    WslRestore,
     Git,
     /// The keys and tokens this machine signs in with.
     Credentials,
@@ -574,6 +581,8 @@ impl Route {
             Route::Containers(page) => Section::Containers(*page),
             Route::Wsl(page) => Section::Wsl(*page),
             Route::Distribution(_) => Section::Wsl(WslPage::Distributions),
+            Route::ContainerRestore => Section::Containers(ContainersPage::Snapshots),
+            Route::WslRestore => Section::Wsl(WslPage::Snapshots),
             Route::Git => Section::Git,
             Route::Credentials => Section::Credentials,
             Route::Restore => Section::Restore,
@@ -601,6 +610,8 @@ impl Route {
                 | Route::ThemeEditor
                 | Route::Container(_)
                 | Route::Distribution(_)
+                | Route::ContainerRestore
+                | Route::WslRestore
         )
     }
 
@@ -660,6 +671,9 @@ impl Route {
         routes.push(Route::Container("0".repeat(64)));
         routes.push(Route::Distribution(super::fixtures::DISTRO.to_string()));
         routes.push(Route::Distribution("gone".to_string()));
+        // With no restore open: the page's own "nothing is open" state.
+        routes.push(Route::ContainerRestore);
+        routes.push(Route::WslRestore);
         routes.extend(SettingsSection::ALL.iter().map(|s| Route::Settings(*s)));
         routes
     }

@@ -209,6 +209,12 @@ pub enum Intent {
         name: String,
         run: bool,
     },
+    /// What restoring a containers or WSL backup would do, asked for the
+    /// choices its page is showing. The number tells an answer from one to
+    /// a question that has since been replaced.
+    RestorePlan(u64),
+    /// A containers or WSL restore being started from its page.
+    StartRestore,
     /// Anything whose reply the interface does not need to route.
     Fire,
 }
@@ -250,6 +256,13 @@ pub const LIFECYCLE_WAIT: Duration = Duration::from_secs(110);
 /// How long a log tail is waited for. The same floor the command line uses.
 pub const LOG_WAIT: Duration = Duration::from_secs(60);
 
+/// How long a containers or WSL restore plan, and the start of a restore,
+/// are waited for. Both fetch the backup's description from its
+/// repository first, and a repository can be on the other side of a slow
+/// line. The same floor the command line uses
+/// (`cli/commands/container_restore.rs`).
+pub const RESTORE_WAIT: Duration = Duration::from_secs(180);
+
 /// How long to wait for the answer to `request`, when `usual` is what every
 /// other request is given. Never shorter than `usual`.
 pub fn wait_for(request: &Request, usual: Duration) -> Duration {
@@ -258,6 +271,10 @@ pub fn wait_for(request: &Request, usual: Duration) -> Duration {
         | Request::ContainersStop { .. }
         | Request::ContainersRestart { .. } => usual.max(LIFECYCLE_WAIT),
         Request::ContainersLogs { .. } => usual.max(LOG_WAIT),
+        Request::ContainersRestorePlan { .. }
+        | Request::ContainersRestore { .. }
+        | Request::WslRestorePlan { .. }
+        | Request::WslRestore { .. } => usual.max(RESTORE_WAIT),
         _ => usual,
     }
 }
