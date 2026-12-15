@@ -1458,8 +1458,8 @@ pub mod restore {
     pub const GO_IMAGES: &str = "Load images";
     pub const GO_EXTRACT: &str = "Extract files";
     pub const GO_WSL_AS_NEW: &str = "Restore as a new distribution";
-    pub const GO_WSL_REPLACE: &str = "Replace the distribution";
-    pub const GO_WSL_SAVE: &str = "Save the export file";
+    pub const GO_WSL_REPLACE: &str = "Replace and restore";
+    pub const GO_WSL_SAVE: &str = "Save the file";
     pub const SERVICE_GONE: &str =
         "The background service is not answering, so nothing can be restored";
     pub const LOCKED_SHORT: &str = "Unlock the vault to restore";

@@ -1218,6 +1218,16 @@ impl App {
                 open.plan.again();
                 true
             }
+            // A stop the daemon did not take can be asked for again. What
+            // it said is told the way any failed stop is.
+            Intent::StopRun => {
+                let run =
+                    self.screens.engine_restore.open.as_mut().and_then(|open| open.run.as_mut());
+                if let Some(run) = run {
+                    run.stop_asked = false;
+                }
+                false
+            }
             _ => false,
         }
     }
@@ -1295,7 +1305,9 @@ impl App {
     /// `Stop` on a running restore.
     pub fn engine_restore_stop(&mut self) {
         let run = self.screens.engine_restore.open.as_mut().and_then(|open| open.run.as_mut());
-        let Some(run) = run.filter(|run| run.live()) else { return };
+        // Asked once. Asked again, the daemon would be told twice to stop a
+        // run it is already stopping.
+        let Some(run) = run.filter(|run| run.live() && !run.stop_asked) else { return };
         run.stop_asked = true;
         let run_id = run.run_id;
         self.request_stop(run_id);

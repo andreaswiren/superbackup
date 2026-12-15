@@ -5839,7 +5839,7 @@ mod containers_and_wsl {
     // -- snapshots ------------------------------------------------------------------
 
     #[test]
-    fn the_snapshots_pages_list_what_these_jobs_made_and_offer_no_restore() {
+    fn the_snapshots_pages_list_what_these_jobs_made_with_a_restore_on_each_row() {
         let script = Scripted::new();
         script.answering(|request| match request {
             Request::SnapshotList { destination, job, .. } => {
@@ -5900,15 +5900,20 @@ mod containers_and_wsl {
         let text = painted(&mut app, &ctx);
         assert!(says(&text, "Proxyman stack"), "{text:?}");
         assert!(says(&text, "Local repo") && says(&text, "StorJ offsite"), "{text:?}");
+        // What it holds, shortened in the middle where the column is too
+        // narrow for all of it: the count and the last name are kept.
+        let holds = say::holds_containers("2", "proxyman/dev, proxyman/haproxy");
         assert!(
-            says(&text, &say::holds_containers("2", "proxyman/dev, proxyman/haproxy")),
+            text.iter().any(|t| *t == holds
+                || (t.starts_with("2 containers: ") && t.ends_with("proxyman/haproxy"))),
             "{text:?}"
         );
         assert!(says(&text, &gui::format::bytes(1_300_000_000)), "{text:?}");
         assert!(says(&text, say::SNAPSHOTS_RESTORE_NOTE), "{text:?}");
-        assert!(
-            !text.iter().any(|t| t.starts_with("Restore") && t != "Restore"),
-            "nothing but the sidebar's own row says Restore: {text:?}"
+        assert_eq!(
+            text.iter().filter(|t| *t == words::restore::RESTORE).count(),
+            2,
+            "each row has its Restore…: {text:?}"
         );
 
         // Left open, it reads nothing more.
@@ -6073,5 +6078,1311 @@ mod containers_and_wsl {
         assert_eq!(sheet(&app).kind, backup::Kind::Wsl);
         assert_eq!(sheet(&app).wsl.distro, "Ubuntu");
         assert_eq!(script.count("job.create"), 0, "opening a sheet makes nothing");
+    }
+
+    // -- restoring containers and distributions from the window -----------------
+
+    use gui::copy_sections::restore as rsay;
+    use gui::daemon::RESTORE_WAIT;
+    use gui::screens::engine_restore::{self as restoring, consent_id, name_id};
+    use superbackup_core::containers::restore::{
+        PlanCheck, PlanChoice, PlanItem, ReplaceRow, RestoreChoice, RestoreStepRow,
+    };
+    use superbackup_core::containers::wsl_restore::WslRestoreChoice;
+    use superbackup_core::ipc::protocol::{
+        ContainerRestoreOptions, ContainerRestorePlanReply, StartedReply, WslRestoreOptions,
+    };
+    use superbackup_core::state::{Event as Said, Progress, RunStatus};
+
+    /// Tall enough that nothing on a restore page is below the fold: what is
+    /// scrolled out of sight is not painted, and cannot be clicked.
+    const TALL: egui::Vec2 = egui::vec2(1500.0, 2600.0);
+
+    fn tall_frame(app: &mut App, ctx: &egui::Context, events: Vec<Event>) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, TALL)),
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| app.frame(ctx))
+    }
+
+    /// Everything a restore page paints, with where it is.
+    fn tall_placed(app: &mut App, ctx: &egui::Context) -> Vec<(String, egui::Rect)> {
+        fn walk(shape: &egui::Shape, into: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => into.push((
+                    text.galley.text().to_string(),
+                    text.galley.rect.translate(text.pos.to_vec2()),
+                )),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, into)),
+                _ => {}
+            }
+        }
+        tall_frame(app, ctx, Vec::new());
+        tall_frame(app, ctx, Vec::new());
+        let output = tall_frame(app, ctx, Vec::new());
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    fn tall_text(app: &mut App, ctx: &egui::Context) -> Vec<String> {
+        tall_placed(app, ctx).into_iter().map(|(text, _)| text).collect()
+    }
+
+    /// Whether something on the page says exactly this.
+    fn tall_has(app: &mut App, ctx: &egui::Context, label: &str) -> bool {
+        tall_text(app, ctx).iter().any(|text| text == label)
+    }
+
+    fn tall_click(app: &mut App, ctx: &egui::Context, label: &str) {
+        let at = tall_placed(app, ctx)
+            .into_iter()
+            .find(|(text, _)| text == label)
+            .unwrap_or_else(|| panic!("nothing on the page says {label:?}"))
+            .1
+            .center();
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        tall_frame(app, ctx, vec![Event::PointerMoved(at)]);
+        tall_frame(app, ctx, vec![button(true)]);
+        tall_frame(app, ctx, vec![button(false)]);
+        tall_frame(app, ctx, Vec::new());
+    }
+
+    /// Type into the field with this id, as a keyboard would.
+    fn tall_type(app: &mut App, ctx: &egui::Context, field: egui::Id, text: &str) {
+        ctx.memory_mut(|memory| memory.request_focus(field));
+        tall_frame(app, ctx, Vec::new());
+        tall_frame(app, ctx, vec![Event::Text(text.to_string())]);
+        tall_frame(app, ctx, Vec::new());
+    }
+
+    /// A snapshot one of the fixture's two jobs made.
+    fn stored(job: uuid::Uuid, id: &str, hours: i64, containers: &str) -> SnapshotInfo {
+        let mut tags = vec![format!("tag:superbackup-job={job}")];
+        if !containers.is_empty() {
+            tags.push(format!("tag:superbackup-containers={containers}"));
+        }
+        SnapshotInfo {
+            id: id.to_string(),
+            destination_id: fixtures::DEST_LOCAL,
+            job_id: Some(job),
+            created_at: chrono::Utc::now() - chrono::Duration::hours(hours),
+            source_path: "staging".into(),
+            file_count: Some(12),
+            total_bytes: Some(1_300_000_000),
+            incomplete: false,
+            tags,
+        }
+    }
+
+    fn page(app: &App) -> &restoring::Open {
+        app.screens.engine_restore.open.as_ref().expect("a restore page is open")
+    }
+
+    fn page_mut(app: &mut App) -> &mut restoring::Open {
+        app.screens.engine_restore.open.as_mut().expect("a restore page is open")
+    }
+
+    /// The daemon's answer for exactly what the page shows is in hand.
+    fn restore_planned(app: &App) -> bool {
+        app.screens.engine_restore.open.as_ref().is_some_and(|open| open.planned().is_some())
+    }
+
+    /// A window with the fixture's two jobs whose stream is open, so nothing
+    /// a restore says is missed.
+    fn restore_window(script: &Arc<Scripted>) -> (App, egui::Context) {
+        let (mut app, ctx) = window(script.clone());
+        fixtures::add_container_jobs(&mut app.data);
+        until(&mut app, &ctx, "the window subscribed", |_| script.handler.calls("subscribe") >= 1);
+        (app, ctx)
+    }
+
+    /// The page for a snapshot of the containers job (or the distribution's),
+    /// with the first plan in hand.
+    fn restore_open(wsl: bool, containers: &str) -> (App, egui::Context, Arc<Scripted>) {
+        let script = Scripted::new();
+        let (mut app, ctx) = restore_window(&script);
+        let job = if wsl { fixtures::JOB_WSL } else { fixtures::JOB_CONTAINERS };
+        app.open_engine_restore(&stored(job, "k1f0c", 3, containers));
+        until(&mut app, &ctx, "the plan arrived", restore_planned);
+        (app, ctx, script)
+    }
+
+    /// What every containers restore plan so far was asked about.
+    fn restore_plans(script: &Scripted) -> Vec<(Option<Vec<String>>, ContainerRestoreOptions)> {
+        script
+            .sent("containers.restore_plan")
+            .into_iter()
+            .map(|request| match request {
+                Request::ContainersRestorePlan { only, options, .. } => {
+                    (only, *options.expect("the page always sends its options"))
+                }
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    fn wsl_plans(script: &Scripted) -> Vec<WslRestoreOptions> {
+        script
+            .sent("wsl.restore_plan")
+            .into_iter()
+            .map(|request| match request {
+                Request::WslRestorePlan { options, .. } => {
+                    *options.expect("the page always sends its options")
+                }
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    fn said(script: &Scripted, event: Said) {
+        script.handler.publish(StreamItem::Event { event: Box::new(event) });
+    }
+
+    /// Have the daemon accept every containers restore under this run id and
+    /// then say nothing: the test says what the run says.
+    fn accept_restores_as(script: &Arc<Scripted>, run: uuid::Uuid) {
+        script.answering(move |request| match request {
+            Request::ContainersRestore { .. } => {
+                Some(Ok(Reply::Started(StartedReply { run_id: run, started: true, note: None })))
+            }
+            _ => None,
+        });
+    }
+
+    #[test]
+    fn restore_on_a_snapshot_row_opens_its_page_and_asks_what_it_would_do_once() {
+        let script = Scripted::new();
+        script.answering(|request| match request {
+            Request::SnapshotList { destination, job, .. } => {
+                let destination = uuid::Uuid::parse_str(destination).expect("an id");
+                let job = job.as_deref().and_then(|j| uuid::Uuid::parse_str(j).ok());
+                let mut row = stored(job.expect("a job"), "k1f0c", 3, "");
+                row.destination_id = destination;
+                Some(Ok(Reply::Snapshots(SnapshotsReply { snapshots: vec![row] })))
+            }
+            _ => None,
+        });
+        let (mut app, ctx) = restore_window(&script);
+        app.go(Route::Containers(ContainersPage::Snapshots));
+        until(&mut app, &ctx, "the snapshots were listed", |app| {
+            app.screens.backup.snapshots.rows.len() == 2 && !app.screens.backup.snapshots.reading()
+        });
+        let text = painted(&mut app, &ctx);
+        assert_eq!(
+            text.iter().filter(|t| *t == rsay::RESTORE).count(),
+            2,
+            "one Restore… for each snapshot: {text:?}"
+        );
+        assert_eq!(script.count("containers.restore_plan"), 0, "listing asks for no plan");
+
+        let first = app.screens.backup.snapshots.rows[0].clone();
+        click(&mut app, &ctx, rsay::RESTORE);
+        assert_eq!(app.nav.current(), &Route::ContainerRestore);
+        assert_eq!(page(&app).timeline.len(), 2, "the job's other snapshot is beside it");
+        assert_eq!(page(&app).picked, Some(0));
+        until(&mut app, &ctx, "the plan arrived", restore_planned);
+
+        // The question names the row that was pressed, and the choices as
+        // they stand: beside what is there, nothing started.
+        let asked = script.sent("containers.restore_plan");
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        let Request::ContainersRestorePlan { job, destination, snapshot, engine, only, options } =
+            &asked[0]
+        else {
+            panic!("{asked:?}")
+        };
+        assert_eq!(job.as_deref(), Some(fixtures::JOB_CONTAINERS.to_string().as_str()));
+        assert_eq!(destination.as_deref(), Some(first.destination_id.to_string().as_str()));
+        assert_eq!(snapshot.as_deref(), Some("k1f0c"));
+        assert_eq!((engine, only), (&None, &None));
+        assert_eq!(options.as_deref(), Some(&ContainerRestoreOptions::default()));
+
+        // The page is the daemon's answer: its rows, its steps, its checks.
+        let text = tall_text(&mut app, &ctx);
+        for expected in [
+            "Proxyman stack · ",
+            rsay::CREATED,
+            "shop-db-1-restored",
+            "a new volume, filled from the backup",
+            "Create the volume shop_db-restored",
+            "Port 5432 is already used by shop-db-1, so shop-db-1-restored is created but not \
+             started.",
+            "Nothing is started. Containers are created stopped, for you to look at first.",
+            rsay::EFFECT_AS_NEW,
+            rsay::GO_AS_NEW,
+        ] {
+            assert!(says(&text, expected), "{expected:?} is not on the page: {text:?}");
+        }
+        assert!(!says(&text, rsay::REMOVES), "nothing is removed, so nothing is confirmed");
+        assert_eq!(app.engine_restore_blocked(), None);
+
+        // Left alone, it asks nothing more and starts nothing.
+        pass(&mut app, &ctx, Duration::from_millis(700));
+        assert_eq!(script.count("containers.restore_plan"), 1);
+        assert_eq!(script.count("containers.restore"), 0);
+
+        // Another of the job's snapshots is another question.
+        page_mut(&mut app).pick(Some(1));
+        until(&mut app, &ctx, "the other snapshot was asked about", |_| {
+            script.count("containers.restore_plan") == 2
+        });
+        let Request::ContainersRestorePlan { destination, .. } =
+            &script.sent("containers.restore_plan")[1]
+        else {
+            panic!()
+        };
+        let second = app.screens.backup.snapshots.rows[1].destination_id.to_string();
+        assert_eq!(destination.as_deref(), Some(second.as_str()));
+    }
+
+    /// An open page that nobody touches keeps neither the window nor the
+    /// daemon busy.
+    #[test]
+    fn an_untouched_restore_page_asks_for_no_repaints_and_sends_nothing() {
+        let woken = egui::Context::default();
+        let script = Scripted::new();
+        let mut app = App::new_with_daemon(&woken, script.clone());
+        fixtures::seed(&mut app.data);
+        fixtures::add_container_jobs(&mut app.data);
+        app.preview_mode();
+        app.engines = Engines::new();
+        app.engines.set_wsl_platform(true);
+        if let Some(s) = &mut app.data.snapshot {
+            s.active_runs.clear();
+        }
+        app.toasts.clear();
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(gui::theme::fonts());
+        let draw = |app: &mut App| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, WIDE)),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| app.frame(ctx));
+            output.viewport_output.values().map(|v| v.repaint_delay).min().unwrap_or_default()
+        };
+        draw(&mut app);
+        app.open_engine_restore(&stored(fixtures::JOB_CONTAINERS, "k1f0c", 3, ""));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !restore_planned(&app) {
+            assert!(Instant::now() < deadline, "the plan never arrived");
+            draw(&mut app);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut so_far = script.total();
+        let mut quiet_rounds = 0;
+        while quiet_rounds < 3 && Instant::now() < deadline {
+            let mut slept = true;
+            for _ in 0..IDLE_FRAMES {
+                slept &= draw(&mut app) >= Duration::from_secs(1);
+            }
+            std::thread::sleep(Duration::from_millis(60));
+            let now = script.total();
+            if now == so_far && slept {
+                quiet_rounds += 1;
+            } else {
+                quiet_rounds = 0;
+                so_far = now;
+            }
+        }
+        assert_eq!(quiet_rounds, 3, "an open restore page kept the window awake or kept asking");
+        assert_eq!(script.count("containers.restore_plan"), 1);
+        assert_eq!(script.count("containers.restore"), 0);
+    }
+
+    #[test]
+    fn a_changed_choice_is_asked_about_after_a_pause_and_removals_must_be_typed() {
+        let (mut app, ctx, script) = restore_open(false, "");
+        assert_eq!(script.count("containers.restore_plan"), 1);
+
+        // The radio is the control: clicking it is the change.
+        let changed = Instant::now();
+        tall_click(&mut app, &ctx, rsay::REPLACE);
+        assert_eq!(page(&app).containers.choice, RestoreChoice::Replace);
+        // At once: the plan on screen was for other choices, so it is not
+        // shown and not acted on, and nothing has been asked yet.
+        assert!(!restore_planned(&app));
+        assert_eq!(app.engine_restore_blocked().as_deref(), Some(rsay::WAITING_FOR_PLAN));
+        assert_eq!(script.count("containers.restore_plan"), 1, "a change waits out its pause");
+        until(&mut app, &ctx, "the new choice was asked about", |_| {
+            script.count("containers.restore_plan") == 2
+        });
+        assert!(
+            changed.elapsed() >= Duration::from_millis(300),
+            "asked {:?} after the change: the pause was not waited out",
+            changed.elapsed()
+        );
+        assert_eq!(restore_plans(&script)[1].1.choice, RestoreChoice::Replace);
+        until(&mut app, &ctx, "the plan arrived", restore_planned);
+
+        // Exactly the daemon's rows, under the red heading.
+        let text = tall_text(&mut app, &ctx);
+        for expected in [
+            rsay::REMOVES,
+            "The container shop-db-1 is stopped and removed.",
+            "The volume shop_db and everything in it is deleted.",
+            rsay::CHANGED,
+            rsay::GO_REPLACE,
+        ] {
+            assert!(says(&text, expected), "{expected:?} is not on the page: {text:?}");
+        }
+        assert!(says(&text, &rsay::type_to_confirm("shop-db-1")), "{text:?}");
+
+        // Unconfirmed, the button is shut and says why; pressing it sends
+        // nothing.
+        let unconfirmed = rsay::unconfirmed("shop-db-1");
+        assert_eq!(app.engine_restore_blocked().as_deref(), Some(unconfirmed.as_str()));
+        assert!(says(&text, &unconfirmed), "the reason is on the page: {text:?}");
+        tall_click(&mut app, &ctx, rsay::GO_REPLACE);
+        app.engine_restore_start();
+        pass(&mut app, &ctx, Duration::from_millis(150));
+        assert_eq!(script.count("containers.restore"), 0, "an unconfirmed removal was sent");
+
+        // Something else typed is not a confirmation.
+        tall_type(&mut app, &ctx, consent_id(), "shop-db");
+        assert_eq!(page(&app).typed, "shop-db", "the field is the one under the red heading");
+        assert_eq!(app.engine_restore_blocked().as_deref(), Some(unconfirmed.as_str()));
+        tall_click(&mut app, &ctx, rsay::GO_REPLACE);
+        pass(&mut app, &ctx, Duration::from_millis(150));
+        assert_eq!(script.count("containers.restore"), 0);
+
+        // The name, typed: the button opens, and the request carries the
+        // keys of the two rows that are on screen, and the choices the plan
+        // was asked about.
+        tall_type(&mut app, &ctx, consent_id(), "-1");
+        assert_eq!(page(&app).typed, "shop-db-1");
+        assert_eq!(app.engine_restore_blocked(), None);
+        tall_click(&mut app, &ctx, rsay::GO_REPLACE);
+        until(&mut app, &ctx, "the restore was sent", |_| script.count("containers.restore") == 1);
+        let Request::ContainersRestore { job, destination, snapshot, only, options, replaces, .. } =
+            script.sent("containers.restore").remove(0)
+        else {
+            panic!()
+        };
+        assert_eq!(
+            replaces,
+            Some(vec!["container:shop-db-1".to_string(), "volume:shop_db".to_string()])
+        );
+        assert_eq!(job.as_deref(), Some(fixtures::JOB_CONTAINERS.to_string().as_str()));
+        assert_eq!(destination.as_deref(), Some(fixtures::DEST_LOCAL.to_string().as_str()));
+        assert_eq!(snapshot.as_deref(), Some("k1f0c"));
+        assert_eq!(only, None);
+        assert_eq!(options.as_deref(), Some(&restore_plans(&script)[1].1));
+        // And the daemon, which checks the keys against its own plan, took it.
+        until(&mut app, &ctx, "the restore was accepted", |_| {
+            script.handler.restores_asked().len() == 1
+        });
+        assert_eq!(
+            script.handler.restores_asked()[0],
+            (
+                "containers.restore".to_string(),
+                vec!["container:shop-db-1".to_string(), "volume:shop_db".to_string()]
+            )
+        );
+        assert_eq!(script.count("containers.restore"), 1, "one press is one restore");
+    }
+
+    /// What was typed was typed under one list. When the list on screen is
+    /// another — even one the same name would confirm — it has to be typed
+    /// again, and the request names the new list.
+    #[test]
+    fn a_confirmation_does_not_outlive_the_list_it_was_typed_under() {
+        let (mut app, ctx, script) = restore_open(false, "");
+        let run = uuid::Uuid::new_v4();
+        script.answering(move |request| match request {
+            // With `start` on, the daemon has found one more thing to remove.
+            Request::ContainersRestorePlan { options: Some(options), .. } if options.start => {
+                let row = |key: &str| ReplaceRow { key: key.into(), text: format!("{key} goes.") };
+                Some(Ok(Reply::ContainerRestorePlan(ContainerRestorePlanReply {
+                    choice: RestoreChoice::Replace,
+                    items: vec![PlanItem {
+                        sign: "-".into(),
+                        kind: "container".into(),
+                        name: "shop-db-1".into(),
+                        from: None,
+                        detail: "stopped and removed".into(),
+                        bytes: None,
+                    }],
+                    replaces: vec![
+                        row("container:shop-db-1"),
+                        row("volume:shop_db"),
+                        row("volume:shop_cache"),
+                    ],
+                    ..ContainerRestorePlanReply::default()
+                })))
+            }
+            Request::ContainersRestore { .. } => {
+                Some(Ok(Reply::Started(StartedReply { run_id: run, started: true, note: None })))
+            }
+            _ => None,
+        });
+        page_mut(&mut app).containers.choice = RestoreChoice::Replace;
+        until(&mut app, &ctx, "the plan arrived", restore_planned);
+        tall_type(&mut app, &ctx, consent_id(), "shop-db-1");
+        assert_eq!(app.engine_restore_blocked(), None, "two rows, confirmed");
+
+        // A choice changes. The list that was confirmed is no longer the one
+        // on screen, so the confirmation is gone before the new plan is in.
+        page_mut(&mut app).containers.start = true;
+        frame(&mut app, &ctx, WIDE);
+        assert_eq!(page(&app).typed, "", "what was typed outlived its list");
+        assert_eq!(app.engine_restore_blocked().as_deref(), Some(rsay::WAITING_FOR_PLAN));
+        app.engine_restore_start();
+        until(&mut app, &ctx, "the plan arrived", restore_planned);
+
+        // The new list has a third row, and the same name would confirm it.
+        // It has not been typed under this list.
+        let text = tall_text(&mut app, &ctx);
+        assert!(says(&text, "volume:shop_cache goes."), "{text:?}");
+        assert_eq!(page(&app).typed, "");
+        let unconfirmed = rsay::unconfirmed("shop-db-1");
+        assert_eq!(app.engine_restore_blocked().as_deref(), Some(unconfirmed.as_str()));
+        tall_click(&mut app, &ctx, rsay::GO_REPLACE);
+        pass(&mut app, &ctx, Duration::from_millis(150));
+        assert_eq!(script.count("containers.restore"), 0, "rows nobody confirmed were sent");
+
+        tall_type(&mut app, &ctx, consent_id(), "shop-db-1");
+        tall_click(&mut app, &ctx, rsay::GO_REPLACE);
+        until(&mut app, &ctx, "the restore was sent", |_| script.count("containers.restore") == 1);
+        let Request::ContainersRestore { replaces, options, .. } =
+            script.sent("containers.restore").remove(0)
+        else {
+            panic!()
+        };
+        assert_eq!(
+            replaces,
+            Some(vec![
+                "container:shop-db-1".to_string(),
+                "volume:shop_db".to_string(),
+                "volume:shop_cache".to_string()
+            ]),
+            "the keys of the list on screen, and of no older one"
+        );
+        assert!(options.expect("options").start);
+    }
+
+    #[test]
+    fn a_refusal_shuts_the_button_and_is_said_in_the_daemons_words() {
+        let (mut app, ctx, script) = restore_open(false, "");
+        {
+            let form = &mut page_mut(&mut app).containers;
+            form.choice = RestoreChoice::VolumesOnly;
+            form.replace_volumes = true;
+        }
+        until(&mut app, &ctx, "the plan arrived", restore_planned);
+        let (only, options) = restore_plans(&script).pop().expect("a plan was asked for");
+        assert_eq!(only, None);
+        assert!(options.replace_volumes && options.choice == RestoreChoice::VolumesOnly);
+
+        let text = tall_text(&mut app, &ctx);
+        assert!(says(&text, rsay::REFUSED), "{text:?}");
+        assert!(
+            says(
+                &text,
+                "Nothing was changed. The volume shop_db is in use by the container shop-db-1, \
+                 which this restore does not replace."
+            ),
+            "the daemon's own sentence: {text:?}"
+        );
+        assert!(says(&text, rsay::REFUSED_SHORT), "the bar says why it is shut: {text:?}");
+        assert_eq!(app.engine_restore_blocked().as_deref(), Some(rsay::REFUSED_SHORT));
+        tall_click(&mut app, &ctx, rsay::GO_VOLUMES_OVER);
+        app.engine_restore_start();
+        pass(&mut app, &ctx, Duration::from_millis(150));
+        assert_eq!(script.count("containers.restore"), 0, "a refused restore was sent");
+
+        // The way out the daemon names is a button that sets that option.
+        tall_click(&mut app, &ctx, "Replace shop-db-1 and its volumes");
+        assert_eq!(page(&app).containers.choice, RestoreChoice::Replace);
+    }
+
+    #[test]
+    fn a_way_past_a_check_sets_its_option_and_a_check_nobody_knows_is_still_drawn() {
+        let (mut app, ctx, script) = restore_open(false, "");
+
+        // Two ways past the taken port. One names a control that would
+        // change nothing — nothing is started as it is — so it is words.
+        assert!(tall_has(&mut app, &ctx, "Create it and leave it stopped"));
+        tall_click(&mut app, &ctx, "Create it and leave it stopped");
+        assert!(!page(&app).containers.start);
+        pass(&mut app, &ctx, Duration::from_millis(600));
+        assert_eq!(script.count("containers.restore_plan"), 1, "words are not a button");
+
+        // The other opens a row of the port editor, with the cursor in it.
+        tall_click(&mut app, &ctx, "Publish it on another port");
+        assert_eq!(page(&app).containers.ports.len(), 1);
+        tall_frame(&mut app, &ctx, Vec::new());
+        tall_frame(&mut app, &ctx, vec![Event::Text("5432".into())]);
+        assert_eq!(page(&app).containers.ports[0].0, "5432", "the cursor is in the new row");
+        // Half a row is not a choice yet: nothing is asked.
+        pass(&mut app, &ctx, Duration::from_millis(600));
+        assert_eq!(script.count("containers.restore_plan"), 1);
+        page_mut(&mut app).containers.ports[0].1 = "5433".into();
+        until(&mut app, &ctx, "the plan arrived", restore_planned);
+        let (_, options) = restore_plans(&script).pop().expect("asked");
+        assert_eq!(options.ports.get(&5432), Some(&5433));
+        assert!(tall_has(&mut app, &ctx, "Port 5432 is published as 5433 instead."));
+
+        // A plan from a newer daemon: a check, a level, a step and a way out
+        // this window has never heard of. All of it is drawn; the way out
+        // that names no control here is words, and changes nothing.
+        script.answering(|request| match request {
+            Request::ContainersRestorePlan { options: Some(options), .. } if options.pull => {
+                Some(Ok(Reply::ContainerRestorePlan(ContainerRestorePlanReply {
+                    choice: RestoreChoice::AsNew,
+                    steps: vec![RestoreStepRow {
+                        kind: "safety_copy".into(),
+                        target: "shop_db".into(),
+                        text: "Keep a copy of shop_db first".into(),
+                    }],
+                    checks: vec![
+                        PlanCheck {
+                            code: "privilege".into(),
+                            level: "warning".into(),
+                            target: String::new(),
+                            text: "Docker runs as another user than the service.".into(),
+                            choices: vec![
+                                PlanChoice {
+                                    option: "safety_copy=true".into(),
+                                    text: "Keep a copy first".into(),
+                                },
+                                PlanChoice {
+                                    option: "choice=replace".into(),
+                                    text: "Replace what is there instead".into(),
+                                },
+                            ],
+                        },
+                        PlanCheck {
+                            code: "moon".into(),
+                            level: "curious".into(),
+                            target: String::new(),
+                            text: "The moon is full.".into(),
+                            choices: Vec::new(),
+                        },
+                    ],
+                    ..ContainerRestorePlanReply::default()
+                })))
+            }
+            _ => None,
+        });
+        page_mut(&mut app).containers.pull = true;
+        until(&mut app, &ctx, "the plan arrived", restore_planned);
+        let text = tall_text(&mut app, &ctx);
+        for expected in [
+            "Keep a copy of shop_db first",
+            "Docker runs as another user than the service.",
+            "Keep a copy first",
+            "The moon is full.",
+        ] {
+            assert!(says(&text, expected), "{expected:?} is not on the page: {text:?}");
+        }
+        let asked = script.count("containers.restore_plan");
+        let before = page(&app).containers.clone();
+        tall_click(&mut app, &ctx, "Keep a copy first");
+        assert_eq!(page(&app).containers, before, "a way out with no control here did something");
+        tall_click(&mut app, &ctx, "Replace what is there instead");
+        assert_eq!(page(&app).containers.choice, RestoreChoice::Replace);
+        assert_eq!(script.count("containers.restore_plan"), asked, "and that waits out its pause");
+    }
+
+    #[test]
+    fn the_containers_of_a_snapshot_can_be_left_out_and_none_is_not_all() {
+        let (mut app, ctx, script) = restore_open(false, "shop-db-1,scratch");
+        let text = tall_text(&mut app, &ctx);
+        assert!(says(&text, rsay::ONLY) && says(&text, "scratch"), "{text:?}");
+        assert_eq!(restore_plans(&script)[0].0, None, "every container is no list");
+
+        // Through the tick box itself.
+        tall_click(&mut app, &ctx, "scratch");
+        assert_eq!(page(&app).containers.only(), Some(vec!["shop-db-1".to_string()]));
+        until(&mut app, &ctx, "the plan arrived", restore_planned);
+        assert_eq!(restore_plans(&script)[1].0, Some(vec!["shop-db-1".to_string()]));
+
+        // None ticked: nothing is asked — an empty list would mean all of
+        // them — and the button says what is missing.
+        tall_click(&mut app, &ctx, "shop-db-1");
+        assert_eq!(page(&app).containers.only(), Some(Vec::new()));
+        pass(&mut app, &ctx, Duration::from_millis(600));
+        assert_eq!(script.count("containers.restore_plan"), 2);
+        assert_eq!(app.engine_restore_blocked().as_deref(), Some(rsay::NEEDS_CONTAINER));
+        app.engine_restore_start();
+        pass(&mut app, &ctx, Duration::from_millis(100));
+        assert_eq!(script.count("containers.restore"), 0);
+
+        // A container the daemon does not find in the backup: its words.
+        page_mut(&mut app).containers.held[1].1 = true;
+        until(&mut app, &ctx, "the daemon answered", |_| {
+            script.count("containers.restore_plan") == 3
+        });
+        until(&mut app, &ctx, "the refusal arrived", |app| {
+            matches!(
+                page(app).plan.view(Some(&page(app).subject())),
+                restoring::PlanView::Failed(_)
+            )
+        });
+        let text = tall_text(&mut app, &ctx);
+        assert!(says(&text, "This backup holds no container called \"scratch\""), "{text:?}");
+        assert_eq!(app.engine_restore_blocked().as_deref(), Some(rsay::NO_PLAN));
+    }
+
+    #[test]
+    fn extracting_needs_a_folder_before_anything_is_asked() {
+        let (mut app, ctx, script) = restore_open(false, "");
+        page_mut(&mut app).containers.choice = RestoreChoice::Extract;
+        pass(&mut app, &ctx, Duration::from_millis(600));
+        assert_eq!(script.count("containers.restore_plan"), 1, "no folder, no question");
+        assert_eq!(app.engine_restore_blocked().as_deref(), Some(rsay::NEEDS_FOLDER));
+        assert!(tall_has(&mut app, &ctx, rsay::PLAN_NEEDS_FOLDER));
+
+        let folder = if cfg!(windows) { r"D:\restored\shop" } else { "/tmp/restored/shop" };
+        page_mut(&mut app).containers.target = folder.to_string();
+        until(&mut app, &ctx, "the plan arrived", restore_planned);
+        let (_, options) = restore_plans(&script).pop().expect("asked");
+        assert_eq!(options.choice, RestoreChoice::Extract);
+        assert_eq!(options.target.as_deref(), Some(std::path::Path::new(folder)));
+        assert!(!options.start && options.ports.is_empty(), "nothing that goes with an engine");
+        let Request::ContainersRestorePlan { engine, .. } =
+            script.sent("containers.restore_plan").pop().expect("asked")
+        else {
+            panic!()
+        };
+        assert_eq!(engine, None);
+
+        tall_click(&mut app, &ctx, rsay::GO_EXTRACT);
+        until(&mut app, &ctx, "it finished", |app| {
+            page(app).run.as_ref().is_some_and(|run| !run.live())
+        });
+        let text = tall_text(&mut app, &ctx);
+        assert!(says(&text, rsay::DONE), "{text:?}");
+        assert!(says(&text, &rsay::written_to(folder)), "{text:?}");
+        assert!(says(&text, "volumes/shop_db-4e5f6a7b"), "{text:?}");
+        assert!(says(&text, &rsay::skipped(3)), "what was not written is said: {text:?}");
+    }
+
+    #[test]
+    fn a_run_is_followed_by_what_the_daemon_says_and_stop_names_it() {
+        let (mut app, ctx, script) = restore_open(false, "");
+        let run = uuid::Uuid::new_v4();
+        accept_restores_as(&script, run);
+        tall_click(&mut app, &ctx, rsay::GO_AS_NEW);
+        until(&mut app, &ctx, "the run opened", |app| page(app).run.is_some());
+        assert_eq!(page(&app).run.as_ref().map(|run| run.run_id), Some(run));
+        assert_eq!(app.nav.current(), &Route::ContainerRestore);
+        let text = tall_text(&mut app, &ctx);
+        assert!(says(&text, &rsay::running("Proxyman stack")), "{text:?}");
+        assert!(says(&text, &rsay::step(rsay::PHASE_STARTING)), "{text:?}");
+        assert!(!says(&text, rsay::GO_AS_NEW), "the choices are not offered over a run: {text:?}");
+
+        // Another run's lines are not this one's.
+        said(
+            &script,
+            Said::info("restore.phase", "Restoring something else: Importing.")
+                .with_run(uuid::Uuid::new_v4())
+                .with_field("phase", "import"),
+        );
+        said(
+            &script,
+            Said::info("restore.phase", "Restoring the mock backup: Unpacking into shop_db.")
+                .with_run(run)
+                .with_field("phase", "volumes"),
+        );
+        script.handler.publish(StreamItem::Progress {
+            run_id: run,
+            job_id: run,
+            destination_id: uuid::Uuid::nil(),
+            status: RunStatus::Running,
+            progress: Box::new(Progress {
+                bytes_processed: 12 * 1024 * 1024,
+                bytes_total: Some(48 * 1024 * 1024),
+                current_path: Some("Copying volume shop_db-restored".into()),
+                ..Progress::default()
+            }),
+        });
+        until(&mut app, &ctx, "the bytes arrived", |app| {
+            page(app).run.as_ref().is_some_and(|run| run.progress.is_some())
+        });
+        let text = tall_text(&mut app, &ctx);
+        assert!(says(&text, &rsay::step(rsay::PHASE_VOLUMES)), "{text:?}");
+        assert!(says(&text, "Copying volume shop_db-restored"), "{text:?}");
+        let copied = rsay::copied(
+            &gui::format::bytes(12 * 1024 * 1024),
+            &gui::format::bytes(48 * 1024 * 1024),
+        );
+        assert!(says(&text, &copied), "{text:?}");
+        assert!(!says(&text, "Restoring something else"), "{text:?}");
+
+        // A step this window has no words for is shown in the daemon's.
+        said(
+            &script,
+            Said::info("restore.phase", "Restoring the mock backup: Defragmenting the moon.")
+                .with_run(run)
+                .with_field("phase", "defragment"),
+        );
+        until(&mut app, &ctx, "the step arrived", |app| {
+            page(app).run.as_ref().and_then(|run| run.phase()).is_some_and(|p| p.0 == "defragment")
+        });
+        script.handler.publish(StreamItem::Progress {
+            run_id: run,
+            job_id: run,
+            destination_id: uuid::Uuid::nil(),
+            status: RunStatus::Running,
+            progress: Box::new(Progress::default()),
+        });
+        until(&mut app, &ctx, "the count ended", |app| {
+            page(app)
+                .run
+                .as_ref()
+                .and_then(|run| run.progress.as_ref())
+                .is_some_and(|p| p.current_path.is_none())
+        });
+        let text = tall_text(&mut app, &ctx);
+        assert!(says(&text, "Defragmenting the moon"), "{text:?}");
+
+        // Stop asks the daemon to stop this run, by its id, once.
+        tall_click(&mut app, &ctx, rsay::STOP);
+        until(&mut app, &ctx, "the stop was sent", |_| script.count("job.stop") == 1);
+        match script.sent("job.stop").remove(0) {
+            Request::JobStop { run_id } => assert_eq!(run_id, run),
+            other => panic!("{other:?}"),
+        }
+        assert!(tall_has(&mut app, &ctx, rsay::STOPPING));
+        app.engine_restore_stop();
+        pass(&mut app, &ctx, Duration::from_millis(100));
+        assert_eq!(script.count("job.stop"), 1, "asked once");
+
+        // It ends as stopped, having removed something it did not put back:
+        // what is left is listed as the daemon listed it.
+        let left = serde_json::json!({
+            "made": [{ "kind": "volume", "name": "shop_db-restored", "id": null, "from": "shop_db" }],
+            "removed": [{ "kind": "container", "name": "shop-db-1", "id": null, "from": null }],
+            "undone": false,
+        });
+        said(
+            &script,
+            Said::error("restore.failed", "The restore was stopped. It left a volume behind.")
+                .with_run(run)
+                .with_field("cancelled", true)
+                .with_field("left", left),
+        );
+        until(&mut app, &ctx, "it ended", |app| {
+            page(app).run.as_ref().is_some_and(|run| !run.live())
+        });
+        let text = tall_text(&mut app, &ctx);
+        for expected in [
+            rsay::STOPPED,
+            "The restore was stopped. It left a volume behind.",
+            rsay::LEFT_MADE,
+            rsay::thing_from("Volume", "shop_db-restored", "shop_db").as_str(),
+            rsay::LEFT_REMOVED,
+            rsay::thing("Container", "shop-db-1").as_str(),
+            rsay::NOT_UNDONE,
+            rsay::AGAIN,
+            rsay::CLOSE,
+        ] {
+            assert!(says(&text, expected), "{expected:?} is not on the page: {text:?}");
+        }
+        assert!(!says(&text, rsay::STOP) || !tall_has(&mut app, &ctx, rsay::STOP), "{text:?}");
+
+        // Running it again is the choices again, with a plan made for how
+        // things are now.
+        let asked = script.count("containers.restore_plan");
+        tall_click(&mut app, &ctx, rsay::AGAIN);
+        assert!(page(&app).run.is_none());
+        until(&mut app, &ctx, "a new plan was asked for", |_| {
+            script.count("containers.restore_plan") == asked + 1
+        });
+        assert_eq!(script.count("containers.restore"), 1, "nothing is run again by itself");
+    }
+
+    #[test]
+    fn a_finished_restore_says_what_was_made_started_and_left_stopped() {
+        let (mut app, ctx, script) = restore_open(false, "");
+        let run = uuid::Uuid::new_v4();
+        accept_restores_as(&script, run);
+        tall_click(&mut app, &ctx, rsay::GO_AS_NEW);
+        until(&mut app, &ctx, "the run opened", |app| page(app).run.is_some());
+
+        let result = serde_json::json!({
+            "made": [
+                { "kind": "volume", "name": "shop_db-restored", "id": null, "from": "shop_db" },
+                { "kind": "container", "name": "shop-db-1-restored", "id": "3333", "from": "shop-db-1" },
+                { "kind": "container", "name": "shop-web-1", "id": "4444", "from": "shop-web-1" },
+            ],
+            "images": ["postgres:16"],
+            "removed": [{ "kind": "container", "name": "old-web", "id": null, "from": null }],
+            "started": ["shop-web-1"],
+            "not_started": [{ "name": "shop-db-1-restored", "reason": "a port it publishes is in use" }],
+            "warnings": ["The volume shop_db was copied while in use."],
+            "notes": ["shop-db-1 had written 2.0 MB outside its volumes."],
+        });
+        said(
+            &script,
+            Said::warn("restore.warning", "The volume shop_db was copied while in use.")
+                .with_run(run),
+        );
+        let sentence = "The restore of the mock backup onto Docker Desktop made 2 containers.";
+        said(
+            &script,
+            Said::info("containers.restored", sentence).with_run(run).with_field("result", result),
+        );
+        // Not over until the daemon says it is.
+        until(&mut app, &ctx, "the result arrived", |app| {
+            page(app).run.as_ref().is_some_and(|run| run.restored().is_some())
+        });
+        assert!(page(&app).run.as_ref().is_some_and(|run| run.live()));
+        said(&script, Said::info("restore.finished", sentence).with_run(run));
+        until(&mut app, &ctx, "it finished", |app| {
+            page(app).run.as_ref().is_some_and(|run| !run.live())
+        });
+
+        let text = tall_text(&mut app, &ctx);
+        for expected in [
+            rsay::DONE,
+            sentence,
+            rsay::MADE,
+            rsay::thing_from("Volume", "shop_db-restored", "shop_db").as_str(),
+            rsay::thing_from("Container", "shop-db-1-restored", "shop-db-1").as_str(),
+            // Made under the name it had: said once.
+            rsay::thing("Container", "shop-web-1").as_str(),
+            rsay::IMAGES,
+            "postgres:16",
+            rsay::REMOVED,
+            rsay::thing("Container", "old-web").as_str(),
+            rsay::STARTED,
+            rsay::NOT_STARTED,
+            rsay::not_started_row("shop-db-1-restored", "a port it publishes is in use").as_str(),
+            rsay::WARNINGS,
+            "The volume shop_db was copied while in use.",
+            rsay::NOTES,
+            "shop-db-1 had written 2.0 MB outside its volumes.",
+        ] {
+            assert!(says(&text, expected), "{expected:?} is not on the page: {text:?}");
+        }
+        assert_eq!(
+            text.iter().filter(|t| t.as_str() == sentence).count(),
+            2,
+            "in the headline and once in what it said, not once per event: {text:?}"
+        );
+        assert!(!says(&text, rsay::AGAIN), "nothing to run again: {text:?}");
+        assert_eq!(script.count("job.stop"), 0);
+
+        tall_click(&mut app, &ctx, rsay::CLOSE);
+        assert!(app.screens.engine_restore.open.is_none());
+        assert_eq!(app.nav.current(), &Route::Containers(ContainersPage::Snapshots));
+    }
+
+    #[test]
+    fn a_restore_that_breaks_shows_what_it_left_and_can_be_looked_at_again() {
+        let (mut app, ctx, script) = restore_open(false, "");
+        script.handler.fail_restores(true);
+        tall_click(&mut app, &ctx, rsay::GO_AS_NEW);
+        until(&mut app, &ctx, "it ended", |app| {
+            page(app).run.as_ref().is_some_and(|run| !run.live())
+        });
+        let text = tall_text(&mut app, &ctx);
+        for expected in [
+            rsay::FAILED,
+            "The engine stopped answering while the volume was being filled.",
+            rsay::LEFT_MADE,
+            rsay::thing_from("Volume", "shop_db-restored", "shop_db").as_str(),
+            rsay::NOT_UNDONE,
+            // The line the daemon wrote about it, in what it said.
+            "It made the volume shop_db-restored, which is still there.",
+        ] {
+            assert!(says(&text, expected), "{expected:?} is not on the page: {text:?}");
+        }
+        assert!(!says(&text, rsay::DONE) && !says(&text, rsay::LEFT_REMOVED), "{text:?}");
+
+        // Ended while another page was in front, it is said there.
+        script.handler.fail_restores(false);
+        tall_click(&mut app, &ctx, rsay::AGAIN);
+        until(&mut app, &ctx, "the plan arrived", restore_planned);
+        app.toasts.clear();
+        tall_click(&mut app, &ctx, rsay::GO_AS_NEW);
+        app.go(Route::Dashboard);
+        until(&mut app, &ctx, "it finished", |app| {
+            page(app).run.as_ref().is_some_and(|run| !run.live())
+        });
+        let text = painted(&mut app, &ctx);
+        assert!(says(&text, &rsay::finished_toast("Proxyman stack")), "{text:?}");
+        // And a Restore… pressed now goes to nothing stale.
+        app.open_engine_restore(&stored(fixtures::JOB_CONTAINERS, "k2", 5, ""));
+        assert!(page(&app).run.is_none(), "a finished run is not kept over a new page");
+    }
+
+    /// These requests are confirmed with the passphrase when the daemon asks
+    /// for it, as removing a destination is, and the answer to the request
+    /// that is sent again is still the page's.
+    #[test]
+    fn the_passphrase_is_asked_for_and_the_restore_goes_on_from_there() {
+        let (mut app, ctx, script) = restore_open(false, "");
+        let refused = Arc::new(AtomicBool::new(false));
+        let once = refused.clone();
+        script.answering(move |request| match request {
+            Request::ContainersRestore { .. } if !once.swap(true, Ordering::SeqCst) => {
+                Some(Err(Error::NeedsConfirmation))
+            }
+            _ => None,
+        });
+        tall_click(&mut app, &ctx, rsay::GO_AS_NEW);
+        until(&mut app, &ctx, "the passphrase was asked for", |app| app.modal_is_unlock());
+        assert!(page(&app).confirming && !page(&app).sending);
+        assert_eq!(app.engine_restore_blocked().as_deref(), Some(rsay::CONFIRMING));
+        assert!(page(&app).run.is_none());
+        assert_eq!(script.count("containers.restore"), 1);
+
+        app.unlock("correct horse".to_string());
+        until(&mut app, &ctx, "the restore was sent again", |_| {
+            script.count("containers.restore") == 2
+        });
+        let sent = script.sent("containers.restore");
+        assert_eq!(
+            serde_json::to_string(&sent[0]).expect("json"),
+            serde_json::to_string(&sent[1]).expect("json"),
+            "the same request, not a new one"
+        );
+        until(&mut app, &ctx, "the run opened", |app| page(app).run.is_some());
+        assert!(!page(&app).confirming && !page(&app).sending);
+        until(&mut app, &ctx, "it finished", |app| {
+            page(app).run.as_ref().is_some_and(|run| !run.live())
+        });
+        assert!(tall_has(&mut app, &ctx, rsay::DONE));
+
+        // Walking away from the prompt starts nothing, and the page is the
+        // choices again.
+        let (mut app, ctx, script) = restore_open(false, "");
+        script.answering(|request| match request {
+            Request::ContainersRestore { .. } => Some(Err(Error::NeedsConfirmation)),
+            _ => None,
+        });
+        tall_click(&mut app, &ctx, rsay::GO_AS_NEW);
+        until(&mut app, &ctx, "the passphrase was asked for", |app| app.modal_is_unlock());
+        app.forget_blocked();
+        app.modal = None;
+        frame(&mut app, &ctx, WIDE);
+        assert!(!page(&app).confirming);
+        assert_eq!(app.engine_restore_blocked(), None);
+        assert_eq!(script.count("containers.restore"), 1);
+    }
+
+    #[test]
+    fn a_restore_the_daemon_will_not_start_is_said_on_the_page_and_planned_again() {
+        let (mut app, ctx, script) = restore_open(false, "");
+        script.answering(|request| match request {
+            Request::ContainersRestore { .. } => Some(Err(Error::Validation(
+                "Nothing was changed. The engine is not the one the plan was made for.".into(),
+            ))),
+            _ => None,
+        });
+        let asked = script.count("containers.restore_plan");
+        tall_click(&mut app, &ctx, rsay::GO_AS_NEW);
+        until(&mut app, &ctx, "the refusal arrived", |app| page(app).error.is_some());
+        assert!(!page(&app).sending && page(&app).run.is_none());
+        let text = tall_text(&mut app, &ctx);
+        let reason = rsay::not_started(
+            "Nothing was changed. The engine is not the one the plan was made for.",
+        );
+        assert!(says(&text, &reason), "{text:?}");
+        // What the daemon found is not what the page showed: it asks again.
+        until(&mut app, &ctx, "the plan was asked for again", |_| {
+            script.count("containers.restore_plan") == asked + 1
+        });
+    }
+
+    #[test]
+    fn with_no_service_or_a_locked_vault_nothing_is_asked_and_the_button_says_why() {
+        let (mut app, ctx, script) = restore_open(false, "");
+        // Any answer is a sign of life, so everything that is still on its
+        // way is let in before the service is taken to be gone.
+        pass(&mut app, &ctx, Duration::from_millis(500));
+        let asked = script.total();
+
+        app.data.link_up = false;
+        page_mut(&mut app).containers.choice = RestoreChoice::Replace;
+        let text = tall_text(&mut app, &ctx);
+        assert!(says(&text, rsay::NO_SERVICE) && says(&text, rsay::SERVICE_GONE), "{text:?}");
+        assert!(!says(&text, "shop-db-1-restored"), "an old plan is not what is there: {text:?}");
+        assert_eq!(app.engine_restore_blocked().as_deref(), Some(rsay::SERVICE_GONE));
+        tall_click(&mut app, &ctx, rsay::GO_REPLACE);
+        app.engine_restore_start();
+        pass(&mut app, &ctx, Duration::from_millis(600));
+        let all: Vec<String> = script
+            .asked
+            .lock()
+            .expect("the record")
+            .iter()
+            .map(|request| request.command().to_string())
+            .collect();
+        assert_eq!(script.total(), asked, "sent to a service that is not there: {all:?}");
+
+        // A locked vault: the window shows its lock screen, and the page
+        // behind it neither asks nor starts.
+        app.data.link_up = true;
+        if let Some(snapshot) = &mut app.data.snapshot {
+            snapshot.unlocked = false;
+        }
+        assert_eq!(app.engine_restore_blocked().as_deref(), Some(rsay::LOCKED_SHORT));
+        app.engine_restore_start();
+        pass(&mut app, &ctx, Duration::from_millis(600));
+        assert_eq!(script.total(), asked);
+
+        // Unlocked again, the changed choice is asked about.
+        if let Some(snapshot) = &mut app.data.snapshot {
+            snapshot.unlocked = true;
+        }
+        until(&mut app, &ctx, "the plan arrived", restore_planned);
+        assert_eq!(restore_plans(&script).pop().expect("asked").1.choice, RestoreChoice::Replace);
+    }
+
+    #[test]
+    fn a_distribution_is_restored_under_the_name_the_plan_gives_or_in_place_of_one() {
+        let (mut app, ctx, script) = restore_open(true, "");
+        assert_eq!(app.nav.current(), &Route::WslRestore);
+        assert_eq!(script.count("containers.restore_plan"), 0);
+        let asked = script.sent("wsl.restore_plan");
+        let Request::WslRestorePlan { job, destination, snapshot, distro, options } = &asked[0]
+        else {
+            panic!("{asked:?}")
+        };
+        assert_eq!(job.as_deref(), Some(fixtures::JOB_WSL.to_string().as_str()));
+        assert_eq!(destination.as_deref(), Some(fixtures::DEST_LOCAL.to_string().as_str()));
+        assert_eq!((snapshot.as_deref(), distro), (Some("k1f0c"), &None));
+        assert_eq!(options.as_deref(), Some(&WslRestoreOptions::default()));
+
+        // The name is the plan's: the window proposes none of its own.
+        let text = tall_text(&mut app, &ctx);
+        for expected in [
+            "proxyman-dev (WSL) · ",
+            rsay::name_default("Ubuntu-restored").as_str(),
+            rsay::wsl_as("Ubuntu-restored").as_str(),
+            "Import it as Ubuntu-restored, with its disk in /var/lib/superbackup/wsl/Ubuntu-restored",
+            "No distribution is called Ubuntu-restored.",
+            rsay::GO_WSL_AS_NEW,
+        ] {
+            assert!(says(&text, expected), "{expected:?} is not on the page: {text:?}");
+        }
+        assert_eq!(app.engine_restore_blocked(), None);
+
+        // A name that is taken: typed as it is, sent as it is, and refused
+        // by the plan, not by the window.
+        tall_type(&mut app, &ctx, name_id(), "Ubuntu");
+        assert_eq!(page(&app).distro.name, "Ubuntu");
+        until(&mut app, &ctx, "the plan arrived", restore_planned);
+        assert_eq!(wsl_plans(&script).pop().expect("asked").name.as_deref(), Some("Ubuntu"));
+        let text = tall_text(&mut app, &ctx);
+        assert!(says(&text, rsay::REFUSED), "{text:?}");
+        assert!(
+            says(&text, "A distribution called Ubuntu is already registered. It is not touched."),
+            "{text:?}"
+        );
+        assert_eq!(app.engine_restore_blocked().as_deref(), Some(rsay::REFUSED_SHORT));
+        tall_click(&mut app, &ctx, rsay::GO_WSL_AS_NEW);
+        pass(&mut app, &ctx, Duration::from_millis(150));
+        assert_eq!(script.count("wsl.restore"), 0);
+
+        // Its two ways out are both controls here.
+        ctx.memory_mut(|memory| memory.surrender_focus(name_id()));
+        tall_frame(&mut app, &ctx, Vec::new());
+        tall_click(&mut app, &ctx, "Import it under another name");
+        assert!(ctx.memory(|memory| memory.has_focus(name_id())), "the cursor is in the name");
+        tall_click(&mut app, &ctx, "Replace Ubuntu");
+        assert_eq!(page(&app).distro.choice, WslRestoreChoice::Replace);
+        until(&mut app, &ctx, "the plan arrived", restore_planned);
+        let options = wsl_plans(&script).pop().expect("asked");
+        assert_eq!(options.choice, WslRestoreChoice::Replace);
+        assert!(options.safety_copy, "kept unless it is unticked");
+
+        // Replacing: the row, where the copy of what is there goes, and what
+        // that copy is.
+        let safety = "/var/lib/superbackup/wsl-replaced/Ubuntu-before-restore.tar";
+        let text = tall_text(&mut app, &ctx);
+        for expected in [
+            rsay::REMOVES,
+            "The distribution Ubuntu is unregistered and its disk deleted.",
+            rsay::safety_copy(safety).as_str(),
+            rsay::type_to_confirm("Ubuntu").as_str(),
+            "The existing distribution Ubuntu is unregistered, which deletes its disk",
+        ] {
+            assert!(says(&text, expected), "{expected:?} is not on the page: {text:?}");
+        }
+        assert!(rsay::safety_copy(safety).contains("not encrypted"));
+        assert!(rsay::safety_copy(safety).contains("never deletes"));
+        let unconfirmed = rsay::unconfirmed("Ubuntu");
+        assert_eq!(app.engine_restore_blocked().as_deref(), Some(unconfirmed.as_str()));
+        tall_click(&mut app, &ctx, rsay::GO_WSL_REPLACE);
+        pass(&mut app, &ctx, Duration::from_millis(150));
+        assert_eq!(script.count("wsl.restore"), 0, "an unconfirmed replacement was sent");
+
+        tall_type(&mut app, &ctx, consent_id(), "Ubuntu");
+        assert_eq!(app.engine_restore_blocked(), None);
+        tall_click(&mut app, &ctx, rsay::GO_WSL_REPLACE);
+        until(&mut app, &ctx, "the restore was sent", |_| script.count("wsl.restore") == 1);
+        let Request::WslRestore { replaces, options, snapshot, .. } =
+            script.sent("wsl.restore").remove(0)
+        else {
+            panic!()
+        };
+        assert_eq!(replaces, Some(vec!["distro:Ubuntu".to_string()]));
+        assert_eq!(snapshot.as_deref(), Some("k1f0c"));
+        let options = options.expect("options");
+        assert_eq!(options.choice, WslRestoreChoice::Replace);
+        assert_eq!(options.name.as_deref(), Some("Ubuntu"));
+        assert_eq!(script.handler.restores_asked(), vec![(
+            "wsl.restore".to_string(),
+            vec!["distro:Ubuntu".to_string()]
+        )]);
+
+        until(&mut app, &ctx, "it finished", |app| {
+            page(app).run.as_ref().is_some_and(|run| !run.live())
+        });
+        let text = tall_text(&mut app, &ctx);
+        for expected in [
+            rsay::DONE,
+            "The mock imported the distribution.",
+            rsay::wsl_as("Ubuntu").as_str(),
+            rsay::REPLACED,
+            rsay::safety_kept(safety).as_str(),
+            rsay::wsl_opens_as("ada").as_str(),
+        ] {
+            assert!(says(&text, expected), "{expected:?} is not on the page: {text:?}");
+        }
+        tall_click(&mut app, &ctx, rsay::CLOSE);
+        assert_eq!(app.nav.current(), &Route::Wsl(WslPage::Snapshots));
+    }
+
+    #[test]
+    fn a_distributions_choices_are_sent_only_where_they_are_on_screen() {
+        let (mut app, ctx, script) = restore_open(true, "");
+
+        // Without the safety copy: the daemon's warning, and no path.
+        {
+            let form = &mut page_mut(&mut app).distro;
+            form.choice = WslRestoreChoice::Replace;
+            form.safety_copy = false;
+            form.default_user = false;
+            form.start = true;
+        }
+        until(&mut app, &ctx, "the plan arrived", restore_planned);
+        let options = wsl_plans(&script).pop().expect("asked");
+        assert!(!options.safety_copy && !options.default_user && options.start);
+        assert_eq!(options.name, None, "an empty name is the daemon's to choose");
+        let text = tall_text(&mut app, &ctx);
+        assert!(says(&text, rsay::SAFETY_COPY_OFF), "{text:?}");
+        assert!(!says(&text, "wsl-replaced"), "no copy is promised: {text:?}");
+        assert!(says(&text, "Start Ubuntu once"), "{text:?}");
+
+        // Saving the export: a file first, and none of what goes with an
+        // import.
+        page_mut(&mut app).distro.choice = WslRestoreChoice::SaveExport;
+        let asked = script.count("wsl.restore_plan");
+        pass(&mut app, &ctx, Duration::from_millis(600));
+        assert_eq!(script.count("wsl.restore_plan"), asked, "no file, no question");
+        assert_eq!(app.engine_restore_blocked().as_deref(), Some(rsay::NEEDS_FILE));
+        let file = if cfg!(windows) { r"D:\exports\ubuntu.tar" } else { "/tmp/exports/ubuntu.tar" };
+        page_mut(&mut app).distro.target = file.to_string();
+        until(&mut app, &ctx, "the plan arrived", restore_planned);
+        let options = wsl_plans(&script).pop().expect("asked");
+        assert_eq!(options.choice, WslRestoreChoice::SaveExport);
+        assert_eq!(options.target.as_deref(), Some(std::path::Path::new(file)));
+        assert!(!options.start && options.name.is_none() && options.location.is_none());
+        let text = tall_text(&mut app, &ctx);
+        assert!(says(&text, &rsay::wsl_file(file)), "{text:?}");
+        assert!(!says(&text, rsay::REMOVES), "{text:?}");
+        assert_eq!(app.engine_restore_blocked(), None);
+    }
+
+    #[test]
+    fn a_restore_page_with_nothing_open_says_so_and_asks_nothing() {
+        let script = Scripted::new();
+        let (mut app, ctx) = restore_window(&script);
+        let before = script.total();
+        for (route, back) in [
+            (Route::ContainerRestore, Route::Containers(ContainersPage::Snapshots)),
+            (Route::WslRestore, Route::Wsl(WslPage::Snapshots)),
+        ] {
+            app.go(route);
+            let text = painted(&mut app, &ctx);
+            assert!(says(&text, rsay::NOTHING_OPEN), "{text:?}");
+            click(&mut app, &ctx, rsay::TO_SNAPSHOTS);
+            assert_eq!(app.nav.current(), &back);
+        }
+        // A containers restore is not a distribution's page.
+        app.open_engine_restore(&stored(fixtures::JOB_CONTAINERS, "k1f0c", 3, ""));
+        app.go(Route::WslRestore);
+        let text = painted(&mut app, &ctx);
+        assert!(says(&text, rsay::NOTHING_OPEN), "{text:?}");
+        pass(&mut app, &ctx, Duration::from_millis(300));
+        assert_eq!(script.count("wsl.restore_plan"), 0);
+        assert_eq!(script.count("containers.restore_plan"), 0, "a page not in front asks nothing");
+        let _ = before;
+
+        // A snapshot whose job is gone cannot be restored from here.
+        app.screens.engine_restore.open = None;
+        app.toasts.clear();
+        app.open_engine_restore(&stored(uuid::Uuid::new_v4(), "k9", 3, ""));
+        assert!(app.screens.engine_restore.open.is_none());
+        let text = painted(&mut app, &ctx);
+        assert!(says(&text, rsay::NO_JOB), "{text:?}");
+    }
+
+    /// A restore plan reads the backup's description out of its repository
+    /// before it can answer. The command line waits three minutes for that;
+    /// so does the window.
+    #[test]
+    fn a_restore_plan_and_a_restore_are_waited_for_as_long_as_the_command_line_waits() {
+        let usual = Duration::from_secs(30);
+        assert!(RESTORE_WAIT >= Duration::from_secs(180));
+        let requests = [
+            Request::ContainersRestorePlan {
+                job: None,
+                destination: None,
+                snapshot: None,
+                engine: None,
+                only: None,
+                options: None,
+            },
+            Request::ContainersRestore {
+                job: None,
+                destination: None,
+                snapshot: None,
+                engine: None,
+                only: None,
+                options: None,
+                replaces: None,
+            },
+            Request::WslRestorePlan {
+                job: None,
+                destination: None,
+                snapshot: None,
+                distro: None,
+                options: None,
+            },
+            Request::WslRestore {
+                job: None,
+                destination: None,
+                snapshot: None,
+                distro: None,
+                options: None,
+                replaces: None,
+            },
+        ];
+        for request in requests {
+            assert_eq!(wait_for(&request, usual), RESTORE_WAIT, "{}", request.command());
+            let long = Duration::from_secs(600);
+            assert_eq!(wait_for(&request, long), long, "never shorter than usual");
+        }
     }
 }
