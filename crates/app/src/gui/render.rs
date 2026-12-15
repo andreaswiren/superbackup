@@ -1595,7 +1595,193 @@ pub fn gallery() -> Vec<Shot> {
                 app.go(Route::Containers(super::nav::ContainersPage::Snapshots));
             },
         },
+        Shot {
+            name: "110-restore-containers-as-new",
+            // Tall: the plan is the whole of what the daemon said.
+            size: [1440.0, 1280.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                restore_containers(app, |open| {
+                    // Two of the project's four containers.
+                    for (name, on) in &mut open.containers.held {
+                        *on = matches!(name.as_str(), "proxyman/dev" | "proxyman/haproxy");
+                    }
+                    open.containers.start = true;
+                    Answer::Containers(Box::new(fixtures::restore_plan_as_new()))
+                });
+            },
+        },
+        Shot {
+            name: "111-restore-containers-replace",
+            size: [1440.0, 1280.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                restore_containers(app, |open| {
+                    for (name, on) in &mut open.containers.held {
+                        *on = name == "proxyman/dev";
+                    }
+                    open.containers.choice = RestoreChoice::Replace;
+                    open.containers.start = true;
+                    Answer::Containers(Box::new(fixtures::restore_plan_replace()))
+                });
+            },
+        },
+        Shot {
+            name: "112-restore-containers-extract",
+            // Two columns at this width, and tall enough that the chosen
+            // way, the last of the five, is in the picture.
+            size: [1280.0, 1500.0],
+            dark: false,
+            refine: None,
+            setup: |app| {
+                restore_containers(app, |open| {
+                    for (name, on) in &mut open.containers.held {
+                        *on = matches!(name.as_str(), "proxyman/dev" | "proxyman/haproxy");
+                    }
+                    open.containers.choice = RestoreChoice::Extract;
+                    open.containers.target = fixtures::restore_folder();
+                    Answer::Containers(Box::new(fixtures::restore_plan_extract()))
+                });
+            },
+        },
+        Shot {
+            name: "113-restore-containers-refused",
+            size: [1280.0, 1400.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                restore_containers(app, |open| {
+                    open.containers.choice = RestoreChoice::VolumesOnly;
+                    open.containers.replace_volumes = true;
+                    Answer::Containers(Box::new(fixtures::restore_plan_refused()))
+                });
+            },
+        },
+        Shot {
+            name: "114-restore-wsl-as-new",
+            size: [1440.0, 1000.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                restore_distro(app, |_| Answer::Wsl(Box::new(fixtures::wsl_restore_plan(false))));
+            },
+        },
+        Shot {
+            name: "115-restore-wsl-replace",
+            size: [1440.0, 1100.0],
+            dark: false,
+            // What is typed is thrown away when the list it was typed under
+            // changes, and the first frame is when this list arrives.
+            refine: Some(|app| {
+                if let Some(open) = &mut app.screens.engine_restore.open {
+                    open.typed = "proxyman-dev".into();
+                }
+            }),
+            setup: |app| {
+                restore_distro(app, |open| {
+                    open.distro.choice = WslRestoreChoice::Replace;
+                    Answer::Wsl(Box::new(fixtures::wsl_restore_plan(true)))
+                });
+            },
+        },
+        Shot {
+            name: "116-restore-running",
+            size: [1280.0, 800.0],
+            dark: true,
+            refine: None,
+            setup: |app| {
+                restore_ran(app, fixtures::restore_running_events());
+                if let Some(run) =
+                    app.screens.engine_restore.open.as_mut().and_then(|open| open.run.as_mut())
+                {
+                    run.progress = Some(fixtures::restore_progress());
+                }
+            },
+        },
+        Shot {
+            name: "117-restore-done",
+            size: [1280.0, 1000.0],
+            dark: true,
+            refine: None,
+            setup: |app| restore_ran(app, fixtures::restore_done_events()),
+        },
+        Shot {
+            name: "118-restore-failed",
+            size: [1280.0, 900.0],
+            dark: false,
+            refine: None,
+            setup: |app| restore_ran(app, fixtures::restore_failed_events()),
+        },
+        Shot {
+            // The same page as 111 in a window of the usual size: the
+            // snapshots go above the choices, and the plan keeps its column.
+            name: "119-restore-containers-replace-1280",
+            size: [1280.0, 800.0],
+            dark: true,
+            refine: Some(|app| {
+                if let Some(open) = &mut app.screens.engine_restore.open {
+                    open.typed = "proxyman-dev-1".into();
+                }
+            }),
+            setup: |app| {
+                restore_containers(app, |open| {
+                    for (name, on) in &mut open.containers.held {
+                        *on = name == "proxyman/dev";
+                    }
+                    open.containers.choice = RestoreChoice::Replace;
+                    open.containers.start = true;
+                    Answer::Containers(Box::new(fixtures::restore_plan_replace()))
+                });
+            },
+        },
     ]
+}
+
+use super::screens::engine_restore::{Answer, Open, Planner as RestorePlanner, Run};
+use superbackup_core::containers::restore::RestoreChoice;
+use superbackup_core::containers::wsl_restore::WslRestoreChoice;
+
+/// The page for restoring the containers job's newest snapshot, with what
+/// `choose` chose and the answer the daemon would give to it in hand.
+fn restore_containers(app: &mut App, choose: fn(&mut Open) -> Answer) {
+    app.show_machine(fixtures::engines());
+    fixtures::add_container_jobs(&mut app.data);
+    let timeline = fixtures::container_snapshots();
+    restore_page(app, Open::new(false, fixtures::JOB_CONTAINERS, timeline, Some(0)), choose);
+    app.go(Route::ContainerRestore);
+}
+
+/// The same for the distribution's job.
+fn restore_distro(app: &mut App, choose: fn(&mut Open) -> Answer) {
+    app.show_machine(fixtures::engines());
+    fixtures::add_container_jobs(&mut app.data);
+    let timeline = fixtures::wsl_snapshots();
+    restore_page(app, Open::new(true, fixtures::JOB_WSL, timeline, Some(0)), choose);
+    app.go(Route::WslRestore);
+}
+
+fn restore_page(app: &mut App, mut open: Open, choose: fn(&mut Open) -> Answer) {
+    let answer = choose(&mut open);
+    open.plan = RestorePlanner::holding(open.subject(), answer);
+    app.screens.engine_restore.open = Some(open);
+}
+
+/// A containers restore that was started, and what the daemon has said
+/// about it since.
+fn restore_ran(app: &mut App, events: Vec<superbackup_core::state::Event>) {
+    app.show_machine(fixtures::engines());
+    fixtures::add_container_jobs(&mut app.data);
+    let timeline = fixtures::container_snapshots();
+    let mut open = Open::new(false, fixtures::JOB_CONTAINERS, timeline, Some(0));
+    let mut run = Run::new(fixtures::RUN_RESTORE);
+    for event in &events {
+        run.take(event);
+    }
+    open.run = Some(run);
+    app.screens.engine_restore.open = Some(open);
+    app.go(Route::ContainerRestore);
 }
 
 /// The containers sheet over the Containers list, for the fixture's Compose

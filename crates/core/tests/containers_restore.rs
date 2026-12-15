@@ -527,6 +527,8 @@ async fn nothing_is_started_unless_asked_and_a_taken_port_leaves_it_stopped() {
     let plan = bench.plan(&options).await;
     assert_eq!(plan.left_stopped, vec!["shop-db-1-restored"]);
     assert!(plan.starts.is_empty());
+    let row = plan.items.iter().find(|i| i.name == "shop-db-1-restored" && i.kind == "container");
+    assert_eq!(row.expect("the container's row").detail, "created, not started");
     let port = plan.checks.iter().find(|c| c.code == "port").expect("a port line");
     assert_eq!(port.level, "warning");
     assert_eq!(
@@ -548,6 +550,9 @@ async fn a_port_published_elsewhere_lets_the_copy_start() {
         ContainerRestoreOptions { start: true, ports: BTreeMap::from([(5432, 15432)]), ..as_new() };
     let plan = bench.plan(&options).await;
     assert_eq!(plan.starts, vec!["shop-db-1-restored"]);
+    // And its row does not say "not started" beside that.
+    let row = plan.items.iter().find(|i| i.name == "shop-db-1-restored" && i.kind == "container");
+    assert_eq!(row.expect("the container's row").detail, "created, then started");
     let done = bench.restore(&options, &[]).await.expect("the restore");
     assert_eq!(done.started, vec!["shop-db-1-restored"]);
     assert!(bench.container("shop-db-1-restored").running);

@@ -2311,10 +2311,160 @@ What S9 and S12 draw that nothing backs:
 | S12 "the location is on NTFS" | Not checked; `wsl --import` refuses what it cannot use |
 | One figure for "disk needed" | Staging and the target are checked separately; when they are on the same disk the two are not added together |
 
+### 8.14 Restoring from the window, as built
+
+Screens S9 and S12, the run and the result. No request, field or event was
+added for them: the window uses `containers.restore_plan`,
+`containers.restore`, `wsl.restore_plan`, `wsl.restore`, `job.stop` and the
+events of 8.13 as they are. This section is what the window does with them,
+and what it does without.
+
+**Where things are.**
+
+| File | Holds |
+|---|---|
+| `gui/screens/engine_restore.rs` | Everything: what is asked about (`Subject`), the answer (`Answer`), when to ask (`Planner`), the two forms (`ContainersForm`, `DistroForm`), a started restore (`Run`), the open page (`Open`), and the drawing |
+| `gui/screens/backup.rs` | The `Restore…` button of each Snapshots row |
+| `gui/nav.rs` | `Route::ContainerRestore`, `Route::WslRestore`: pages under the two Snapshots screens |
+| `gui/daemon.rs` | `Intent::RestorePlan(n)`, `Intent::StartRestore`; `RESTORE_WAIT` |
+| `gui/app.rs` | The hooks: replies, failures, progress, the tick, the request sent again after the passphrase |
+| `gui/copy_sections.rs` | `mod restore`: every string |
+
+**One page at a time.** `Screens::engine_restore.open` is the one restore
+the window knows about: its job, the job's snapshots as the Snapshots page
+listed them, the picked one, the two forms, the planner, what was typed,
+and the run once there is one. `App::open_engine_restore(snapshot)` makes
+it. While a run on it has not been closed, that run's page is shown instead
+of a new one. A snapshot whose job is gone opens nothing.
+
+**What is asked, and when.** A `Subject` is the whole question: job,
+destination, snapshot, engine, `only`, and the options built from the form.
+`ContainersForm::options()` and `DistroForm::options()` send a value only
+when its control is on screen for the chosen `choice`; anything else goes as
+its default, so a hidden value is never what a restore is refused for.
+`only` is `None` when every container is ticked. `Planner::tick` sends the
+first subject at once and a changed one 400 ms after the change
+(`backup::DEBOUNCE`); an answer is kept only for the question it answered
+(`Intent::RestorePlan(n)` carries the number), and the plan is drawn only
+while its subject is the one on screen — between a change and its answer
+the page shows that it is asking, not the old plan. A subject that still
+lacks a value the daemon would refuse for (`extract` without `target`,
+`save_export` without `target`, an empty `only`) is not sent. The tick runs
+only while the page is in front, the service is there, the vault is
+unlocked and no run is open; an untouched page sends nothing and asks for
+no repaint. The window waits `RESTORE_WAIT` (180 s, what the command line
+waits) for these four requests, because a plan reads the backup's index out
+of its repository.
+
+**What is drawn.** `items`, `steps`, `checks`, `replaces`, `warnings`,
+`notes`, `refusal`, `starts`, `left_stopped`, the engines, and the staging
+figures, as they came. `level_mark` picks a check's mark from `level` and
+from nothing else; an unknown level is drawn as `info`. Nothing switches on
+a check's `code` or a step's `kind`, so `privilege` and `safety_copy`, and
+whatever comes after them, are drawn like the rest. `staging_bytes` /
+`staging_free_bytes` are drawn as a line of their own only when no check's
+`target` is the staging folder (the real daemon's `space` check already
+says it); `engine_bytes` is left to the daemon's check. Text from a backup
+goes through the same `shown` as everywhere in these sections.
+
+**Ways past a check.** `Open::control_for(option)` reads `name=value`:
+
+| `choices[].option` | Becomes |
+|---|---|
+| `choice=<one of the five>` / `choice=<one of the three>` | a button that sets the choice, unless it is already the choice |
+| `start=true|false` | a button that sets Start, where the choice makes containers and it differs |
+| `pull=true|false` | a button that sets the download tick box, where it is shown and differs |
+| `replace_volumes=true|false` | a button, under Volumes only |
+| `ports` | a button that adds a row to the port editor and puts the cursor in it |
+| `name` | a button that puts the cursor in Name (WSL) |
+| `default_user=…`, `start=…`, `safety_copy=…` (WSL) | a button that sets the tick box, where it is shown and differs |
+| `safety_copy=true|false` (containers) | a button that sets `Copy each volume to a file before it is deleted`, where volumes are deleted (Replace, or Volumes only written over) and it differs |
+| anything else | the words, and no button |
+
+A choice that would change nothing is words too: a button that does nothing
+is not drawn.
+
+**Consent.** `Answer::replaces()` is the list; when it is not empty the
+danger card lists each `text` and nothing else, plus the WSL plan's
+`safety_copy` path in a sentence. `Answer::confirm_word()` is what must be
+typed: the WSL plan's `name`; for containers the name of the one `-`
+container item, else of the one `-` item, else the word `replace`.
+`App::restore_blocked_for` keeps the button shut until `typed` equals it.
+`restore_tick` clears `typed` whenever the keys of the plan on screen are
+not the keys it was typed under — which includes the moment a choice
+changes, because then no plan is on screen. `engine_restore_start` takes
+the keys from the answer that is on screen for the current subject, in the
+same call that builds the request, and from nowhere else; there is no
+stored copy of an older plan's keys to send by mistake. `replaces` is sent
+as `None` when the plan removes nothing.
+
+**The second tier.** `containers.restore` and `wsl.restore` are sent like
+any request. If the daemon answers `NeedsConfirmation`, the window's
+existing passphrase prompt opens (`confirm_then`), exactly as for removing
+a destination; the page shows `Waiting for the passphrase`. After
+`vault.unlock` the same request is sent again under
+`Intent::StartRestore`, so its `Started` reply reaches the page. Closing
+the prompt forgets the request.
+
+**The run.** `Reply::Started` makes a `Run` with the `run_id`. From then
+on `restore_tick` copies every event with that `run_id` from
+`Data::events` into it (once each, by id), and `restore_progress` keeps the
+latest `StreamItem::Progress` for it. The window subscribes to every topic
+when it starts, so nothing is missed between the reply and the first
+event. `restore.phase`'s `fields.phase` picks the step's words;
+`restore.finished` or `restore.failed` ends it. `containers.restored`'s
+`fields.result` (`Restored`) or `fields.extracted` (`ExtractedReply`),
+`wsl.restored`'s `fields.result` (`WslRestored`), and `restore.failed`'s
+`fields.cancelled` and `fields.left` (`Left`) are read with serde and drawn;
+a result the window cannot read leaves the daemon's sentence and the
+warnings it sent as events. `Stop` sends `job.stop { run_id }` once; if the
+daemon does not take it, it can be pressed again. After a failure `Run it
+again…` is the first button only when `left.removed` is not empty.
+
+**What the window does without.** Nothing was added to the daemon for it,
+so:
+
+- **The port editor starts empty.** A `port` check says which port is taken
+  in a sentence; the plan carries no list of the ports a container
+  publishes, so the row a `ports` choice opens has to be filled in by hand.
+- **`Which containers` is offered only when the snapshot's tag names them
+  all.** The tag `superbackup-containers` is cut short with ` (+N)` for a
+  long list, and a plan does not list the backup's containers apart from
+  the `items` of the chosen ones. With a shortened tag the picker is not
+  drawn and all containers are restored.
+- **The engine picker lists the engines the window's own engine list
+  knows**, by endpoint; the plan's `restoring_to` says what the daemon made
+  of it.
+- **No entry point on a container's or a distribution's page.** Nothing
+  says which snapshots hold a given container without reading the
+  destinations; the Snapshots rows are where that has been read.
+- **Sizes in the daemon's sentences and sizes the window formats differ in
+  form** (`1.1 GB` from the daemon's `human`, the window's own form for
+  `bytes` fields). Both are drawn as they are.
+- **A containers `safety_copy`** has no control: the option does not exist
+  in `ContainerRestoreOptions` as of this section. A `safety_copy=…` choice
+  on a containers check is drawn as words until it does.
+- Everything in 8.13's table "What S9 and S12 draw that nothing backs" is
+  not drawn.
+
+**Tested** against the `Scripted` stand-in only (`gui_app.rs`, `mod
+containers_and_wsl`, and the unit tests in `engine_restore.rs`), on Windows:
+no Docker engine, no `wsl.exe`. Each of these was seen to fail with the
+code broken that way: the request carries exactly the on-screen plan's
+keys; an unconfirmed or refused restore is not sent; what was typed does
+not outlive its list; a change is asked about after the pause and an
+untouched page asks nothing and keeps the window asleep; a page not in
+front, or with no service, asks nothing; `job.stop` carries the run's id;
+another run's events are not this run's; a failure shows `left`; the
+request sent again after the passphrase still opens the run.
+
 ### 8.15 Restore safety, as built
 
 Four things 8.13 and 8.12 left open, closed below the window: core, daemon,
-IPC and the command line. **The window shows none of it yet.** As with all of 8.13,
+IPC and the command line. **The window shows the copy and the warnings, and
+nothing else of it** (added where the two were merged: the tick box and its
+way out, the folder on the red card, the files on the result and on what a
+failed restore left; the privilege lines arrive as ordinary checks). As with all of 8.13,
 everything here was run against the pretend engine and the stand-in for
 kopia, and against no real engine (section 10, item 28).
 

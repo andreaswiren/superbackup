@@ -39,7 +39,7 @@
 //! * **`Only chosen Linux folders`** for a distribution: only the whole
 //!   export exists.
 //!
-//! Nothing here promises a restore. Each snapshot carries a `RESTORE.txt`
+//! Nothing here restores. Each snapshot carries a `RESTORE.txt`
 //! with the commands that put it back by hand, and that is what is said.
 
 use std::collections::BTreeSet;
@@ -380,7 +380,7 @@ impl Snapshots {
 
 /// The value of one of a snapshot's tags. Kopia writes a tag's key with
 /// `tag:` before it, and the daemon passes on what kopia wrote.
-fn tag<'a>(snapshot: &'a SnapshotInfo, key: &str) -> Option<&'a str> {
+pub(super) fn tag<'a>(snapshot: &'a SnapshotInfo, key: &str) -> Option<&'a str> {
     snapshot.tags.iter().find_map(|tag| {
         let (k, v) = tag.split_once('=')?;
         (k.strip_prefix("tag:").unwrap_or(k) == key).then_some(v)
@@ -1033,7 +1033,7 @@ fn refused(ui: &mut Ui, refusal: &str) {
     });
 }
 
-fn plan_line(ui: &mut Ui, icon: Icon, colour: egui::Color32, text: &str, ty: Type) {
+pub(super) fn plan_line(ui: &mut Ui, icon: Icon, colour: egui::Color32, text: &str, ty: Type) {
     let t = theme::tokens(ui.ctx());
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
@@ -1396,11 +1396,12 @@ const SNAP_WHEN_W: f32 = 150.0;
 const SNAP_JOB_W: f32 = 180.0;
 const SNAP_AT_W: f32 = 150.0;
 const SNAP_SIZE_W: f32 = 84.0;
+/// The column that holds a row's `Restore…`.
+const SNAP_ACT_W: f32 = 96.0;
 
 impl App {
     /// `Containers › Snapshots` and `WSL › Snapshots`: what these jobs have
-    /// made, newest first. A list and nothing else: there is no restore in
-    /// the window, and each snapshot carries its own `RESTORE.txt`.
+    /// made, newest first, each with the way into restoring it.
     pub(crate) fn show_backup_snapshots(&mut self, ui: &mut Ui, wsl: bool) {
         use super::engines::{notice, Notice};
         let t = theme::tokens(ui.ctx());
@@ -1448,6 +1449,7 @@ impl App {
         let reading = self.screens.backup.snapshots.reading();
         let count = self.screens.backup.snapshots.rows.len();
         let mut again = false;
+        let mut restore = None;
         ui.horizontal(|ui| {
             ui.set_min_height(crate::gui::list::TOOLBAR);
             if reading {
@@ -1493,8 +1495,8 @@ impl App {
                 // Measured before the frame takes its share: a column that
                 // is given "the rest" inside a scroll area is given more
                 // than there is, and the card runs off the window.
-                let fixed = SNAP_WHEN_W + SNAP_JOB_W + SNAP_AT_W + SNAP_SIZE_W;
-                let gaps = ui.spacing().item_spacing.x * 4.0;
+                let fixed = SNAP_WHEN_W + SNAP_JOB_W + SNAP_AT_W + SNAP_SIZE_W + SNAP_ACT_W;
+                let gaps = ui.spacing().item_spacing.x * 5.0;
                 let holds_w =
                     (ui.available_width() - widgets::TABLE_GUTTER - fixed - gaps).max(120.0);
                 widgets::table_frame(ui, |ui| {
@@ -1507,6 +1509,7 @@ impl App {
                         .column(egui_extras::Column::exact(SNAP_AT_W))
                         .column(egui_extras::Column::exact(SNAP_SIZE_W))
                         .column(egui_extras::Column::exact(holds_w))
+                        .column(egui_extras::Column::exact(SNAP_ACT_W))
                         .header(theme::size::TABLE_HEADER_H, |mut header| {
                             for label in [
                                 say::SNAP_WHEN,
@@ -1519,9 +1522,16 @@ impl App {
                                     widgets::table_header(ui, label, None);
                                 });
                             }
+                            // The action column has no name: its button says
+                            // what it does. The rule under the header still
+                            // runs the table's width.
+                            header.col(|ui| {
+                                widgets::table_header(ui, "", None);
+                            });
                         })
                         .body(|body| {
                             let rows = &self.screens.backup.snapshots.rows;
+                            let restore = &mut restore;
                             body.rows(theme::size::TABLE_ROW_H, rows.len(), |mut row| {
                                 let Some(snapshot) = rows.get(row.index()) else { return };
                                 row.col(|ui| {
@@ -1589,6 +1599,15 @@ impl App {
                                         false,
                                     );
                                 });
+                                row.col(|ui| {
+                                    if Button::secondary(words::restore::RESTORE)
+                                        .compact()
+                                        .show(ui)
+                                        .clicked()
+                                    {
+                                        *restore = Some(snapshot.clone());
+                                    }
+                                });
                             });
                         });
                 });
@@ -1598,6 +1617,9 @@ impl App {
         }
         if again {
             self.read_backup_snapshots(wsl);
+        }
+        if let Some(snapshot) = restore {
+            self.open_engine_restore(&snapshot);
         }
     }
 }

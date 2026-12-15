@@ -373,6 +373,9 @@ impl App {
                     ..
                 } = &**item
                 {
+                    // And so does a restore of containers or of a
+                    // distribution, whose page shows the bytes.
+                    self.restore_progress(*run_id, progress);
                     if let Some(Modal::RestoreOptions(state)) = &mut self.modal {
                         if state.run_id == Some(*run_id) {
                             state.progress = Some((**progress).clone());
@@ -470,6 +473,9 @@ impl App {
             return;
         }
         if self.backup_reply(&intent, reply) {
+            return;
+        }
+        if self.restore_reply(&intent, reply) {
             return;
         }
         match (&intent, reply) {
@@ -1045,6 +1051,10 @@ impl App {
         // A plan that could not be worked out is said where the plan would
         // have been, and a job that could not be made is said on its sheet.
         if self.backup_failed(&intent, &payload) {
+            return;
+        }
+        // And so is a restore plan, and a restore that was not started.
+        if self.restore_failed(&intent, &payload) {
             return;
         }
         match payload.code {
@@ -1647,8 +1657,21 @@ impl App {
     /// Re-issue the change that was refused for want of a confirmation.
     fn perform_blocked(&mut self) {
         if let Some(request) = self.blocked.take() {
-            self.ask(Intent::Fire, *request);
+            // A restore of containers or of a distribution is followed on
+            // its page by the run id it is answered with, and a refusal is
+            // said there: its answer has to come back as its own.
+            let restore =
+                matches!(*request, Request::ContainersRestore { .. } | Request::WslRestore { .. });
+            if restore {
+                self.restore_resent();
+            }
+            self.ask(if restore { Intent::StartRestore } else { Intent::Fire }, *request);
         }
+    }
+
+    /// The change that is waiting on a confirmation, if one is.
+    pub(crate) fn blocked_request(&self) -> Option<&Request> {
+        self.blocked.as_deref()
     }
 
     /// Perform whatever the user was blocked from doing.
@@ -1800,6 +1823,7 @@ impl App {
         // After the shortcuts, which may have changed the screen: what is
         // asked of the engines depends on which screen is in front.
         self.engines_tick();
+        self.restore_tick();
         // And the plans that are owed: for the sheet that is open, and for
         // the job editor's Sources when the job is a containers or WSL one.
         self.backup_tick();
@@ -2205,6 +2229,8 @@ impl App {
                 None => screens::engines::short_id(id).to_string(),
             },
             Route::Distribution(name) => name.clone(),
+            Route::ContainerRestore => self.engine_restore_title(false),
+            Route::WslRestore => self.engine_restore_title(true),
             other => other.section().title().to_string(),
         }
     }
@@ -2530,6 +2556,8 @@ impl App {
             Route::Container(id) => self.show_container(ui, &id),
             Route::Wsl(page) => self.show_wsl(ui, page),
             Route::Distribution(name) => self.show_distribution(ui, &name),
+            Route::ContainerRestore => self.show_engine_restore(ui, false),
+            Route::WslRestore => self.show_engine_restore(ui, true),
         }
     }
 
@@ -2731,7 +2759,9 @@ impl App {
         // before it is asked about, or the question is out. An open sheet
         // that has its answer wants nothing.
         let engines = self.engines.wake_in(std::time::Instant::now());
-        if let Some(wake) = [engines, self.backup_wake()].into_iter().flatten().min() {
+        if let Some(wake) =
+            [engines, self.backup_wake(), self.restore_wake()].into_iter().flatten().min()
+        {
             return Some(wake.max(Duration::from_millis(20)));
         }
         // A locked, idle window still wants its auto-lock countdown to tick,

@@ -14,6 +14,7 @@ pub mod credentials;
 pub mod dashboard;
 pub mod destination_editor;
 pub mod destinations;
+pub mod engine_restore;
 pub mod engines;
 pub mod git;
 pub mod google_setup;
@@ -59,6 +60,7 @@ pub struct Screens {
     pub containers: containers::State,
     pub wsl: wsl::State,
     pub backup: backup::State,
+    pub engine_restore: engine_restore::State,
 }
 
 /// The number keys that pick an option on a chooser page with `Alt`
@@ -91,5 +93,6 @@ impl Screens {
             || self.git.busy()
             || self.credentials.busy()
             || self.google_setup.waiting()
+            || self.engine_restore.busy()
     }
 }

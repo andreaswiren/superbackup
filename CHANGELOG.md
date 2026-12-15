@@ -18,6 +18,54 @@ Nothing yet.
 
 ### Added
 
+- **A containers or WSL backup can be put back from the window.**
+  `Restore…` at the end of each row of Containers › Snapshots and WSL ›
+  Snapshots opens a page for that snapshot: the job's snapshots on the left,
+  the ways of restoring in the middle, and on the right what the background
+  service says this restore would do.
+
+  **The plan is the service's, and it comes first.** Containers can be
+  restored as new containers beside what is there, in place of what is
+  there, as volumes only, as images only, or written out as files to a
+  folder; a distribution as a new one, in place of one, or saved as its
+  export file. For each, the page shows the same plan the command line
+  prints — what will be created and removed, the steps, what was checked,
+  what is in the way — in the service's own words. The window works none of
+  it out. Under a check are the ways past it, and where the page has the
+  control one of them names, it is a button that sets it: `Publish it on
+  another port` opens the port row, `Replace what is there instead` changes
+  the choice. The plan is asked for when the page opens and again shortly
+  after a choice changes; a page left open asks nothing.
+
+  **What a restore removes has to be typed.** A plan that removes anything
+  lists exactly those things under a red heading, as the service named
+  them, and the button stays shut until the name it asks for — the
+  distribution, the container, or the word `replace` — is typed. Change a
+  choice and it has to be typed again, under the new list. The request
+  names each listed thing and no other, and the service still refuses one
+  that would remove something it does not name. A plan the service refuses
+  shows its reason and cannot be started. When a distribution is replaced
+  the page says where what is there now is exported first, that the file is
+  not encrypted, and that superbackup never deletes it. The service may ask
+  for the passphrase before it starts a restore, as it does before a
+  destination is removed.
+
+  **While it runs** the page shows the step in plain words, the bytes
+  copied so far, each line the service writes, and `Stop`. It goes on if
+  you leave the page, and a notice says when it has ended. Afterwards: what was made,
+  removed and started, what was created but not started and why, warnings
+  and notes — or, when it did not finish, what is still there, what was
+  removed and not put back, and whether what it had made was taken away
+  again.
+
+  Left out, because the background service has nothing behind them:
+  restoring a Compose project under another project name, the engine's free
+  space, a check that a registry can be reached, how long a restore will
+  take, single files out of a distribution's export, making the restored
+  distribution the default, and a check of the disk folder's file system.
+  `Restore…` is on the Snapshots rows only, not yet on a container's or a
+  distribution's own page.
+
 - **A volume is copied before `--replace` deletes it.** Every container
   being replaced is stopped, then each volume that will be deleted is copied
   as it is to a file — `volumes-replaced\NAME-before-restore-TIME.tar` in
@@ -31,7 +79,11 @@ Nothing yet.
   is yours to delete once you are sure of the restore. `--no-safety-copy`
   skips it; the plan then says that the backup is the only copy of what was
   there. A request from a program that does not mention the option gets the
-  copy.
+  copy. In the window it is a tick box under `Replace what is there`, and
+  under `Volumes only` when the volumes are written over — ticked to begin
+  with. The red card says which folder the copies go to before you type the
+  name, and the result lists each file, also when the restore did not
+  finish.
 
 - **The plan says what a container would be allowed.** A container is
   recreated from the description the backup holds of it, and a description
@@ -69,6 +121,11 @@ Nothing yet.
 
 ### Fixed
 
+- **A restore plan said `created, not started` of a container it was about
+  to start.** The row for a container the restore goes on to start now reads
+  `created, then started`; one that is left stopped, by your choice or
+  because its port is taken, still reads `created, not started`.
+
 - **A request the background service could not read was never answered to
   whoever sent it.** The answer went back under no request's number, so the
   program that asked waited a minute and then said only that the service had
@@ -83,7 +140,7 @@ Nothing yet.
 
 - **Nothing in this version has been run against a real Docker engine or a
   real `wsl.exe`.** The copy of a volume kept before `--replace` deletes it,
-  the reading of what a container would be allowed, and the refusals that go with them were made and
+  the reading of what a container would be allowed, and the window's restore pages were made and
   tested against stand-ins for an engine, for WSL and for the background
   service. The first restore against your own engine is yours: ask for the
   plan first, and restore beside what is there before you replace anything.

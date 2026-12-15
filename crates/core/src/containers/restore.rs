@@ -1130,6 +1130,13 @@ pub fn outline(
     }
     reply.steps.extend(steps);
     reply.starts = starts;
+    // A container this restore goes on to start is not "not started": the
+    // row said so beside a line that said it would be.
+    for row in &mut reply.items {
+        if row.sign == "+" && row.kind == "container" && reply.starts.contains(&row.name) {
+            row.detail = "created, then started".into();
+        }
+    }
     reply.engine_bytes = engine_bytes;
 
     // --- conflicts -----------------------------------------------------------------

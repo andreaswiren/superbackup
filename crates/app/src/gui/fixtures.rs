@@ -1466,6 +1466,862 @@ pub fn container_snapshots() -> Vec<superbackup_core::ipc::protocol::SnapshotInf
     out
 }
 
+/// What the distribution's job has in its repository: the last three weeks.
+pub fn wsl_snapshots() -> Vec<superbackup_core::ipc::protocol::SnapshotInfo> {
+    const GB: u64 = 1024 * 1024 * 1024;
+    (0_i64..3)
+        .map(|week| superbackup_core::ipc::protocol::SnapshotInfo {
+            id: format!("k7d41e{week}"),
+            destination_id: DEST_LOCAL,
+            job_id: Some(JOB_WSL),
+            created_at: Utc::now() - Duration::hours(31 + week * 168),
+            source_path: "wsl".into(),
+            file_count: Some(3),
+            total_bytes: Some(62 * GB / 10 - week as u64 * 180 * 1024 * 1024),
+            incomplete: false,
+            tags: vec![
+                format!("tag:superbackup-job={JOB_WSL}"),
+                "tag:superbackup-kind=wsl".into(),
+                "tag:superbackup-distros=proxyman-dev".into(),
+            ],
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Restoring a containers or WSL backup: what the daemon says, in the shape
+// it says it (`core/src/containers/restore.rs`, `wsl_restore.rs`).
+// ---------------------------------------------------------------------------
+
+/// A restore that is running, finished or failed, in the fixtures.
+pub const RUN_RESTORE: Uuid = Uuid::from_u128(0x44440000_0000_4000_8000_000000000006);
+
+fn restore_staging(name: &str) -> String {
+    path(
+        &format!(r"C:\Users\Andreas\AppData\Roaming\superbackup\data\staging\{name}"),
+        &format!("/home/andreas/.local/share/superbackup/staging/{name}"),
+    )
+    .to_string_lossy()
+    .into_owned()
+}
+
+fn restore_engine() -> superbackup_core::containers::restore::EngineNote {
+    superbackup_core::containers::restore::EngineNote {
+        label: "desktop-linux".into(),
+        endpoint: ENGINE.into(),
+        context: Some("desktop-linux".into()),
+        os: "linux".into(),
+        arch: "amd64".into(),
+        version: "28.3.2".into(),
+    }
+}
+
+fn plan_item(
+    sign: &str,
+    kind: &str,
+    name: &str,
+    from: Option<&str>,
+    detail: &str,
+    bytes: Option<u64>,
+) -> superbackup_core::containers::restore::PlanItem {
+    superbackup_core::containers::restore::PlanItem {
+        sign: sign.into(),
+        kind: kind.into(),
+        name: name.into(),
+        from: from.map(str::to_string),
+        detail: detail.into(),
+        bytes,
+    }
+}
+
+fn plan_step(
+    kind: &str,
+    target: &str,
+    text: &str,
+) -> superbackup_core::containers::restore::RestoreStepRow {
+    superbackup_core::containers::restore::RestoreStepRow {
+        kind: kind.into(),
+        target: target.into(),
+        text: text.into(),
+    }
+}
+
+fn plan_check(
+    code: &str,
+    level: &str,
+    target: &str,
+    text: &str,
+    choices: &[(&str, &str)],
+) -> superbackup_core::containers::restore::PlanCheck {
+    superbackup_core::containers::restore::PlanCheck {
+        code: code.into(),
+        level: level.into(),
+        target: target.into(),
+        text: text.into(),
+        choices: choices
+            .iter()
+            .map(|(option, text)| superbackup_core::containers::restore::PlanChoice {
+                option: (*option).into(),
+                text: (*text).into(),
+            })
+            .collect(),
+    }
+}
+
+/// A volume the plan creates and fills: its two steps.
+fn volume_steps(name: &str) -> [superbackup_core::containers::restore::RestoreStepRow; 2] {
+    [
+        plan_step("create_volume", name, &format!("Create the volume {name}")),
+        plan_step("fill_volume", name, &format!("Unpack the backup's files into {name}")),
+    ]
+}
+
+fn restore_plan_base(
+    choice: superbackup_core::containers::restore::RestoreChoice,
+) -> superbackup_core::ipc::protocol::ContainerRestorePlanReply {
+    const MB: u64 = 1024 * 1024;
+    let snapshot = container_snapshots().remove(0);
+    superbackup_core::ipc::protocol::ContainerRestorePlanReply {
+        choice,
+        snapshot: snapshot.id,
+        taken_at: snapshot.created_at.to_rfc3339(),
+        summary: "2 containers, 3 volumes and 2 images of the project proxyman".into(),
+        backed_up_on: restore_engine(),
+        restoring_to: Some(restore_engine()),
+        same_engine: true,
+        staging_bytes: 1127 * MB,
+        staging_free_bytes: Some(412 * 1024 * MB),
+        staging_dir: restore_staging("restore-containers-5"),
+        ..Default::default()
+    }
+}
+
+/// `As new containers`, for two of the project's four containers, with the
+/// originals still on the engine: every name gets its ending, and one
+/// container's port is taken by the one it was copied from.
+pub fn restore_plan_as_new() -> superbackup_core::ipc::protocol::ContainerRestorePlanReply {
+    use superbackup_core::containers::restore::RestoreChoice;
+    const MB: u64 = 1024 * 1024;
+    let mut plan = restore_plan_base(RestoreChoice::AsNew);
+    let dir = plan.staging_dir.clone();
+    let filled = "created, and filled from this backup";
+    plan.items = vec![
+        plan_item(
+            "+",
+            "volume",
+            "proxyman_data-restored",
+            Some("proxyman_data"),
+            filled,
+            Some(1126 * MB),
+        ),
+        plan_item(
+            "+",
+            "volume",
+            "proxyman_certs-restored",
+            Some("proxyman_certs"),
+            filled,
+            Some(84 * 1024),
+        ),
+        plan_item(
+            "+",
+            "volume",
+            "proxyman_haproxy-run-restored",
+            Some("proxyman_haproxy-run"),
+            filled,
+            Some(212 * 1024),
+        ),
+        plan_item(
+            "+",
+            "container",
+            "proxyman-dev-1-restored",
+            Some("proxyman-dev-1"),
+            "created, then started",
+            None,
+        ),
+        plan_item(
+            "+",
+            "container",
+            "proxyman-haproxy-1-restored",
+            Some("proxyman-haproxy-1"),
+            "created, not started",
+            None,
+        ),
+        plan_item("=", "image", "proxyman-dev:latest", None, "already on the engine", None),
+        plan_item("=", "image", "haproxy:3.0", None, "already on the engine", None),
+        plan_item(
+            "=",
+            "network",
+            "proxyman_default",
+            None,
+            "already on the engine, and used as it is",
+            None,
+        ),
+    ];
+    plan.steps = vec![plan_step("stage", "", &format!("Fetch 1.1 GB of the backup into {dir}"))];
+    for volume in
+        ["proxyman_data-restored", "proxyman_certs-restored", "proxyman_haproxy-run-restored"]
+    {
+        plan.steps.extend(volume_steps(volume));
+    }
+    for container in ["proxyman-dev-1-restored", "proxyman-haproxy-1-restored"] {
+        plan.steps.push(plan_step(
+            "create_container",
+            container,
+            &format!("Create the container {container}"),
+        ));
+    }
+    plan.steps.push(plan_step("start", "proxyman-dev-1-restored", "Start proxyman-dev-1-restored"));
+    let replace = [("choice=replace", "Replace what is there instead")];
+    plan.checks = vec![
+        plan_check("engine", "ok", ENGINE, "desktop-linux is running.", &[]),
+        plan_check(
+            "name",
+            "info",
+            "proxyman-dev-1-restored",
+            "A container named proxyman-dev-1 already exists, so this one is restored as \
+             proxyman-dev-1-restored.",
+            &replace,
+        ),
+        plan_check(
+            "name",
+            "info",
+            "proxyman-haproxy-1-restored",
+            "A container named proxyman-haproxy-1 already exists, so this one is restored as \
+             proxyman-haproxy-1-restored.",
+            &replace,
+        ),
+        plan_check(
+            "volume",
+            "info",
+            "proxyman_data-restored",
+            "A volume named proxyman_data already exists, so this one is restored as \
+             proxyman_data-restored.",
+            &replace,
+        ),
+        plan_check(
+            "port",
+            "warning",
+            "proxyman-haproxy-1-restored",
+            "Port 8443 is already used by proxyman-haproxy-1, so proxyman-haproxy-1-restored is \
+             created but not started.",
+            &[
+                ("ports", "Publish it on another port"),
+                ("start=false", "Create it and leave it stopped"),
+            ],
+        ),
+        plan_check(
+            "folder",
+            "info",
+            "proxyman-dev-1",
+            &format!(
+                "proxyman-dev-1 mounts the folder {}, which is not in this backup. It exists on \
+                 this computer.",
+                path(r"C:\Users\Andreas\workspace\proxyman", "/home/andreas/workspace/proxyman")
+                    .display()
+            ),
+            &[],
+        ),
+        plan_check(
+            "space",
+            "ok",
+            &dir,
+            &format!("1.1 GB is needed in {dir} to fetch the backup; 412.0 GB is free."),
+            &[],
+        ),
+        plan_check(
+            "space",
+            "info",
+            ENGINE,
+            "About 1.1 GB is written onto the engine. An engine does not say how much room it \
+             has, so that is not checked.",
+            &[],
+        ),
+    ];
+    plan.starts = vec!["proxyman-dev-1-restored".into()];
+    plan.left_stopped = vec!["proxyman-haproxy-1-restored".into()];
+    plan.engine_bytes = 1127 * MB;
+    plan
+}
+
+/// `Replace what is there`, for the one container that holds the data: what
+/// is there is listed to be removed, and has to be agreed to.
+/// Where the fixture's copy of a volume goes before a replace deletes it.
+pub fn volume_safety_copy(volume: &str) -> String {
+    let file = format!("{volume}-before-restore-20261215-045212.tar");
+    path(
+        &format!(r"C:\Users\Andreas\AppData\Roaming\superbackup\data\volumes-replaced\{file}"),
+        &format!("/home/andreas/.local/share/superbackup/volumes-replaced/{file}"),
+    )
+    .to_string_lossy()
+    .into_owned()
+}
+
+pub fn restore_plan_replace() -> superbackup_core::ipc::protocol::ContainerRestorePlanReply {
+    use superbackup_core::containers::restore::{KeptCopy, ReplaceRow, RestoreChoice};
+    const MB: u64 = 1024 * 1024;
+    let mut plan = restore_plan_base(RestoreChoice::Replace);
+    let dir = plan.staging_dir.clone();
+    let filled = "created, and filled from this backup";
+    let copied = "copied to a file on this computer, then deleted";
+    let (data_copy, certs_copy) =
+        (volume_safety_copy("proxyman_data"), volume_safety_copy("proxyman_certs"));
+    let copies_dir = std::path::Path::new(&data_copy)
+        .parent()
+        .map(|dir| dir.display().to_string())
+        .unwrap_or_default();
+    plan.summary = "1 container, 2 volumes and 1 image of the project proxyman".into();
+    plan.items = vec![
+        plan_item("-", "container", "proxyman-dev-1", None, "stopped and removed", None),
+        plan_item("-", "volume", "proxyman_data", None, copied, None),
+        plan_item("-", "volume", "proxyman_certs", None, copied, None),
+        plan_item("+", "volume", "proxyman_data", Some("proxyman_data"), filled, Some(1126 * MB)),
+        plan_item("+", "volume", "proxyman_certs", Some("proxyman_certs"), filled, Some(84 * 1024)),
+        plan_item(
+            "+",
+            "container",
+            "proxyman-dev-1",
+            Some("proxyman-dev-1"),
+            "created, then started",
+            None,
+        ),
+        plan_item("=", "image", "proxyman-dev:latest", None, "already on the engine", None),
+        plan_item(
+            "=",
+            "network",
+            "proxyman_default",
+            None,
+            "already on the engine, and used as it is",
+            None,
+        ),
+    ];
+    plan.steps = vec![
+        plan_step("stage", "", &format!("Fetch 1.1 GB of the backup into {dir}")),
+        plan_step("stop", "proxyman-dev-1", "Stop proxyman-dev-1, which is being replaced"),
+        plan_step(
+            "safety_copy",
+            "proxyman_data",
+            &format!("Copy the volume proxyman_data as it is now to {data_copy}, unencrypted"),
+        ),
+        plan_step(
+            "safety_copy",
+            "proxyman_certs",
+            &format!("Copy the volume proxyman_certs as it is now to {certs_copy}, unencrypted"),
+        ),
+        plan_step(
+            "remove_container",
+            "proxyman-dev-1",
+            "Remove the existing container proxyman-dev-1",
+        ),
+        plan_step("remove_volume", "proxyman_data", "Delete the existing volume proxyman_data"),
+        plan_step("remove_volume", "proxyman_certs", "Delete the existing volume proxyman_certs"),
+    ];
+    plan.steps.extend(volume_steps("proxyman_data"));
+    plan.steps.extend(volume_steps("proxyman_certs"));
+    plan.steps.push(plan_step(
+        "create_container",
+        "proxyman-dev-1",
+        "Create the container proxyman-dev-1",
+    ));
+    plan.steps.push(plan_step("start", "proxyman-dev-1", "Start proxyman-dev-1"));
+    let as_new = [("choice=as_new", "Restore beside what is there instead")];
+    plan.checks = vec![
+        plan_check("engine", "ok", ENGINE, "desktop-linux is running.", &[]),
+        plan_check(
+            "name",
+            "destructive",
+            "proxyman-dev-1",
+            "The existing container proxyman-dev-1 will be stopped and removed.",
+            &as_new,
+        ),
+        plan_check(
+            "volume",
+            "destructive",
+            "proxyman_data",
+            "The existing volume proxyman_data and everything in it will be deleted and replaced.",
+            &as_new,
+        ),
+        plan_check(
+            "volume",
+            "destructive",
+            "proxyman_certs",
+            "The existing volume proxyman_certs and everything in it will be deleted and \
+             replaced.",
+            &as_new,
+        ),
+        plan_check(
+            "privilege",
+            "warning",
+            "proxyman-dev-1",
+            &format!(
+                "proxyman-dev-1 mounts the folder {} of the computer the engine runs on: \
+                 whatever runs in it can read and change everything in that folder.",
+                path(r"C:\Users\Andreas\workspace\proxyman", "/home/andreas/workspace/proxyman")
+                    .display()
+            ),
+            &[],
+        ),
+        plan_check(
+            "space",
+            "ok",
+            &dir,
+            &format!("1.1 GB is needed in {dir} to fetch the backup; 412.0 GB is free."),
+            &[],
+        ),
+        plan_check(
+            "space",
+            "ok",
+            &copies_dir,
+            &format!(
+                "Keeping a copy of the volumes before deleting needs about 1.1 GB in \
+                 {copies_dir}; 412.0 GB is free."
+            ),
+            &[],
+        ),
+    ];
+    plan.replaces = vec![
+        ReplaceRow {
+            key: "container:proxyman-dev-1".into(),
+            text: "The container proxyman-dev-1 is stopped and removed.".into(),
+        },
+        ReplaceRow {
+            key: "volume:proxyman_data".into(),
+            text: "The volume proxyman_data and everything in it is deleted.".into(),
+        },
+        ReplaceRow {
+            key: "volume:proxyman_certs".into(),
+            text: "The volume proxyman_certs and everything in it is deleted.".into(),
+        },
+    ];
+    plan.safety_copies = vec![
+        KeptCopy { volume: "proxyman_data".into(), file: data_copy, bytes: Some(1126 * MB) },
+        KeptCopy { volume: "proxyman_certs".into(), file: certs_copy, bytes: Some(84 * 1024) },
+    ];
+    plan.safety_free_bytes = Some(412 * 1024 * MB);
+    plan.notes.push(format!(
+        "Before a volume is deleted it is copied, as it is now, to a file in {copies_dir}. That \
+         file is not encrypted, and superbackup never deletes it: delete it yourself once you \
+         are sure of the restore."
+    ));
+    plan.starts = vec!["proxyman-dev-1".into()];
+    plan.engine_bytes = 1127 * MB;
+    plan
+}
+
+/// The folder the extract fixture writes to.
+pub fn restore_folder() -> String {
+    path(r"C:\Users\Andreas\Restores\proxyman", "/home/andreas/restores/proxyman")
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// `Extract files to a folder`: ordinary files, and no engine.
+pub fn restore_plan_extract() -> superbackup_core::ipc::protocol::ContainerRestorePlanReply {
+    use superbackup_core::containers::restore::RestoreChoice;
+    const MB: u64 = 1024 * 1024;
+    let mut plan = restore_plan_base(RestoreChoice::Extract);
+    let dir = plan.staging_dir.clone();
+    let folder = restore_folder();
+    plan.restoring_to = None;
+    plan.items = vec![
+        plan_item(
+            "+",
+            "folder",
+            &folder,
+            None,
+            "ordinary files and folders; nothing on any engine is touched",
+            None,
+        ),
+        plan_item(
+            "+",
+            "volume",
+            "volumes/proxyman_data",
+            Some("proxyman_data"),
+            "the files of the volume proxyman_data",
+            Some(1126 * MB),
+        ),
+        plan_item(
+            "+",
+            "volume",
+            "volumes/proxyman_certs",
+            Some("proxyman_certs"),
+            "the files of the volume proxyman_certs",
+            Some(84 * 1024),
+        ),
+        plan_item("+", "file", "compose/proxyman", None, "compose files, as saved", None),
+        plan_item("+", "file", "manifest.json", None, "as recorded", None),
+        plan_item("+", "file", "RESTORE.txt", None, "as recorded", None),
+    ];
+    plan.steps = vec![
+        plan_step("stage", "", &format!("Fetch 1.1 GB of the backup into {dir}")),
+        plan_step(
+            "write_folder",
+            "volumes/proxyman_data",
+            "Unpack the volume proxyman_data into volumes/proxyman_data",
+        ),
+        plan_step(
+            "write_folder",
+            "volumes/proxyman_certs",
+            "Unpack the volume proxyman_certs into volumes/proxyman_certs",
+        ),
+        plan_step("write_folder", "compose/proxyman", "Write compose/proxyman"),
+        plan_step("write_folder", "manifest.json", "Write manifest.json"),
+        plan_step("write_folder", "RESTORE.txt", "Write RESTORE.txt"),
+    ];
+    plan.checks = vec![
+        plan_check(
+            "folder",
+            "ok",
+            &folder,
+            &format!("{folder} does not exist yet and is made."),
+            &[],
+        ),
+        plan_check(
+            "space",
+            "ok",
+            &dir,
+            &format!("1.1 GB is needed in {dir} to fetch the backup; 412.0 GB is free."),
+            &[],
+        ),
+    ];
+    plan
+}
+
+/// `Volumes only`, over the volumes that exist, while a container that is
+/// not part of the restore still uses one: the daemon will not start it.
+pub fn restore_plan_refused() -> superbackup_core::ipc::protocol::ContainerRestorePlanReply {
+    use superbackup_core::containers::restore::RestoreChoice;
+    const MB: u64 = 1024 * 1024;
+    let mut plan = restore_plan_base(RestoreChoice::VolumesOnly);
+    let dir = plan.staging_dir.clone();
+    let blocked = "The volume proxyman_data is used by proxyman-dev-1, which is not being \
+                   restored. The engine will not replace a volume while a container refers to \
+                   it: remove proxyman-dev-1 first, or restore as new.";
+    plan.summary = "2 volumes of the project proxyman".into();
+    plan.items = vec![plan_item(
+        "+",
+        "volume",
+        "proxyman_data",
+        Some("proxyman_data"),
+        "created, and filled from this backup",
+        Some(1126 * MB),
+    )];
+    plan.checks = vec![
+        plan_check("engine", "ok", ENGINE, "desktop-linux is running.", &[]),
+        plan_check(
+            "volume",
+            "blocked",
+            "proxyman_data",
+            blocked,
+            &[("choice=as_new", "Restore beside what is there instead")],
+        ),
+        plan_check(
+            "space",
+            "ok",
+            &dir,
+            &format!("1.1 GB is needed in {dir} to fetch the backup; 412.0 GB is free."),
+            &[],
+        ),
+    ];
+    plan.refusal = Some(format!("Nothing was changed. {blocked}"));
+    plan
+}
+
+fn wsl_folder(name: &str) -> String {
+    path(
+        &format!(r"C:\Users\Andreas\AppData\Roaming\superbackup\data\wsl\{name}"),
+        &format!("/home/andreas/.local/share/superbackup/wsl/{name}"),
+    )
+    .to_string_lossy()
+    .into_owned()
+}
+
+/// Where the fixture's safety copy of a replaced distribution goes.
+pub fn wsl_safety_copy() -> String {
+    let file = "proxyman-dev-before-restore-20261213-091204.tar";
+    path(
+        &format!(r"C:\Users\Andreas\AppData\Roaming\superbackup\data\wsl-replaced\{file}"),
+        &format!("/home/andreas/.local/share/superbackup/wsl-replaced/{file}"),
+    )
+    .to_string_lossy()
+    .into_owned()
+}
+
+/// What the daemon says restoring the distribution's newest snapshot would
+/// do: beside the one that is installed, or in its place.
+pub fn wsl_restore_plan(replace: bool) -> superbackup_core::ipc::protocol::WslRestorePlanReply {
+    use superbackup_core::containers::restore::ReplaceRow;
+    use superbackup_core::containers::wsl_restore::WslRestoreChoice;
+    const GB: u64 = 1024 * 1024 * 1024;
+    let snapshot = wsl_snapshots().remove(0);
+    let name = if replace { "proxyman-dev" } else { "proxyman-dev-restored" };
+    let location = wsl_folder(name);
+    let dir = restore_staging("restore-wsl-6");
+    let mut plan = superbackup_core::ipc::protocol::WslRestorePlanReply {
+        choice: if replace { WslRestoreChoice::Replace } else { WslRestoreChoice::AsNew },
+        snapshot: snapshot.id,
+        taken_at: snapshot.created_at.to_rfc3339(),
+        distro: "proxyman-dev".into(),
+        name: name.into(),
+        location: location.clone(),
+        wsl_then: Some("2.5.9".into()),
+        wsl_now: Some("2.5.9".into()),
+        archive_bytes: Some(41 * GB / 10),
+        disk_bytes: Some(62 * GB / 10),
+        staging_bytes: Some(41 * GB / 10),
+        staging_free_bytes: Some(412 * GB),
+        staging_dir: dir.clone(),
+        location_bytes: Some(62 * GB / 10),
+        location_free_bytes: Some(412 * GB),
+        opens_as: Some("andreas".into()),
+        ..Default::default()
+    };
+    plan.steps.push(plan_step("stage", "", &format!("Fetch the export file (4.1 GB) into {dir}")));
+    if replace {
+        let safety = wsl_safety_copy();
+        plan.steps.push(plan_step(
+            "safety_copy",
+            name,
+            &format!("Export the existing {name} to {safety}, which stops it"),
+        ));
+        plan.steps.push(plan_step(
+            "unregister",
+            name,
+            &format!("Unregister the existing {name}, which deletes its disk"),
+        ));
+        plan.safety_copy = Some(safety);
+        plan.checks.push(plan_check(
+            "name",
+            "destructive",
+            name,
+            &format!(
+                "The existing distribution {name} is unregistered, which deletes its disk and \
+                 everything in it. There is no undo."
+            ),
+            &[("choice=as_new", "Import it under another name instead")],
+        ));
+        plan.replaces.push(ReplaceRow {
+            key: format!("distro:{name}"),
+            text: format!("The distribution {name} is unregistered and its disk deleted."),
+        });
+        plan.checks.push(plan_check(
+            "original",
+            "ok",
+            name,
+            "No other distribution is touched.",
+            &[],
+        ));
+        plan.checks.push(plan_check(
+            "location",
+            "ok",
+            &location,
+            &format!("Its disk goes where the old one was, {location}."),
+            &[],
+        ));
+    } else {
+        plan.checks.push(plan_check(
+            "name",
+            "ok",
+            name,
+            &format!("No distribution is called {name}."),
+            &[],
+        ));
+        plan.checks.push(plan_check(
+            "original",
+            "ok",
+            "proxyman-dev",
+            "No existing distribution is touched.",
+            &[],
+        ));
+        plan.checks.push(plan_check(
+            "location",
+            "ok",
+            &location,
+            &format!("{location} is new or empty."),
+            &[],
+        ));
+    }
+    plan.steps.push(plan_step(
+        "import",
+        name,
+        &format!("Import it as {name}, with its disk in {location}"),
+    ));
+    plan.steps.push(plan_step("set_user", name, "Make it open as andreas, as before"));
+    plan.steps.push(plan_step("clean_up", "", &format!("Delete the staging copy in {dir}")));
+    plan.checks.push(plan_check(
+        "space",
+        "ok",
+        &dir,
+        &format!("4.1 GB is needed in {dir} to fetch the export file; 412.0 GB is free."),
+        &[],
+    ));
+    plan.checks.push(plan_check(
+        "space",
+        "ok",
+        &location,
+        &format!(
+            "Its disk needs about 6.2 GB in {location}; 412.0 GB is free there. The staging copy \
+             is deleted afterwards."
+        ),
+        &[],
+    ));
+    plan
+}
+
+fn restore_event(event: Event, seconds_ago: i64) -> Event {
+    let mut event = event.with_job(JOB_CONTAINERS).with_run(RUN_RESTORE);
+    event.at = Utc::now() - Duration::seconds(seconds_ago);
+    event
+}
+
+/// What the daemon has said about a containers restore that is part way
+/// through filling its first volume, oldest first.
+pub fn restore_running_events() -> Vec<Event> {
+    let phase = |phase: &str, detail: &str, ago: i64| {
+        restore_event(
+            Event::info("restore.phase", format!("Restoring Proxyman stack: {detail}."))
+                .with_field("phase", phase),
+            ago,
+        )
+    };
+    vec![
+        restore_event(
+            Event::info(
+                "restore.started",
+                "Restoring Proxyman stack (snapshot k01f0c0) onto desktop-linux: as new \
+                 containers.",
+            )
+            .with_field("kind", "containers")
+            .with_field("choice", "as_new"),
+            71,
+        ),
+        phase("stage", "Fetching 1.1 GB of the backup", 70),
+        phase("volumes", "Creating the volume proxyman_data-restored", 22),
+        restore_event(
+            Event::info(
+                "containers.restore_made",
+                "The volume proxyman_data-restored was made by the restore of Proxyman stack.",
+            )
+            .with_field("kind", "volume")
+            .with_field("name", "proxyman_data-restored"),
+            21,
+        ),
+        phase("volumes", "Unpacking into the volume proxyman_data-restored", 20),
+    ]
+}
+
+/// How far the byte count of [`restore_running_events`] has got.
+pub fn restore_progress() -> Progress {
+    const MB: u64 = 1024 * 1024;
+    Progress {
+        bytes_processed: 412 * MB,
+        bytes_total: Some(1126 * MB),
+        current_path: Some("Copying volume proxyman_data-restored".into()),
+        ..Progress::default()
+    }
+}
+
+/// The same restore, finished: one container started, and one left stopped
+/// because its port is taken.
+pub fn restore_done_events() -> Vec<Event> {
+    use superbackup_core::containers::restore::{NotStarted, Restored, ThingRow};
+    let thing = |kind: &str, name: &str, from: &str| ThingRow {
+        kind: kind.into(),
+        name: name.into(),
+        id: None,
+        from: Some(from.into()),
+    };
+    let done = Restored {
+        safety_copies: Vec::new(),
+        made: vec![
+            thing("volume", "proxyman_data-restored", "proxyman_data"),
+            thing("volume", "proxyman_certs-restored", "proxyman_certs"),
+            thing("volume", "proxyman_haproxy-run-restored", "proxyman_haproxy-run"),
+            thing("container", "proxyman-dev-1-restored", "proxyman-dev-1"),
+            thing("container", "proxyman-haproxy-1-restored", "proxyman-haproxy-1"),
+        ],
+        images: Vec::new(),
+        removed: Vec::new(),
+        started: vec!["proxyman-dev-1-restored".into()],
+        not_started: vec![NotStarted {
+            name: "proxyman-haproxy-1-restored".into(),
+            reason: "a port it publishes is in use".into(),
+        }],
+        warnings: Vec::new(),
+        notes: vec!["proxyman-dev-1 had written 38.0 MB outside its volumes. That was never in \
+                     the backup and does not come back."
+            .into()],
+    };
+    let text = "The restore of Proxyman stack onto desktop-linux made 2 containers, 3 volumes: \
+                proxyman_data-restored, proxyman_certs-restored, proxyman_haproxy-run-restored, \
+                proxyman-dev-1-restored, proxyman-haproxy-1-restored.";
+    let mut events = restore_running_events();
+    for event in &mut events {
+        event.at -= Duration::seconds(180);
+    }
+    events.push(restore_event(
+        Event::info("restore.phase", "Restoring Proxyman stack: Creating proxyman-dev-1-restored.")
+            .with_field("phase", "containers"),
+        9,
+    ));
+    events.push(restore_event(
+        Event::info(
+            "containers.started_by_restore",
+            "Container proxyman-dev-1-restored (9a4e11c07b52) was started by the restore of \
+             Proxyman stack.",
+        )
+        .with_field("name", "proxyman-dev-1-restored"),
+        4,
+    ));
+    events.push(restore_event(
+        Event::info("containers.restored", text)
+            .with_field("result", serde_json::to_value(&done).unwrap_or_default()),
+        3,
+    ));
+    events.push(restore_event(Event::info("restore.finished", text), 3));
+    events
+}
+
+/// The same restore, ended by the engine going away while a volume was
+/// being filled: what it made is still there.
+pub fn restore_failed_events() -> Vec<Event> {
+    use superbackup_core::containers::restore::{Left, ThingRow};
+    let left = Left {
+        safety_copies: Vec::new(),
+        made: vec![ThingRow {
+            kind: "volume".into(),
+            name: "proxyman_data-restored".into(),
+            id: None,
+            from: Some("proxyman_data".into()),
+        }],
+        removed: Vec::new(),
+        undone: false,
+    };
+    let left_value = serde_json::to_value(&left).unwrap_or_default();
+    let mut events = restore_running_events();
+    events.push(restore_event(
+        Event::warn(
+            "containers.restore_left",
+            "The restore of Proxyman stack did not finish. It left the volume \
+             proxyman_data-restored on the engine. `superbackup doctor --fix` removes what a \
+             restore left.",
+        )
+        .with_field("left", left_value.clone()),
+        2,
+    ));
+    events.push(restore_event(
+        Event::error(
+            "restore.failed",
+            "The volume proxyman_data-restored could not be filled: the engine stopped \
+             answering. It left the volume proxyman_data-restored on the engine. `superbackup \
+             doctor --fix` removes what a restore left.",
+        )
+        .with_field("cancelled", false)
+        .with_field("left", left_value),
+        2,
+    ));
+    events
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
