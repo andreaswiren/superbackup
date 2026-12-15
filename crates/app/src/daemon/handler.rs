@@ -1413,7 +1413,11 @@ impl Handler for DaemonHandler {
                         .to_string(),
                 );
             }
-            c.fixable = needs_repair;
+            // A throwaway copy reports and never repairs: the entry it would
+            // write is the machine's, and would name a test binary.
+            let throwaway = super::throwaway_copy(&self.runtime.paths);
+            let fix = fix && throwaway.is_none();
+            c.fixable = needs_repair && throwaway.is_none();
             if missing && fix {
                 match platform::autostart::enable(spec) {
                     Ok(()) => {
@@ -4380,6 +4384,7 @@ impl Handler for DaemonHandler {
     }
 
     async fn install_service(&self, _ctx: &RequestContext) -> Result<ServiceReply> {
+        self.machine_settings_are_ours("the background service")?;
         let options = platform::ServiceOptions::current(&self.runtime.paths)?;
         if options.requires_elevation() && !platform::service::is_elevated() {
             return Err(Error::Service(
@@ -4403,6 +4408,7 @@ impl Handler for DaemonHandler {
     }
 
     async fn uninstall_service(&self, _ctx: &RequestContext) -> Result<ServiceReply> {
+        self.machine_settings_are_ours("the background service")?;
         let options = platform::ServiceOptions::current(&self.runtime.paths)?;
         if options.requires_elevation() && !platform::service::is_elevated() {
             return Err(Error::Service(
@@ -4554,6 +4560,7 @@ impl Handler for DaemonHandler {
     /// "be findable in the Start menu" and "run at every login" are different
     /// decisions, and plenty of people want the first without the second.
     async fn set_shortcut(&self, _ctx: &RequestContext, enabled: bool) -> Result<ServiceReply> {
+        self.machine_settings_are_ours("the applications menu")?;
         let spec = platform::autostart::AutostartSpec::current()?;
         let detail = if enabled {
             let path = platform::shortcut::install(&spec)?;
@@ -4578,6 +4585,7 @@ impl Handler for DaemonHandler {
     }
 
     async fn set_autostart(&self, _ctx: &RequestContext, enabled: bool) -> Result<ServiceReply> {
+        self.machine_settings_are_ours("what starts at login")?;
         if enabled {
             platform::autostart::enable(&platform::autostart::AutostartSpec::current()?)?;
         } else {
@@ -4845,6 +4853,18 @@ impl Handler for DaemonHandler {
 // ---------------------------------------------------------------------------
 
 impl DaemonHandler {
+    /// Refuse, from a copy of superbackup that is not an installed one, what
+    /// would change the machine's own settings. See [`super::throwaway_copy`].
+    fn machine_settings_are_ours(&self, what: &str) -> Result<()> {
+        match super::throwaway_copy(&self.runtime.paths) {
+            None => Ok(()),
+            Some(why) => Err(Error::Platform(format!(
+                "This copy of superbackup does not change {what}, because {why}. Nothing was \
+                 changed. Use the installed copy."
+            ))),
+        }
+    }
+
     /// Resolve a client-supplied repository path, or refuse it.
     ///
     /// **This is the security boundary for every git action.** The `elevated`

@@ -511,8 +511,9 @@ async fn every_command_answers_or_refuses_cleanly() {
     );
 
     // -- applications menu ------------------------------------------------
-    // Adding and then removing, so the test leaves the real Start menu (or
-    // launcher) exactly as it found it.
+    // Refused, both ways: the applications menu is the machine's, and this
+    // daemon is a test's. See
+    // `a_test_daemon_leaves_the_machines_own_settings_alone`.
     run!("app.set_shortcut", Request::AppSetShortcut { enabled: true });
     run!("app.set_shortcut", Request::AppSetShortcut { enabled: false });
 
@@ -539,9 +540,11 @@ async fn every_command_answers_or_refuses_cleanly() {
 
     // -- service ----------------------------------------------------------
     run!("service.status", Request::ServiceStatus {});
+    // Refused for the same reason: this used to remove the developer's own
+    // start-at-login entry every time the suite ran.
     run!("service.set_autostart", Request::ServiceSetAutostart { enabled: false });
-    // Installing and removing a system service needs administrator rights and
-    // would change the developer's machine; both must refuse cleanly.
+    // Installing and removing a system service would change the developer's
+    // machine; both must refuse cleanly, elevated or not.
     run!("service.install", Request::ServiceInstall {});
     run!("service.uninstall", Request::ServiceUninstall {});
 
@@ -657,6 +660,59 @@ async fn every_command_answers_or_refuses_cleanly() {
 ///
 /// Every one of these is something a hostile — or merely buggy — client can
 /// send, and none of them may take the daemon down.
+/// A daemon a test starts is a real daemon, and the registry, the
+/// applications menu and the service manager are not scoped by its temporary
+/// configuration folder. It must refuse to change any of them.
+///
+/// It did not: `doctor --fix` from the containers tests re-pointed this
+/// machine's start-at-login entry at a test binary, and the coverage test
+/// above switched start-at-login off for real each time it ran.
+///
+/// Every refusal is asserted by its sentence, which nothing but the guard
+/// writes. This test is deliberately not checked by removing the guard: doing
+/// so performs the writes it exists to prevent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_test_daemon_leaves_the_machines_own_settings_alone() {
+    let mut harness = Harness::start("machine", |_, _| {}).await;
+    let client = harness.client().await;
+    client.unlock(SecretString::from_string(PASSPHRASE.to_string())).await.expect("unlock");
+
+    for (name, request) in [
+        ("service.set_autostart on", Request::ServiceSetAutostart { enabled: true }),
+        ("service.set_autostart off", Request::ServiceSetAutostart { enabled: false }),
+        ("app.set_shortcut on", Request::AppSetShortcut { enabled: true }),
+        ("app.set_shortcut off", Request::AppSetShortcut { enabled: false }),
+        ("service.install", Request::ServiceInstall {}),
+        ("service.uninstall", Request::ServiceUninstall {}),
+    ] {
+        let error = match client.request(request).await {
+            Ok(reply) => panic!("`{name}` was carried out by a test daemon: {reply:?}"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), ErrorCode::Platform, "`{name}`: {error}");
+        let said = error.to_string();
+        assert!(
+            said.contains("This copy of superbackup does not change")
+                && said.contains("Nothing was changed"),
+            "`{name}` was refused by something other than the guard: {said}"
+        );
+    }
+
+    let Reply::Doctor(doctor) = harness.call(&client, Request::Doctor { fix: true }).await else {
+        panic!("expected a doctor reply")
+    };
+    assert!(
+        !doctor.fixed.iter().any(|id| id == "autostart.healthy"),
+        "doctor --fix wrote a start-at-login entry from a test daemon: {:?}",
+        doctor.fixed
+    );
+    if let Some(check) = doctor.checks.iter().find(|c| c.id == "autostart.healthy") {
+        assert!(!check.fixable, "a test daemon offers to repair start-at-login: {check:?}");
+    }
+
+    harness.shutdown().await.expect("clean shutdown");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn malformed_input_is_refused_and_the_daemon_survives() {
     let mut harness = Harness::start("hostile", |config, home| {

@@ -516,6 +516,18 @@ Nothing yet.
   on Windows, Linux and macOS. A hook that finishes by itself still leaves
   running whatever it meant to leave running.
 
+- **Running the tests, or a copy built from source, could change what this
+  computer starts at login.** A background service started by a test, or run
+  from a build folder, answers the same requests as the installed one, and the
+  registry is not scoped by its temporary configuration. `doctor --fix` from
+  such a copy re-pointed the start-at-login entry at a test program, and one
+  test switched the entry off each time it ran. Such a copy now refuses to
+  change what starts at login, the applications menu, the background service
+  and the notification identity, and says why. Nobody running an installed
+  release was affected. If you have built and tested superbackup on a machine
+  where you also use it, switch **Start at login** off and on again once, or
+  run `superbackup doctor --fix` from the installed copy.
+
 - **A dry run could leave a folder at its destination.** Each run leaves a
   small record of which computer it came from in `_superbackup/` at a folder
   destination, and a rehearsal is meant to leave nothing. Whether the run

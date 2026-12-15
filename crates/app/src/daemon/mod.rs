@@ -262,7 +262,14 @@ pub async fn run(
         // PowerShell — and they are easy not to see. Superbackup had a
         // locked-vault alert and a job-failure alert, both correct, both
         // raised, and neither could reach a person.
-        if let Err(e) = superbackup_core::platform::notify::register_toast_identity("superbackup") {
+        //
+        // Not from a throwaway copy: the registration names this program's
+        // own file as the icon, and a test daemon's file is a test.
+        if throwaway_copy(&paths).is_some() {
+            tracing::debug!("a throwaway copy; leaving the notification identity alone");
+        } else if let Err(e) =
+            superbackup_core::platform::notify::register_toast_identity("superbackup")
+        {
             tracing::warn!(error = %e, "could not register for Windows notifications");
         }
     }
@@ -477,12 +484,8 @@ fn reconcile_autostart(paths: &Paths, runtime: &Arc<Runtime>, wanted: bool) {
     // Two rules, because one of them is about the configuration and the other
     // about the binary, and either alone leaves a hole: `cargo run` has a real
     // configuration root and a binary nobody should be starting at login.
-    if paths.root().is_some_and(|root| superbackup_core::paths::is_temporary(&root)) {
-        tracing::debug!("throwaway configuration root; leaving start-at-login alone");
-        return;
-    }
-    if is_build_artefact(&std::env::current_exe().unwrap_or_default()) {
-        tracing::debug!("running from a build directory; leaving start-at-login alone");
+    if let Some(why) = throwaway_copy(paths) {
+        tracing::debug!(why, "leaving start-at-login alone");
         return;
     }
 
@@ -566,6 +569,39 @@ fn reconcile_autostart(paths: &Paths, runtime: &Arc<Runtime>, wanted: bool) {
 /// It deliberately does not catch a copy the developer put somewhere else on
 /// purpose — `dist/superbackup.exe`, say — because that one is being used as
 /// an installation and behaving like one is correct.
+/// Why this copy of superbackup must leave the machine's own settings alone,
+/// or `None` when it is an installed copy and they are its to change.
+///
+/// What starts at login, what is in the applications menu, the notification
+/// identity and the background service belong to the machine, not to a
+/// configuration root: a daemon started by a test under a temporary folder
+/// reaches exactly the same registry key as the installed one. Start-up was
+/// taught that first. The requests were not, and a test that asked a test
+/// daemon for `doctor --fix` re-pointed the developer's start-at-login entry
+/// at `target/debug/deps/daemon_container_restore-<hash>.exe`; another that
+/// switched start-at-login off removed it. Every path that writes one of
+/// these asks here.
+///
+/// Two rules, because one is about the configuration and the other about the
+/// binary, and either alone leaves a hole: `cargo run` has a real
+/// configuration root and a binary nobody should be starting at login.
+pub(crate) fn throwaway_copy(paths: &Paths) -> Option<&'static str> {
+    throwaway(
+        paths.root().is_some_and(|root| superbackup_core::paths::is_temporary(&root)),
+        &std::env::current_exe().unwrap_or_default(),
+    )
+}
+
+fn throwaway(temporary_root: bool, exe: &std::path::Path) -> Option<&'static str> {
+    if temporary_root {
+        Some("its configuration is in a temporary folder")
+    } else if is_build_artefact(exe) {
+        Some("it runs from a build folder")
+    } else {
+        None
+    }
+}
+
 fn is_build_artefact(exe: &std::path::Path) -> bool {
     let mut components = exe.components().peekable();
     while let Some(component) = components.next() {
@@ -933,6 +969,19 @@ async fn finish_runs(
 
 #[cfg(test)]
 mod tests {
+    /// Either reason is enough, and an installed copy has neither.
+    #[test]
+    fn a_temporary_root_or_a_build_folder_makes_a_copy_a_throwaway() {
+        use std::path::Path;
+        let installed = Path::new("superbackup");
+        let built = Path::new("target").join("debug").join("deps").join("daemon_handler-5e30");
+        assert!(super::throwaway(true, installed).is_some(), "a temporary root");
+        assert!(super::throwaway(false, &built).is_some(), "a build folder");
+        assert!(super::throwaway(true, &built).is_some());
+        assert_eq!(super::throwaway(false, installed), None, "an installed copy is not one");
+        // The two say different things, because each is told to a person.
+        assert_ne!(super::throwaway(true, installed), super::throwaway(false, &built));
+    }
 
     /// A binary cargo built never registers itself to start at login.
     ///
