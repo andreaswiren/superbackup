@@ -393,8 +393,11 @@ so these two requests are *not* in the tier of `job.run`:
 | Bound | Where |
 |---|---|
 | **Flagged `mutating` and not `operational`**, and they need the vault unlocked. A client that is not the user's own session-confirmed one is refused, as for editing a job. The two plans are reads, need the vault unlocked (they open the repository), and change nothing on an engine, in WSL or in the journal | `ipc::protocol::command_flags`; `crates/core/tests/ipc_protocol.rs` |
+| **A request that cannot be read is answered without being repeated.** A line that does not parse as a request can still hold a passphrase. The daemon answers it under the id it carried, so the caller is told at once, and in sentences built from names this build defines and from what its types expected — never from what the line held, and never the parser's own message, which quotes it. A message that would contain any text of the request is replaced by one that says nothing. Neither side logs the line; the client logs only the code of an error that names no request | `ipc::unread`; `crates/core/tests/ipc_server.rs` |
 | **Nothing is removed that the request did not name.** A restore that removes anything must carry, in `replaces`, the key of every thing its plan said would go (`container:NAME`, `volume:NAME`, `distro:NAME`). The daemon makes the plan again and refuses, before fetching anything, if the plan would remove something the request does not name, or if the request names things while choosing not to replace. The executor checks the same list again against the engine as it is at that moment, and removes a container only by the id it resolved | `daemon::container_restore`, `containers::restore::unnamed_refusal`, `containers::restore::Request::consented` |
 | **The default removes nothing.** `as_new` restores beside what is there under a new name; a name that is taken is never reused, a volume in use by a container the restore does not replace is refused, and nothing running is stopped | `containers::restore::outline` |
+| **A volume is copied before it is deleted**, unless the request says not to (`safety_copy: false`). Every container being replaced is stopped first; each volume is then read out through a helper that mounts it read-only and is never started, into a new file under the data directory; only then is anything removed. A copy that fails or is cancelled removes nothing, and a volume for which the run holds no copy is not deleted | `containers::restore` (`keep_all`, `remove_volume`); `crates/core/tests/containers_restore.rs` |
+| **A container is not created with more than the plan said.** The plan reads each container's recorded description and lists what it would be allowed beyond an ordinary container; the executor reads the staged descriptions before its first step and creates nothing if one asks for something the plan made for that request did not list, or is not of the container the backup's index names | `containers::powers`, `containers::restore::restore` |
 | **An engine's own distribution is never created or replaced** (`docker-desktop`, `rancher-desktop` and the like), whatever the request says | `containers::wsl_restore::engine_refusal` |
 | **A distribution's name is checked before a command exists.** `--import`, `--unregister` and `--manage … --set-default-user` each have their own entry point, which refuses any other shape of command before a process is made. A user name from a backup's index is accepted only if it is a plain Unix account name | `containers::host::{is_import, is_unregister, is_set_user}`, `containers::wsl` |
 | **A snapshot is restored only as what it is tagged.** A containers restore refuses a snapshot whose tag says WSL, and the other way round, before anything is fetched | `daemon::container_restore` |
@@ -407,7 +410,7 @@ read as data that may have been written by somebody else.
 
 | What is read | By what | What a hostile one can do |
 |---|---|---|
-| `manifest.json`, `inspect.json`, a network's description | superbackup, as JSON | Ask for a container to be created with what any `docker run` can ask for: a bind mount of a host path, privileged mode, added capabilities, devices, the host's network, a volume that already exists on the engine under a name the backup does not hold. **This is the real exposure**, and it is the same as running somebody's compose file. A container is created from its recorded description as it is; a restore does not refuse any of these, because the user's own containers have them. The plan is made from the backup's index and the container from its description, and **the two are not compared**: the plan lists the bind mounts the index records, and says nothing about privilege, capabilities, devices or the host's network. After a container is created the result says how many of this computer's folders it mounts, counted from what was actually sent. Containers are created stopped unless the request asks for them to be started. Names from the index reach the engine percent-encoded in a path or as JSON, never as part of a command; a volume name that is not one is refused before a request is made |
+| `manifest.json`, `inspect.json`, a network's description | superbackup, as JSON | Ask for a container to be created with what any `docker run` can ask for: a bind mount of a host path or of the engine's own socket, privileged mode, added capabilities, devices, the host's network and other namespaces, confinement turned off, a volume that already exists on the engine under a name the backup does not hold. **This is the real exposure**, and it is the same as running somebody's compose file. A restore does not refuse any of these, because the user's own containers have them; **it says each of them before anything is made.** The plan reads every description it would create a container from, works out the create request, and carries one warning for each such thing, naming the container and what it lets whatever runs in it do; the engine's socket is said first and as what it is. The command line prints those warnings before it sends the restore, where `--quiet` does not silence them, and the daemon writes them into the activity log when the run begins. A description that is not of the container the index names — another name, id, image or set of volumes — or that cannot be read, blocks the plan. The executor then reads the descriptions it actually staged and creates nothing if one asks for something the plan it is held to did not list, so a repository that answers differently the second time cannot add to what was said. Only fields the create request really carries are looked at, and a test fails if a field is ever replayed that nothing has an answer for. Containers are created stopped unless the request asks for them to be started. Names from the index reach the engine percent-encoded in a path or as JSON, never as part of a command; a volume name that is not one is refused before a request is made |
 | `volumes/<key>.tar` | Scanned by superbackup, **unpacked by the engine** into the new volume, through a helper container that is never started | Nothing outside the volume, on an engine that confines an archive to the path it is given, which is what the engine's API documents. superbackup does not rely on that alone: it reads every header first and sends nothing of an archive in which any name is absolute, contains `..`, is a hard link to such a name, or lies beneath a link the archive itself creates; nor one with sparse entries, or that is damaged. Inside the volume it can do what a tar can: links pointing anywhere (they are followed only by whatever later runs with that volume), device nodes and setuid files (the plan's result says when an archive carried devices). A volume is filled only after the engine has said it carries this run's label, so an archive is never unpacked into somebody else's volume |
 | `images/<key>.tar` | Scanned by superbackup the same way, **loaded by the engine** | Be a different image than its name says: an image archive names itself, and a restored container then runs it. Nothing below the repository's own encryption prevents that. superbackup compares the names the engine reports after loading with the names the backup's index has for that image, and the restore's result carries a warning for any other; it cannot take a name back. An archive can also give one of its images a name the engine already uses for another image, which moves that name |
 | `distros/<key>.tar` | **Not opened by superbackup.** Handed to `wsl --import` | Whatever a root filesystem can: it becomes a distribution the user then runs. That is what importing a distribution is. What WSL does with hostile entry names in an import is Microsoft's code and is not something superbackup checks |
@@ -418,12 +421,20 @@ read as data that may have been written by somebody else.
 length of the restore, and is removed on every path that returns. One left by
 a process that was killed is removed when the daemon next starts, before
 anything else runs; only folders named exactly as a restore names them are
-removed, and one that is a link is left. Two places are new and are not
-removed by superbackup at all: the file a replaced distribution is exported
-to first (`wsl-replaced/…-before-restore-….tar` in the data directory: a
-whole filesystem, unencrypted, kept until the user deletes it), and the
-folder of "extract to a folder", which holds every environment value because
-that is what was asked for. Both are said when they are written.
+removed, and one that is a link is left. A *plan* for a restore that would
+create containers now puts their descriptions — with every environment
+value — in such a folder too (`staging/restore-index-<id>`), for as long as
+it takes to read them; it is removed before the plan is returned, and by the
+same sweep at start if the process was killed. Three places are not removed
+by superbackup at all: the file a replaced distribution is exported to first
+(`wsl-replaced/…-before-restore-….tar` in the data directory: a whole
+filesystem, unencrypted, kept until the user deletes it); the file a
+replaced volume is copied to first
+(`volumes-replaced/…-before-restore-….tar`, likewise: everything the volume
+held, unencrypted, in a folder private to the account, kept until the user
+deletes it); and the folder of "extract to a folder", which holds every
+environment value because that is what was asked for. Each is said when it
+is written, and the plan says the first two before anything is.
 
 **What is not written anywhere else** holds for a restore as for a backup: no
 environment or label value is in a plan, a reply, an event, a log line or the
@@ -441,10 +452,15 @@ tests search what it prints.
   timed-out create leaves, and what `wsl --import`, `--unregister` and
   `--manage --set-default-user` do, comes from documentation and from
   stand-ins written from it.
-- A replaced volume is gone: there is no copy of it unless a backup holds
-  one. The plan says so and the request must name it; nothing more.
-- The safety copy of a replaced distribution is the user's to delete, and
-  until then is a complete unencrypted copy of it.
+- A replaced volume is deleted. By default it is first copied to a file;
+  with `safety_copy: false` it is gone, and the plan says so in as many
+  words. The copy is the engine's own archive of the volume as it was with
+  its containers stopped; that it is complete, and goes back as a backup's
+  archive does, has been tried against a stand-in only.
+- The safety copy of a replaced distribution or volume is the user's to
+  delete, and until then is a complete unencrypted copy of it: a database's
+  files, with whatever they hold, readable by anything that runs as the
+  user. superbackup does not remind anyone that it is there.
 - A restore killed between removing something and recreating it leaves it
   removed. The journal says what had been made; it cannot bring back what
   was deleted. A `replace` should be preceded by a backup the user trusts.
@@ -453,14 +469,32 @@ tests search what it prints.
   user registered under that name a moment later, and unregistering deletes
   a disk.
 - A bind mount in a restored container points wherever the backup says. On a
-  different machine that path may be somebody else's data. The plan lists
-  what the backup's index records; the container is created as its
-  description says.
-- A snapshot whose index and container descriptions disagree is restored as
-  the descriptions say and planned as the index says. Only somebody who can
-  write to the repository — who holds its password — can make one. A check
-  of the description against the index before a container is created, and a
-  plan that names privilege and the engine's socket, are not built.
+  different machine that path may be somebody else's data. The plan says
+  each one, from the description the container is created from.
+- **What a container would be allowed is a warning, not a refusal.** A
+  snapshot written by somebody who holds the repository's password can
+  describe a privileged container that mounts the engine's socket, and be
+  consistent about it; a person who reads past the warning, or a client
+  that does not show it, creates that container. The request carries no
+  acknowledgement of the warnings, so the daemon cannot tell a client that
+  showed them from one that did not: the command line prints them, the
+  daemon records them when the run begins, and the window does not offer
+  restore yet. What the daemon holds itself to is the plan *it* made when it
+  accepted the request; a plan a client fetched earlier is another reading
+  of the repository.
+- The engine's socket is recognised by its usual names and the usual folders
+  it lives in. One mounted from somewhere else, or under another name, is
+  said as "a folder of the computer", which is true and is not the whole of
+  it.
+- What is compared between a description and the index is the container's
+  name, its id, its image's id and its named volumes. A description that
+  agrees on those and differs in something the index does not record — its
+  command, its environment — is created as the description says. That is
+  what the description is for; it is also something only the repository's
+  encryption stands behind.
+- An unreadable request is answered at the cost of reading its line twice,
+  and such a line is not counted against the connection's rate limit, as it
+  was not before. The line's length is capped like any other.
 
 ### A8 — A malicious `kopia` binary
 
@@ -745,5 +779,6 @@ request that returns sensitive data, and at each minor release.
 | 2 | 2026-08-31 | Added A8 (Kopia binary integrity) after auto-install moved that verification from the user to this application. Recorded the Windows pid-only peer identity and the transient passphrase copy in serde's buffer under A7. |
 | 4 | 2026-12-10 | Containers and WSL (0.12.0). Under A7: what an IPC client can do to the user's containers, and the bounds on it. Added A9: text from a container and from the engine is hostile input. |
 | 5 | 2026-12-10 | Container and WSL backups (0.12.0). Under A7: what a job can now stop, the journal and its recovery, what is created on an engine, the three `wsl.exe` entry points, and the unencrypted staging folder as a secret at rest for the length of a run. |
+| 7 | 2026-12-15 | Restore safety (0.12.0). Under A7: the plan now says what a container would be allowed and the executor is held to it; a description is compared with the index; a replaced volume is copied to an unencrypted file first, which superbackup never deletes; a plan now puts container descriptions at rest for as long as it reads them; a request that cannot be read is answered under its id without any of its text. Still against stand-ins only. |
 | 6 | 2026-12-12 | Restoring containers and WSL distributions (0.12.0, command line only). Under A7: the four requests and their tier, the rule that nothing is removed that the request did not name, what is written down and what tidying may remove, three more `wsl.exe` entry points, what a hostile snapshot can do through each kind of archive and who unpacks it, and the new unencrypted files at rest. None of it has been run against a real engine or a real `wsl.exe`. |
 | 3 | 2026-08-31 | Recorded the `vault.export_keys` exception to "no plaintext secret over IPC" under A7, with its bounds and residual risk. The rule was previously stated as absolute and would have stopped being true silently. |

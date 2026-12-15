@@ -332,7 +332,7 @@ Nothing yet.
   ```
   superbackup containers restore-plan shop      # what a restore would do; changes nothing
   superbackup containers restore shop           # beside what is there, under new names
-  superbackup containers restore shop --replace # removes the containers and deletes their volumes first
+  superbackup containers restore shop --replace # removes the containers and deletes their volumes, each copied to a file first
   superbackup containers restore shop --extract D:\shop-files
   superbackup wsl restore-plan ubuntu
   superbackup wsl restore ubuntu --as Ubuntu-2
@@ -352,7 +352,7 @@ Nothing yet.
   unless `--start` is given; `--port OLD:NEW` moves a published port that is
   taken. With `--replace`, the containers of that name are stopped and
   removed and **their volumes deleted** before the backup's are put in their
-  place; nothing keeps a copy of a deleted volume. There is no question to
+  place. There is no question to
   answer: the flag is the answer, the plan names each thing that will go,
   `restore` prints those names again before it sends anything, and the
   background service refuses a request that would remove something the
@@ -387,6 +387,41 @@ Nothing yet.
   what it had made; `superbackup doctor --fix` removes those of them that
   still carry its label. A half-imported distribution is reported and never
   unregistered for you.
+
+  **A volume is copied before `--replace` deletes it.** Every container
+  being replaced is stopped, then each volume that will be deleted is copied
+  as it is to a file — `volumes-replaced\NAME-before-restore-TIME.tar` in
+  superbackup's data folder — and only then is anything removed. If a copy
+  cannot be made, or you stop the restore while it is being made, nothing is
+  removed and what was stopped is started again. The plan shows the copy as
+  a step, the file it goes to, how much room it needs and how much there is,
+  and refuses with those two numbers when it does not fit. **The file is not
+  encrypted, and superbackup never deletes it**, not even when the restore
+  fails afterwards: the result and every later error say where it is, and it
+  is yours to delete once you are sure of the restore. `--no-safety-copy`
+  skips it; the plan then says that the backup is the only copy of what was
+  there. A request from a program that does not mention the option gets the
+  copy.
+
+  **The plan says what a container would be allowed.** A container is
+  recreated from the description the backup holds of it, and a description
+  can ask for more than an ordinary container has. The plan now reads each
+  description and says so, one sentence each, naming the container:
+  privileged mode; added capabilities; devices; the computer's own network,
+  processes, shared memory, host name or users; confinement turned off; a
+  folder of the computer it mounts; a volume or a network the backup does
+  not hold; and, first and loudest, the engine's own socket, which lets
+  whatever runs in the container do anything the engine can. `restore`
+  prints these again on stderr before it sends anything, and neither
+  `--quiet` nor `--json` silences them; the background service writes them
+  into the activity log as the restore begins. They are warnings: your own
+  containers have these things, and the restore goes ahead. What is refused
+  is a description that is not of the container the backup's list names —
+  another name, image or set of volumes — and a restore whose fetched
+  description asks for something its plan did not say: nothing is created
+  and nothing is changed. To read the descriptions a plan fetches them into
+  a private folder for a moment; they hold the containers' environment
+  values, and the folder is removed before the plan is shown.
 
   Archives from a backup are treated as data that somebody else may have
   written. Before a volume or image archive is sent to an engine, every name
@@ -459,6 +494,18 @@ Nothing yet.
   Showing the two groups, following `docker context`, choosing a context and
   leaving out managed distributions are the window's own, and the context
   list is the engines actually found.
+
+- **A restored container keeps three more settings it had.** Its own or the
+  computer's host-name and user namespaces (`UTSMode`, `UsernsMode`) and its
+  rules for whole kinds of device (`DeviceCgroupRules`) were dropped when a
+  container was recreated from a backup, without a word. They are put back
+  now, and the plan says so where one of them reaches into the computer.
+  Still not put back: GPU requests, the cgroup namespace mode and a
+  non-default runtime.
+
+- **Starting, stopping and restarting a container says which one in the
+  event's own fields**, as `name`, and not only in its sentence — for
+  programs that follow the activity stream.
 
 ### Fixed
 
@@ -552,6 +599,16 @@ Nothing yet.
   in, so the sheet's title, rule and buttons stopped short of its edge. A
   tick box's label now wraps.
 
+- **A request the background service could not read was never answered to
+  whoever sent it.** The answer went back under no request's number, so the
+  program that asked waited a minute and then said only that the service had
+  not answered. It is now answered at once, under the request's own number,
+  with what is wrong: "The `job.run` request could not be read: it has no
+  `job`." The old answer also repeated the parser's own message, which
+  quotes the request — and a request can hold a passphrase. The new one is
+  built from names superbackup defines and never from what was sent, and a
+  message that would contain any text of the request is not sent at all.
+
 ### Notes
 
 - The Containers and WSL sections have been run against a stand-in for the
@@ -602,8 +659,9 @@ Nothing yet.
   different engine or another machine's Docker are likewise untried on real
   ones. Not built: restoring a Compose project as a project (its containers
   are recreated one by one; the compose files are in the backup and
-  `--extract` writes them out), a volume's driver and driver options, and a
-  copy of a volume kept before `--replace` deletes it. Try a restore first
+  `--extract` writes them out), and a volume's driver and driver options.
+  The copy of a volume kept before `--replace` deletes it has likewise only
+  been made from a stand-in for an engine. Try a restore first
   without `--replace` — it only adds, under new names — and look at what it
   made. Each snapshot still carries a `RESTORE.txt` saying what each file is
   and which `docker` and `wsl` commands put it back by hand.

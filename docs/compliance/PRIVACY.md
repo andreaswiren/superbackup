@@ -308,6 +308,16 @@ variables, not their values — read the engine or `wsl --list`, and say what a
 restore would create, what is already there, and what it would remove if you
 asked it to. A restore makes the same plan again before it does anything.
 
+A plan that would create containers also fetches each container's recorded
+description, to say what that container would be allowed that an ordinary
+one is not: privileged mode, added capabilities, devices, the computer's own
+network, folders of the computer and the engine's own socket. **A
+description holds the container's environment values**, so for as long as it
+takes to read them those are in a private folder on this computer,
+unencrypted (the first row below). Nothing of a value is put in the plan:
+what a plan repeats from a description is a path, or the name of a
+capability, a device, a container, a volume or a network.
+
 **By default it only adds.** A container or volume whose name is taken is
 restored under that name with `-restored` added; what is there is not
 stopped, removed or written into. Containers are created stopped unless you
@@ -318,7 +328,9 @@ distribution needs the option that says so on the command line, and the
 request that reaches the background service must repeat the name of each
 thing the plan said would go; the service makes the plan once more and
 refuses if anything else would be removed. A replaced volume is deleted,
-with what it held; superbackup does not copy it anywhere first. A replaced
+with what it held; **it is copied to a file on this computer first** (below)
+unless you say not to with `--no-safety-copy`, and if that copy cannot be
+made nothing is removed. A replaced
 distribution is exported to a file first (below) unless you say not to. A
 distribution that belongs to Docker Desktop or another engine is never
 replaced.
@@ -327,10 +339,11 @@ Where a restore puts things, and what protects them:
 
 | Where | What is there | Protected by |
 |---|---|---|
-| `staging/restore-<id>/` in the staging folder | The parts of the backup the restore needs — container descriptions with their environment values, volume archives, images, or a distribution's whole export — **unencrypted**, from the moment they are fetched until the restore ends | A folder private to your account, removed when the restore ends however it ends. A restore that is killed outright leaves it, and the next time superbackup starts it removes every such folder before it does anything else, and says in the activity log that it did. Until then the files are there |
+| `staging/restore-<id>/` in the staging folder | The parts of the backup the restore needs — container descriptions with their environment values, volume archives, images, or a distribution's whole export — **unencrypted**, from the moment they are fetched until the restore ends. For a plan (`staging/restore-index-<id>/`): the backup's index and, when containers would be created, their descriptions, for as long as it takes to read them | A folder private to your account, removed when the restore ends however it ends, or before a plan is returned. A restore or a plan that is killed outright leaves it, and the next time superbackup starts it removes every such folder before it does anything else, and says in the activity log that it did. Until then the files are there |
 | The engine | New volumes, networks and containers, each labelled `com.superbackup.restore=<id>`; loaded images. A recreated container has the environment it had, values and all — that is what restoring it means | The engine |
 | `wsl/<name>/` in the data directory, or the folder you name | The imported distribution's disk | Filesystem permissions |
 | `wsl-replaced/<name>-before-restore-<time>.tar` in the data directory | When a distribution was replaced: **its whole filesystem as it was, unencrypted** | Filesystem permissions. **superbackup never deletes this file.** Delete it yourself once you are sure of the restore |
+| `volumes-replaced/<volume>-before-restore-<time>.tar` in the data directory | When a volume was replaced, unless you said `--no-safety-copy`: **everything the volume held as it was, unencrypted** — a database's files, for a database's volume. It is the engine's own archive of the volume; superbackup writes it and does not open it | A folder private to your account. **superbackup never deletes this file**, also not when the restore fails afterwards, and does not remind you of it. The plan names the file before the restore, and the result names it after. Delete it yourself once you are sure of the restore |
 | The folder you name, for "extract to a folder" | The backup's own files: every container description with its environment values, every volume's files, the images | Whatever protects that folder. The command says so when it writes it |
 | `containers/journal.jsonl` in the data directory | While a restore runs: the name of each thing it is about to make or has stopped, the engine's address, the folder of a distribution being imported. Cleared when the restore ends; kept if it is killed, so that the next start can say what was left | Filesystem permissions. No environment value or label value is written to it |
 | `events.ndjson` | That a restore ran, what it made, removed and started, by name and id | Filesystem permissions |

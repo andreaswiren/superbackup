@@ -216,9 +216,12 @@ Cmd, Entrypoint, Env, WorkingDir, User, Labels, ExposedPorts, Volumes, Tty,
 OpenStdin, StopSignal, StopTimeout, Healthcheck, Hostname, Domainname}`;
 `HostConfig.{Binds, Mounts, PortBindings, RestartPolicy, NetworkMode,
 Privileged, CapAdd, CapDrop, ReadonlyRootfs, Tmpfs, ExtraHosts, Dns*, Init,
-ShmSize, Memory, NanoCpus, LogConfig, SecurityOpt, PidMode, IpcMode, Links,
-VolumesFrom, Devices, Ulimits, Sysctls}`; and `NetworkSettings.Networks.*`
-for aliases and static addresses.
+ShmSize, Memory, NanoCpus, LogConfig, SecurityOpt, PidMode, IpcMode, UTSMode,
+UsernsMode, Links, VolumesFrom, Devices, DeviceCgroupRules, Ulimits,
+Sysctls}`; and `NetworkSettings.Networks.*` for aliases and static addresses.
+What each of the `HostConfig` fields lets a container do is said in the
+restore plan (8.15). `HostConfig.DeviceRequests` and `CgroupnsMode` are not
+replayed, and a restored container does not have them.
 
 Fields that are host-specific and must **not** be replayed: `Id`, `Created`,
 `State`, `Image` (the id — see 2.2), `LogPath`, `ResolvConfPath`,
@@ -815,7 +818,7 @@ the clashing ports are remapped to ones the user names.
 volume is **deleted** and recreated. Each of those is a step marked
 destructive; the plan is not executable without the user confirming, and the
 executor (not this module) should take a safety backup of the volume first
-unless told not to.
+unless told not to. (As built, 8.15: it copies the volume to a file.)
 
 ### 5.3 Conflicts the plan detects
 
@@ -1841,8 +1844,9 @@ answered by a later `*.resumed` of the same name. `App::banners` draws it
 first, on every screen, as a danger banner with the daemon's sentence, a
 button to the list, and `Dismiss`. It also goes when the window itself
 starts that container. It does not go when the container is started some
-other way: the daemon says `containers.started` without a `name` field, and
-says nothing about a start it did not make. Dismissal is kept for the life
+other way: the window does not read the `name` the daemon now puts on
+`containers.started` (8.15), and the daemon says nothing about a start it
+did not make. Dismissal is kept for the life
 of the window, by event id, so the daemon saying it again brings it back.
 
 **Snapshots.** Both rows are in `LISTED` again. The page sends one
@@ -1871,9 +1875,10 @@ would be a claim.
 
 **What the window would use if the daemon had it.**
 
-- `name` on the `containers.started` / `containers.restarted` events, or a
-  `containers.resumed` when something that was left stopped is seen
-  running: the left-stopped banner could then clear itself.
+- A `containers.resumed` when something that was left stopped is seen
+  running. (`name` on the `containers.started` / `containers.restarted`
+  events, which this list also asked for, is there since 8.15: the
+  left-stopped banner could clear itself on it, and does not yet.)
 - A phase, or a flag on `Progress`, for "the upload has begun" in a
   prepared run, in place of the inference above.
 - A count of snapshots per job that does not need the destination read, for
@@ -1941,8 +1946,9 @@ open because they read a repository.
 - **`options`** for containers:
   `{ choice: as_new|replace|volumes_only|images_only|extract,
   container_suffix, volume_suffix, start, ports: [{from, to}],
-  replace_volumes, pull, target }`. Everything has a default and the defaults
-  remove nothing and start nothing. `ports` is a list and not an object keyed
+  replace_volumes, pull, target, safety_copy }`. Everything has a default and
+  the defaults remove nothing and start nothing (`safety_copy` is on by
+  default and matters only where a volume is deleted: 8.15). `ports` is a list and not an object keyed
   by port: a request is an internally tagged enum, and serde cannot read a
   number-keyed map back through one.
 - **`options`** for WSL:
@@ -1967,9 +1973,12 @@ order (`kind`, `target`, `text`); `checks`, each `{ code, level:
 ok|info|warning|destructive|blocked, target, text, choices: [{ option, text
 }] }`; `replaces`; `starts`; `left_stopped`; `staging_bytes`,
 `staging_free_bytes`, `staging_dir`, `engine_bytes`, `unknown_sizes`;
-`warnings`; `notes`; `refusal`. No field can hold an environment or label
-value: the plan is built from `manifest.json`, which records variable
-*names*, and from the engine's lists.
+`safety_copies`, `safety_free_bytes` (8.15); `warnings`; `notes`; `refusal`.
+No field can hold an environment or label value: the plan is built from
+`manifest.json`, which records variable *names*, from the engine's lists,
+and — for what a container would be allowed — from each container's
+`inspect.json`, out of which only paths, capability, device, container,
+volume and network names are repeated (8.15).
 
 The checks a containers plan makes, and the choices it gives for each:
 
@@ -1989,6 +1998,9 @@ The checks a containers plan makes, and the choices it gives for each:
 | A volume was copied while in use | `consistency` / `warning` | goes ahead | none |
 | A folder of the computer the container mounts | `folder` / `info` or `warning` | never restored; said whether it exists here | none |
 | Room in the staging folder | `space` / `ok`, `info` or `blocked` | — | none |
+| Something a container would be allowed that an ordinary one is not (8.15) | `privilege` / `warning` | goes ahead | none |
+| A container's description is missing, unreadable, or of another container than the index says (8.15) | `description` / `blocked` | — | `choice=volumes_only` |
+| With a volume deleted: room for the copy of it (8.15) | `space` / `ok`, `info` or `blocked` | — | `safety_copy=false` |
 
 `refusal` is set when any check is `blocked`. A refused plan is still a whole
 plan: it says what else would happen.
@@ -1998,8 +2010,10 @@ plan: it says what else would happen.
 1. **Before a run exists** (in the request, so the caller gets an error and
    not a run id): the vault is open; the snapshot is found and is of the
    right kind; `manifest.json` is fetched into a private folder and parsed;
-   the engine is read; the plan is made; a refusal in it, an unnamed removal
-   or names without `replace` end it here. Nothing has been touched.
+   the engine is read; when containers would be created, their descriptions
+   are fetched and read (8.15); the plan is made; a refusal in it, an
+   unnamed removal or names without `replace` end it here. Nothing has been
+   touched.
 2. `restore.started`. A private folder `staging/restore-<run id>` is made
    under the staging folder with the rules a backup's has (private to the
    account, removed when the run ends however it ends).
@@ -2014,7 +2028,11 @@ plan: it says what else would happen.
    restore and a backup never interleave their stops and starts.
 5. The executor reads the engine a third time and makes the plan a third
    time — this is the one it carries out — and refuses if it would remove
-   something the request did not name.
+   something the request did not name. It then reads the staged
+   `inspect.json` of every container it will create and refuses if one is
+   not of the container the index names, or asks for something the plan of
+   step 1 did not say (8.15); and, where a volume will be deleted and a copy
+   kept, if there is not room for the copy.
 6. **`images`.** Each image archive is scanned (below) and sent to
    `POST /images/load`; an image kept by name only is pulled by the engine if
    `pull` was chosen. A name in the archive that the backup's index does not
@@ -2024,12 +2042,15 @@ plan: it says what else would happen.
 7. **`networks`.** A missing network is created from its recorded
    configuration, labelled `com.superbackup.restore=<run id>`. If the engine
    refuses its address range it is created without one, with a warning.
-8. **What a replace removes** — only with `replace`. For each container:
-   a `stopped` journal entry, then stop (its own stop timeout); then it is
-   inspected again **by id** and must still have the name the plan gave it;
-   a `made` entry under its name with `replacing: true`; then removed. For
-   each volume: the same marker, then `DELETE /volumes/NAME`; an engine's
-   "in use" is reported and the volume is untouched.
+8. **What a replace removes** — only with `replace`. First every container
+   it replaces is stopped: a `stopped` journal entry, then stop (its own
+   stop timeout). Then, unless `safety_copy` is off, each volume it will
+   delete is copied to a file (8.15); if a copy fails, nothing is removed.
+   Then each container is inspected again **by id** and must still have the
+   name the plan gave it; a `made` entry under its name with `replacing:
+   true`; then removed. For each volume: the same marker, then
+   `DELETE /volumes/NAME`; an engine's "in use" is reported and the volume
+   is untouched.
 9. **`volumes`.** For each: the name must not exist (looked for again); a
    `made` entry is written; `POST /volumes/create` with the recorded labels
    and this run's label; **the volume that comes back must carry this run's
@@ -2040,8 +2061,9 @@ plan: it says what else would happen.
    `PUT /containers/HELPER/archive`, and the helper is removed.
    A volume's driver and driver options are **not** put back: it becomes an
    ordinary local volume, with a warning.
-10. **`containers`.** `inspect.json` is read; a create request is built from
-    it (`restore_body.rs`) with volumes and ports as the plan mapped them; a
+10. **`containers`.** A create request is built from the `inspect.json`
+    that step 5 read and judged (`restore_body.rs`), with volumes and ports
+    as the plan mapped them; a
     `made` entry; `POST /containers/create`; further networks are attached.
     What the engine says about a failure passes through `Redactor` before it
     is repeated.
@@ -2050,8 +2072,8 @@ plan: it says what else would happen.
     failed restore: it is in `not_started` with the engine's reason.
 12. The run's `made` entries are cleared; `containers.restored` carries
     `result` (`made`, `images`, `removed`, `started`, `not_started`,
-    `warnings`, `notes`), then `restore.finished`. The staging folder is
-    removed.
+    `warnings`, `notes`, `safety_copies`), then `restore.finished`. The
+    staging folder is removed.
 
 **When it stops part-way** (failure, `job.stop`, `job.stop_all`, the daemon
 shutting down, or an engine call timing out):
@@ -2185,6 +2207,7 @@ every reply, every event, the journal and everything the daemon wrote.
 | Kind | When | Fields |
 |---|---|---|
 | `restore.started` | The request was accepted | — |
+| `containers.restore_allows` (warning) | Right after it, once for each `privilege` check of the plan the run is held to (8.15) | `name` |
 | `restore.phase` | Each step | `phase`: `stage`, `images`, `networks`, `volumes`, `containers`, `start`, `import` |
 | `containers.stopped_for_restore` | A replace stopped a container | `name` |
 | `containers.removed_for_restore`, `wsl.removed_for_restore` (warning) | Something existing was removed | `kind`, `name` |
@@ -2211,7 +2234,9 @@ and `job.stop_all` cancel it.
 asks for the plan, prints it, and then sends the restore with the plan's
 `replaces` keys; a plan with a refusal is not sent. Before a restore that
 removes anything is sent, what it removes is printed to stderr, where
-neither `--quiet` nor `--json` silences it. There is no prompt: `--replace`
+neither `--quiet` nor `--json` silences it; so is what a container would be
+allowed, and where a deleted volume is copied first (8.15). There is no
+prompt: `--replace`
 (or `--replace-volumes`) is the consent, and without it the plan lists
 nothing to remove. `wsl restore` needs `--as NEWNAME` unless `--replace` or
 `--save` is given. `superbackup stop RUN_ID` stops a restore.
@@ -2224,22 +2249,19 @@ nothing to remove. `wsl restore` needs `--as NEWNAME` unless `--replace` or
   names; under a `-restored` name they are *not* part of the project and a
   note says so. The compose files are in the snapshot and `extract` writes
   them out.
-- **A safety backup of a volume before a replace deletes it** (5.2). A
-  replaced volume is gone. The plan says "deleted, with everything in it".
-- **The safety export into the repository** (6.4). It is a file under the
-  data directory, unencrypted, and superbackup never deletes it.
+- **A safety backup of a volume, or the safety export of a distribution,
+  into the repository** (5.2, 6.4). Each is a file under the data
+  directory, unencrypted, and superbackup never deletes it. (The copy of a
+  volume was not built at all when this section was written: 8.15.)
 - **A volume's driver and options** (5.1) are recorded and not restored.
 - **`--import-in-place`, `--vhd`**, and appending to `/etc/wsl.conf` on WSL
   older than `--set-default-user` (6.4, case 3): a warning says what to put
   there.
 - **"One part to a file"** (5.4) is `extract`, which writes all of them.
-- **A check of a container's description against the backup's index.** The
-  plan is made from `manifest.json`; a container is created from its
-  `inspect.json`, as it is: privilege, capabilities, devices, bind mounts,
-  the host's network. The plan lists the bind mounts the index records and
-  says nothing of the rest. For a backup superbackup made the two agree; a
-  snapshot written by somebody else could say one thing in the index and
-  another in the description (THREAT_MODEL, A7).
+
+(A check of a container's description against the backup's index, and a plan
+that says what a container would be allowed, were on this list. Both are
+built: 8.15.)
 
 #### What the window needs to know
 
@@ -2288,6 +2310,264 @@ What S9 and S12 draw that nothing backs:
 | S12 "Make it the default distribution" | `wsl --set-default` is not run by anything |
 | S12 "the location is on NTFS" | Not checked; `wsl --import` refuses what it cannot use |
 | One figure for "disk needed" | Staging and the target are checked separately; when they are on the same disk the two are not added together |
+
+### 8.15 Restore safety, as built
+
+Four things 8.13 and 8.12 left open, closed below the window: core, daemon,
+IPC and the command line. **The window shows none of it yet.** As with all of 8.13,
+everything here was run against the pretend engine and the stand-in for
+kopia, and against no real engine (section 10, item 28).
+
+Nothing was renamed or removed: every request, reply field, event and check
+code of 8.13 is as it was, and `PROTOCOL_VERSION` is still 1. A request
+written before this section parses as before.
+
+#### What a container would be allowed
+
+*The gap.* A plan was made from `manifest.json` and a container was created
+from its `inspect.json`, and the two were never compared. A snapshot could
+list an ordinary container and describe a privileged one that mounts the
+engine's socket, and nothing said so before it existed.
+
+**How the plan learns it: it reads the descriptions.** When a plan would
+create containers (`as_new` or `replace`, and at least one container chosen),
+the daemon makes one more `kopia restore`, of the snapshot's `containers/`
+folder, into a private folder `staging/restore-index-<32 hex>`, reads each
+chosen container's `inspect.json`, and removes the folder before the plan is
+returned. Recording a summary in the manifest was the other way, and was not
+taken: it would cover only backups made from now on, and it would be a second
+statement of what a container is allowed, written by whoever wrote the
+snapshot, beside the description the container is actually created from.
+Reading the description itself covers every snapshot there is and cannot
+disagree with what is sent.
+
+What that costs: one more kopia call per plan, for a few small files; and
+the descriptions, **which hold every environment value**, are on this
+computer unencrypted for as long as it takes to read them — in a plan now,
+where before only a restore put them there. The folder is private to the
+account, is removed on every path that returns, and is among those the
+daemon deletes at start if a process was killed (8.13). A plan for
+`volumes_only`, `images_only` or `extract` fetches no description.
+
+**What is read out of a description is the create request, not the
+document.** `powers::powers` builds the request `restore_body.rs` would send
+and reads *that*, so a field a restore does not replay cannot be a power, and
+a field it does replay cannot be missed: a test
+(`every_field_a_restore_replays_is_one_this_file_has_an_answer_for`) fails
+for any `HostConfig` key the create request carries that `powers.rs` lists
+neither as examined nor as harmless. Three fields the create request used to
+drop without a word are now replayed, so that a restored container has what
+its original had and the plan can say so: `UTSMode`, `UsernsMode`,
+`DeviceCgroupRules`. Still not replayed, so a restored container does not
+have them: `DeviceRequests` (GPUs), `CgroupnsMode`, `Runtime`.
+
+Each of these is one check, `code: privilege`, `level: warning`, `target` the
+name the container would be given, no `choices`. `text` is that name and one
+sentence. A container that mounts the engine's socket has that row first.
+
+| What the create request holds | The sentence, after the container's name |
+|---|---|
+| `Privileged: true` | is created privileged: whatever runs in it can do anything on the computer the engine runs on that the engine itself can. |
+| `CapAdd` | is created with added capabilities (SYS_ADMIN, …): whatever runs in it may do things to the computer the engine runs on that a container is normally kept from. |
+| `Devices` | is given devices of the computer the engine runs on (/dev/…): whatever runs in it can read and write them directly. |
+| `DeviceCgroupRules` | is allowed whole kinds of device (…): whatever runs in it can reach every device of the computer the engine runs on that such a rule matches. |
+| `NetworkMode: host` | uses the network of the computer the engine runs on, not one of its own: whatever runs in it can listen on any of that computer's ports and reach everything that computer can. |
+| `PidMode: host` | sees every process on the computer the engine runs on, not only its own: whatever runs in it can watch them and, with the right to, signal them. |
+| `IpcMode: host` | shares memory and message queues with the computer the engine runs on: whatever runs in it can read and change what that computer's programs keep there. |
+| `UTSMode: host` | shares the host name of the computer the engine runs on: whatever runs in it, with the right to, can change that computer's name. |
+| `UsernsMode: host` | runs as the real users of the computer the engine runs on, its administrator included, where the engine may otherwise stand in powerless ones for them. |
+| any of those five as `container:NAME` | shares the network (processes, shared memory, host name, users) of the container NAME: whatever runs in it can reach what that container has there. |
+| `SecurityOpt` with `seccomp=unconfined`, `apparmor=unconfined`, `label=disable` or `systempaths=unconfined` | is created with … turned off (seccomp=unconfined): … — one sentence each, saying what is no longer kept from it. |
+| any other `SecurityOpt` but `no-new-privileges` (a profile of its own) | is created with a security setting of its own (seccomp) in place of the engine's usual one: superbackup cannot tell what that setting allows. The profile is not quoted. |
+| A bind mount, or a `Mounts` entry of type `bind` or `npipe`, of the engine's socket: a file called `docker.sock`, `docker.sock.raw`, `docker.raw.sock`, `podman.sock` or `containerd.sock`, or a pipe with `docker`, `podman` or `containerd` in its name | mounts the engine's own socket (PATH): whatever runs in it can tell the engine to create, read, stop and remove any container and volume, and through the engine can do anything on the computer it runs on. |
+| The same of a folder a socket is in: `/`, `/var`, `/run`, `/var/run`, `/run/docker`, `/run/podman`, `/run/containerd`, `/run/user`, `/run/user/N`, `/run/user/N/podman` | mounts PATH, where the engine's own socket is: … (the same). |
+| Any other bind mount of a path | mounts the folder PATH of the computer the engine runs on: whatever runs in it can read and change everything in that folder. ("can read everything" when it is mounted read-only.) |
+| A `Mounts` volume with a driver that is not `local`, or with driver options | mounts a volume made with settings of its own at TARGET: such settings can point a volume at any folder of the computer the engine runs on. |
+| A `Mounts` entry of a type other than `bind`, `npipe`, `volume`, `tmpfs` | has a mount of a kind superbackup does not know (TYPE) at TARGET: what it gives the container cannot be told from here. |
+| `VolumesFrom` | takes every mount of the container NAME: it is given whatever that container mounts when this one is created, folders of the computer included. |
+| A named volume `manifest.json` does not list | uses the volume NAME, which this backup does not hold: it is given whatever a volume of that name on the engine holds, or a new and empty one. |
+| A network `manifest.json` does not list, other than `bridge`, `host`, `none`, `default`, `nat` | joins the network NAME, which this backup does not hold: it can reach whatever is on a network of that name on the engine. |
+
+What is repeated from a description is a path, a capability, a device, a
+name: never a value of `Env` or `Labels`, and each without control
+characters and cut at 120 characters. The existing `folder` check, made from
+the index, is still there beside these.
+
+**A description that is not of that container is not a warning.** The plan
+carries `code: description`, `level: blocked` — so it has a `refusal` — with
+the choice `choice=volumes_only`, when a description cannot be fetched or is
+not JSON (the line and column are given, never the text), or when it
+disagrees with the index about: the container's name; its id; the id of the
+image it was made from; or its named volumes, in either direction (a
+container with `VolumesFrom` may have fewer in its own description). The
+sentence is "NAME cannot be created from this backup: …". The image a
+container is created from was already, and still is, the one the index names
+and never the one its description names.
+
+**The executor is held to the plan the daemon made for that request.** No
+field was added to the request: these are warnings, and saying them is the
+client's work. What the daemon does is refuse to do more than it said. When
+it accepts a restore it makes the plan as always (8.13, step 1), now
+including this reading, and keeps *which* powers that plan listed for each
+container. Once the backup is staged, and before the first step, the
+executor reads every `inspect.json` it is about to use — the staged ones,
+fetched by a second kopia call — judges them the same way, and compares:
+
+- a description that fails the comparison with the index ends the run:
+  "Nothing was changed. NAME was not created: …";
+- a power the plan did not list ends the run: "Nothing was changed. The
+  backup's description of NAME asks for what the plan for this restore did
+  not say: NAME is created privileged: … Ask for the plan again and read
+  what it says of NAME."
+
+Both are true as said: it is before any image is loaded and before anything
+is stopped. The container is then created from the document that was judged,
+not from a second read of the file. So a repository that answers one way for
+the plan and another for the restore cannot add a power. **What this does
+not do:** it does not know what a person was shown. The plan a client asked
+for earlier is a different fetch from the one the daemon makes when it
+accepts the restore; if the repository changed between the two, the restore
+goes by the daemon's. The daemon therefore says it itself: each `privilege`
+check of the plan a run is held to is a warning event,
+`containers.restore_allows`, with `name`, right after `restore.started`.
+
+**The command line** prints the `privilege` checks to stderr before it sends
+the restore — "This restore creates containers that are allowed more than an
+ordinary container is:" and one line each — where neither `--quiet` nor
+`--json` silences them, as it does with what is removed. They are also rows
+of the plan it prints first.
+
+#### A replaced volume is copied first
+
+*The gap.* `replace` deleted a volume and nothing kept what was in it
+(5.2 asked for a copy; 8.13 did not build one).
+
+`options.safety_copy` for containers, **default `true`**; a request without
+the field keeps a copy. It means something only where a volume is deleted:
+`replace`, and `volumes_only` with `replace_volumes`.
+
+- **The plan** has a step of kind `safety_copy` per deleted volume ("Copy
+  the volume NAME as it is now to FILE, unencrypted"), after every `stop`
+  and before the first `remove_container` or `remove_volume`;
+  `safety_copies: [{ volume, file, bytes }]`, where `bytes` is the size the
+  engine reports for the volume, when it reports one; `safety_free_bytes`;
+  a second `space` check, "Keeping a copy of the volume NAME before deleting
+  needs about X in DIR; Y is free." (`info` when the engine did not say how
+  large a volume is); the volume's row reads "copied to a file on this
+  computer, then deleted"; and a note: "Before a volume is deleted it is
+  copied, as it is now, to a file in DIR. That file is not encrypted, and
+  superbackup never deletes it: delete it yourself once you are sure of the
+  restore."
+- **Too little room** is `space` / `blocked`, with the numbers — "Keeping a
+  copy of the volume NAME before deleting needs about X in DIR and Y is free
+  there." — and the choice `safety_copy=false`. The executor makes the same
+  check before its first step and refuses the same way.
+- **With `safety_copy: false`** there is no such step, `safety_copies` is
+  empty, and the plan warns: "No copy is kept of the volume NAME before
+  deleting. Once that is done, this backup is the only copy of what was
+  there."
+- **Where.** `<data dir>/volumes-replaced/<volume>-before-restore-<UTC
+  time>.tar`, beside `wsl-replaced`. As for a replaced distribution, the
+  time in a plan's file name is the time of that plan; the result names the
+  file that was written.
+
+**What the executor does.** A replace now stops *every* container it
+replaces before it removes any (the planner's order changed: all `stop`,
+then all `remove_container`, then `remove_volume`). After the last stop and
+before the first removal, each volume to be deleted is copied: a helper
+container is made with the volume mounted **read-only**, is never started,
+`GET /containers/HELPER/archive` is streamed to the file, and the helper is
+removed — the path a backup reads a volume by. The file is made with
+`create_new`, in a folder private to the account, and is flushed and synced
+before anything is removed; a file of that name that is already there is
+never written over, and that is a failure. Nothing opens the archive: it is
+the engine's own archive of the person's own volume, and superbackup neither
+scans nor unpacks it.
+
+- **A copy that fails, stalls or is cancelled removes nothing.** No
+  container has been removed and no volume deleted at that point; what was
+  stopped is started again; a half-written file is deleted (never one this
+  run did not make). The error: "The volume NAME could not be copied to FILE
+  first, so it was not deleted and nothing was removed: …".
+- **A volume is not deleted without its copy.** `remove_volume` refuses a
+  volume for which this run holds no copy — "The volume NAME was not
+  deleted: no copy of it had been made first." — unless the engine says the
+  volume is not there.
+- **A finished copy is never deleted by superbackup**, whatever happens
+  next. The result (`containers.restored`, `result.safety_copies`) and the
+  `left` of every failure after it (`left.safety_copies`) name it, and the
+  sentence of either ends: "A copy of the volume NAME is at FILE, as it was
+  before this restore: it is not encrypted, and superbackup does not delete
+  it."
+
+**The command line.** `--no-safety-copy` (with `--replace` or
+`--replace-volumes`; a usage error elsewhere). Before the restore is sent,
+with what is removed and likewise not silenced: "Each volume is copied to a
+file first. The file is not encrypted, and superbackup never deletes it:"
+and `VOLUME -> FILE` for each; or "No copy of a deleted volume is kept
+(--no-safety-copy): this backup is then the only copy of what was in it."
+Afterwards a `Safety copy` line per file.
+
+To put a copy back by hand: the file is made the way a backup's
+`volumes/NAME.tar` is, and goes back the way every snapshot's `RESTORE.txt`
+says one does — `docker volume create NAME`, `docker container create --name
+sb-restore -v NAME:/v IMAGE`, `docker cp - sb-restore:/v < FILE`, `docker rm
+sb-restore`. **Unverified** on a real engine, like the copy itself.
+
+#### A request the daemon cannot read
+
+*The gap.* A line that did not parse as a request was answered under id 0
+with the parser's own sentence. The client matches replies by id, logged
+that one and dropped it, and the caller waited sixty seconds to be told the
+daemon had not answered. And the parser's sentence quotes the request —
+`invalid type: string "…", expected u16` — which can hold a passphrase.
+
+The daemon now reads such a line a second time, as loose JSON, for its `id`,
+and answers under it (`ipc/unread.rs`). The error is `ipc`, with the hint
+"Send `{"cmd":"schema"}` for the accepted requests.", and its message is
+built from fixed sentences and from names this build defines:
+
+| The line | The message |
+|---|---|
+| Not JSON | The request could not be read: the line is not JSON, from its character N on. (Or: it ends before it is complete.) Under id 0: there is no id to read. |
+| JSON, not an object | The request could not be read: the line is JSON, but not a JSON object. |
+| No or wrong `type`, `id`, `protocol`, `body`, `cmd` | … it has no `type`, which is `request` or `cancel` / its `id` is not a whole number that is 0 or more / its `body` is not a JSON object / … |
+| A command this build does not have | The request could not be read: it names a command this daemon does not know. The name is not repeated. |
+| A known command that does not fit | The `job.run` request could not be read: it has no `job`. / … it holds text where a boolean was expected. / … it holds a word that is not one of the choices there are (`as_new`, `replace`, …). |
+
+Of the parser's sentence only two things are used: the name of a field a
+type requires (written by the type), and what was expected (likewise); never
+what was found. As a last check, a message that would contain any text value
+of the request three characters or longer is replaced by "The request could
+not be read: it does not have the form this daemon expects." The client now
+logs only the code of an error that names no request. Nothing logs the line.
+
+Not changed: an unreadable line still costs nothing against the connection's
+rate limit, as before.
+
+#### `name` on the lifecycle events
+
+`containers.started`, `containers.stopped` and `containers.restarted` — the
+events of the `containers.start`, `.stop` and `.restart` requests — carry
+`name`, the container's name as the engine gave it, without control
+characters and cut at 80. The window's "left stopped" notice can clear
+itself on a later `containers.started` or `containers.restarted` of that
+name; it does not yet.
+
+#### What the window needs from this
+
+- Draw `privilege` checks as what they are before the confirmation, the
+  socket first as it comes; they have no control that makes them go away.
+  A `description` check blocks, and its choice is `choice=volumes_only`.
+- The safety copy is a toggle on `options.safety_copy`, on by default, shown
+  only when `replaces` holds a `volume:` key. Show `safety_copies[].file`
+  and the note; after the run, `result.safety_copies[].file`. On
+  `restore.failed`, `fields.left.safety_copies`.
+- `containers.restore_allows` events of a run are the daemon's own record
+  of the same warnings.
+- The mock (`MockHandler`) shows one `privilege` check in its `as_new` and
+  `replace` plans, and the `safety_copy` step, `safety_copies` and the
+  second `space` check in its `replace` plan.
 
 ---
 
@@ -2574,6 +2854,24 @@ Collected, so none of it is mistaken for fact.
 27. Anything in 8.13 on Linux or macOS. Written to be portable in the same
     way as 8.10 and run on Windows only; the WSL restore is refused there
     by the plan, and `save_export` and `extract` are plain file writes.
+28. From building 8.15, all of it against the pretend engine and the
+    stand-in for kopia only. Unverified on a real engine: that
+    `GET …/archive` of a volume mounted read-only in a never-started helper
+    gives the whole volume when driven by `restore` (a backup reads a volume
+    the same way; item 16); that the file it gives goes back with
+    `docker cp -` as a backup's does; that `/system/df` reports a volume's
+    size, which is what the room for a copy is checked against (an engine
+    that does not gets an `info` check and no refusal); that a create
+    request carrying `UTSMode`, `UsernsMode` or `DeviceCgroupRules` is
+    accepted as replayed; that the list of names an engine's socket goes by
+    (8.15) is complete — a socket under another name is said as an ordinary
+    folder of the computer, not as the socket; what a real `inspect`
+    document holds in `Mounts[].VolumeOptions` and `SecurityOpt` beyond the
+    shapes tested; and that one `kopia restore` of a snapshot's
+    `containers/` folder is as quick against a remote repository as it is
+    small. Unverified anywhere: a container created stopped with a restart
+    policy of `always` is believed to be started by the engine when the
+    engine next starts, whatever a restore left it as.
 
 ## 11. Evidence log
 
