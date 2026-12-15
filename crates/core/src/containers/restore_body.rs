@@ -38,10 +38,9 @@ const CONFIG_KEYS: [&str; 14] = [
 ];
 
 /// `HostConfig` fields copied as they are. `Binds`, `Mounts`,
-/// `PortBindings`, `NetworkMode`, `PidMode`, `IpcMode`, `Links` and
-/// `VolumesFrom` are copied too, after the names in them are brought up to
-/// date.
-const HOST_KEYS: [&str; 19] = [
+/// `PortBindings`, `VolumesFrom`, `Links` and the [`NAMESPACE_KEYS`] are
+/// copied too, after the names in them are brought up to date.
+const HOST_KEYS: [&str; 20] = [
     "RestartPolicy",
     "Privileged",
     "CapAdd",
@@ -59,9 +58,79 @@ const HOST_KEYS: [&str; 19] = [
     "LogConfig",
     "SecurityOpt",
     "Devices",
+    "DeviceCgroupRules",
     "Ulimits",
     "Sysctls",
 ];
+
+/// The namespaces a container can be told to take from somewhere else.
+/// `host` is the computer's own; `container:NAME` is another container's,
+/// and that name is brought up to date.
+const NAMESPACE_KEYS: [&str; 5] = ["NetworkMode", "PidMode", "IpcMode", "UTSMode", "UsernsMode"];
+
+/// `HostConfig` fields copied after the names in them are brought up to
+/// date. With [`HOST_KEYS`] and [`NAMESPACE_KEYS`] this is every field of
+/// `HostConfig` a create request ever carries.
+#[cfg(test)]
+const RENAMED_HOST_KEYS: [&str; 5] = ["Binds", "Mounts", "PortBindings", "VolumesFrom", "Links"];
+
+/// Every `HostConfig` field a create request can carry.
+///
+/// [`super::powers`] says of each one either what it lets a container do or
+/// that it lets it do nothing, and a test there fails for a field added here
+/// that it has no answer for.
+#[cfg(test)]
+pub(crate) fn replayed_host_keys() -> Vec<&'static str> {
+    HOST_KEYS.iter().chain(&NAMESPACE_KEYS).chain(&RENAMED_HOST_KEYS).copied().collect()
+}
+
+/// What one entry of `HostConfig.Binds` mounts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BindSource<'a> {
+    /// A named volume, and what follows its name: `/path` or `/path:ro`.
+    Volume { name: &'a str, rest: &'a str },
+    /// A path inside the container and nothing else: the engine makes a
+    /// volume for it.
+    Anonymous,
+    /// A path on the computer the engine runs on, and what follows it.
+    Host { source: &'a str, rest: &'a str },
+}
+
+/// Read one entry of `HostConfig.Binds` the way an engine does.
+///
+/// `windows` is whether the container is a Windows one: only there is
+/// `C:\data:C:\data` a folder of the computer. Anywhere else `c:/data` is the
+/// volume `c`, mounted at `/data`.
+pub(crate) fn bind_source(text: &str, windows: bool) -> BindSource<'_> {
+    let bytes = text.as_bytes();
+    let drive = windows
+        && bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    if drive {
+        return match text[2..].find(':') {
+            Some(at) => BindSource::Host { source: &text[..at + 2], rest: &text[at + 3..] },
+            None => BindSource::Host { source: text, rest: "" },
+        };
+    }
+    match text.split_once(':') {
+        Some((source, rest)) if valid_volume_name(source) && !rest.is_empty() => {
+            BindSource::Volume { name: source, rest }
+        }
+        Some((source, rest)) => BindSource::Host { source, rest },
+        None if text.starts_with('/') => BindSource::Anonymous,
+        None => BindSource::Host { source: text, rest: "" },
+    }
+}
+
+/// Whether a recorded container is a Windows one.
+pub(crate) fn is_windows(inspect: &Value) -> bool {
+    inspect
+        .get("Platform")
+        .and_then(Value::as_str)
+        .is_some_and(|os| os.eq_ignore_ascii_case("windows"))
+}
 
 /// The labels Compose reads to decide which containers are its own.
 const COMPOSE_LABELS: &str = "com.docker.compose.";
@@ -166,15 +235,19 @@ pub fn container_body(inspect: &Value, spec: &ContainerSpec) -> Result<Container
     // --- volumes -------------------------------------------------------------
     let mut bind_count = 0;
     let mut binds: Vec<Value> = Vec::new();
+    let windows = is_windows(inspect);
     for bind in host.get("Binds").and_then(Value::as_array).into_iter().flatten() {
         let Some(text) = bind.as_str() else { continue };
-        let (source, rest) = text.split_once(':').unwrap_or((text, ""));
-        if valid_volume_name(source) && !rest.is_empty() {
-            let name = spec.volumes.get(source).map(String::as_str).unwrap_or(source);
-            binds.push(Value::String(format!("{name}:{rest}")));
-        } else {
-            bind_count += 1;
-            binds.push(bind.clone());
+        match bind_source(text, windows) {
+            BindSource::Volume { name, rest } => {
+                let name = spec.volumes.get(name).map(String::as_str).unwrap_or(name);
+                binds.push(Value::String(format!("{name}:{rest}")));
+            }
+            BindSource::Anonymous => binds.push(bind.clone()),
+            BindSource::Host { .. } => {
+                bind_count += 1;
+                binds.push(bind.clone());
+            }
         }
     }
     for (volume, destination) in &spec.anonymous {
@@ -238,7 +311,7 @@ pub fn container_body(inspect: &Value, spec: &ContainerSpec) -> Result<Container
         let bare = reference.trim_start_matches('/');
         spec.containers.get(bare).cloned().unwrap_or_else(|| bare.to_string())
     };
-    for key in ["NetworkMode", "PidMode", "IpcMode"] {
+    for key in NAMESPACE_KEYS {
         let Some(mode) = host.get(key).and_then(Value::as_str) else { continue };
         let mode = match mode.strip_prefix("container:") {
             Some(reference) => format!("container:{}", other(reference)),

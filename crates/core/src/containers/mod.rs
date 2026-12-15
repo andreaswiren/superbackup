@@ -30,6 +30,7 @@
 //! | [`journal`] | Remembers which containers a run stopped, across a crash | one file |
 //! | [`wsl`] | Reads WSL's listing and registry, builds `wsl.exe` command lines | reads only; **executes nothing** |
 //! | [`term`] | Builds the command line for "open terminal" | no — pure |
+//! | [`powers`] | Says what a recorded container would be allowed to do, before it is made | reads the staged descriptions |
 //! | [`view`] | Decides what of all this may be told to another process | no — pure |
 //! | [`host`] | Looks at the real machine: finds engines, runs the two read-only `wsl.exe` calls | reads only |
 //!
@@ -48,6 +49,7 @@ pub mod host;
 pub mod journal;
 pub mod manifest;
 pub mod plan;
+pub mod powers;
 pub mod restore;
 pub mod restore_body;
 pub mod tarsafe;
