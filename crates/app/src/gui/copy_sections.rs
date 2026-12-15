@@ -1340,15 +1340,13 @@ pub mod restore {
     pub const SAFETY_COPY: &str = "Export what is there now to a file first";
     pub const SAFETY_COPY_NOTE: &str =
         "The file stays on this PC. It is not encrypted, and superbackup never deletes it.";
-    pub fn safety_copy_at(path: &str) -> String {
-        format!("It goes to {path}. That file is not encrypted, and superbackup never deletes it.")
-    }
     pub const SAFETY_COPY_OFF: &str =
         "Unticked, nothing is kept of what is there now.";
     pub const FILE: &str = "File to write";
     pub const FILE_NOTE: &str = "A file that does not exist yet, in a folder that does, given in full.";
 
     // -- what the background service says -------------------------------------
+    pub const WHAT_IS_RESTORED: &str = "What is restored";
     pub const CREATED: &str = "What will be created";
     pub const CHANGED: &str = "What will be removed and created";
     pub const STEPS: &str = "What will happen";
@@ -1391,9 +1389,6 @@ pub mod restore {
     }
     pub fn left_stopped(names: &str) -> String {
         format!("Created and left stopped: {names}.")
-    }
-    pub fn engine_bytes(bytes: &str) -> String {
-        format!("Writes {bytes} to the engine.")
     }
     pub fn from(name: &str) -> String {
         format!("from {name}")
@@ -1443,16 +1438,17 @@ pub mod restore {
 
     // -- the bar -----------------------------------------------------------------
     pub const EFFECT_AS_NEW: &str = "This restore only adds. Nothing that exists is changed.";
-    pub const EFFECT_REPLACE: &str = "This restore removes what is listed under the red heading, then puts the snapshot in its place.";
+    pub const EFFECT_REPLACE: &str =
+        "This restore removes what is there now, then puts the snapshot in its place.";
     pub const EFFECT_VOLUMES: &str = "This restore adds volumes. Nothing that exists is changed.";
-    pub const EFFECT_VOLUMES_OVER: &str = "This restore deletes the volumes listed under the red heading, then puts the snapshot's in their place.";
+    pub const EFFECT_VOLUMES_OVER: &str = "This restore deletes the existing volumes of the same names, then puts the snapshot's in their place.";
     pub const EFFECT_IMAGES: &str =
         "This restore loads images. No container or volume is created or changed.";
     pub const EFFECT_EXTRACT: &str =
         "This restore writes files to a folder. Nothing on any engine is touched.";
     pub const EFFECT_WSL_AS_NEW: &str =
         "This restore adds one distribution. What is installed now is not changed.";
-    pub const EFFECT_WSL_REPLACE: &str = "This restore unregisters the distribution named under the red heading and imports the snapshot in its place.";
+    pub const EFFECT_WSL_REPLACE: &str = "This restore unregisters the distribution that is there now, then imports the snapshot in its place.";
     pub const EFFECT_WSL_SAVE: &str = "This writes one file. Nothing in WSL is touched.";
     pub const CANCEL: &str = "Cancel";
     pub const GO_AS_NEW: &str = "Restore as new containers";

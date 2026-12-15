@@ -1523,8 +1523,11 @@ impl App {
                                 });
                             }
                             // The action column has no name: its button says
-                            // what it does.
-                            header.col(|_| {});
+                            // what it does. The rule under the header still
+                            // runs the table's width.
+                            header.col(|ui| {
+                                widgets::table_header(ui, "", None);
+                            });
                         })
                         .body(|body| {
                             let rows = &self.screens.backup.snapshots.rows;

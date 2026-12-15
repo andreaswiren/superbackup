@@ -204,6 +204,14 @@ impl Answer {
         }
     }
 
+    /// Where the daemon would put a copy of what a restore removes.
+    pub fn safety_copy(&self) -> Option<&str> {
+        match self {
+            Answer::Containers(_) => None,
+            Answer::Wsl(plan) => plan.safety_copy.as_deref(),
+        }
+    }
+
     fn keys(&self) -> Vec<String> {
         self.replaces().iter().map(|row| row.key.clone()).collect()
     }
@@ -1503,12 +1511,26 @@ impl App {
                             }
                             ui.add_space(space::L);
                         }
+                        // Where it had already removed something, running it
+                        // again is what finishes the job (`CONTAINERS.md`
+                        // §8.13). Otherwise nothing is missing, and closing
+                        // is as good a way on.
+                        let unfinished =
+                            run.left().is_some_and(|left| !left.removed.is_empty());
                         ui.horizontal(|ui| {
-                            if Button::primary(say::AGAIN).show(ui).clicked() {
+                            if unfinished && Button::primary(say::AGAIN).show(ui).clicked() {
                                 pressed.rerun = true;
                             }
-                            if Button::ghost(say::CLOSE).show(ui).clicked() {
+                            let close = if unfinished {
+                                Button::ghost(say::CLOSE)
+                            } else {
+                                Button::primary(say::CLOSE)
+                            };
+                            if close.show(ui).clicked() {
                                 pressed.close = true;
+                            }
+                            if !unfinished && Button::secondary(say::AGAIN).show(ui).clicked() {
+                                pressed.rerun = true;
                             }
                         });
                     }
@@ -1844,13 +1866,12 @@ fn container_values(ui: &mut Ui, form: &mut ContainersForm, focus: Option<Focus>
 fn distro_options(ui: &mut Ui, open: &mut Open) {
     let focus = open.focus.take();
     // What the plan on screen says the empty fields come out as.
-    let (name, location, safety) = match open.planned() {
+    let (name, location) = match open.planned() {
         Some(Answer::Wsl(plan)) => (
             Some(plan.name.clone()).filter(|n| !n.is_empty()),
             Some(plan.location.clone()).filter(|l| !l.is_empty()),
-            plan.safety_copy.clone(),
         ),
-        _ => (None, None, None),
+        _ => (None, None),
     };
     let form = &mut open.distro;
     let choice = form.choice;
@@ -1862,7 +1883,7 @@ fn distro_options(ui: &mut Ui, open: &mut Open) {
                     body: &str| {
         let danger = this == WslRestoreChoice::Replace;
         let clicked = option_card(ui, choice == this, danger, title, body, |ui| {
-            distro_values(ui, form, focus, name.as_deref(), location.as_deref(), safety.as_deref());
+            distro_values(ui, form, focus, name.as_deref(), location.as_deref());
         });
         if clicked {
             pick = Some(this);
@@ -1883,7 +1904,6 @@ fn distro_values(
     focus: Option<Focus>,
     name: Option<&str>,
     location: Option<&str>,
-    safety: Option<&str>,
 ) {
     if !form.imports() {
         path_field(ui, say::FILE, say::FILE_NOTE, &mut form.target, choose_tar);
@@ -1917,12 +1937,8 @@ fn distro_values(
     );
     widgets::checkbox(ui, &mut form.start, say::WSL_START, Some(say::WSL_START_NOTE), true);
     if form.choice == WslRestoreChoice::Replace {
-        let note = match (form.safety_copy, safety) {
-            (false, _) => say::SAFETY_COPY_OFF.to_string(),
-            (true, Some(path)) => say::safety_copy_at(&shown(path)),
-            (true, None) => say::SAFETY_COPY_NOTE.to_string(),
-        };
-        widgets::checkbox(ui, &mut form.safety_copy, say::SAFETY_COPY, Some(&note), true);
+        let note = if form.safety_copy { say::SAFETY_COPY_NOTE } else { say::SAFETY_COPY_OFF };
+        widgets::checkbox(ui, &mut form.safety_copy, say::SAFETY_COPY, Some(note), true);
     }
 }
 
@@ -2022,7 +2038,7 @@ fn plan_panel(ui: &mut Ui, open: &mut Open, gate: &Gate, pressed: &mut Pressed) 
                 ui.add_space(space::L);
             }
             if let Some(word) = answer.confirm_word() {
-                consent(ui, &t, answer.replaces(), &word, &mut typed);
+                consent(ui, &t, answer.replaces(), answer.safety_copy(), &word, &mut typed);
                 ui.add_space(space::L);
             }
             match answer {
@@ -2035,7 +2051,14 @@ fn plan_panel(ui: &mut Ui, open: &mut Open, gate: &Gate, pressed: &mut Pressed) 
 }
 
 /// Exactly what the plan on screen removes, and the field that confirms it.
-fn consent(ui: &mut Ui, t: &Tokens, rows: &[ReplaceRow], word: &str, typed: &mut String) {
+fn consent(
+    ui: &mut Ui,
+    t: &Tokens,
+    rows: &[ReplaceRow],
+    safety_copy: Option<&str>,
+    word: &str,
+    typed: &mut String,
+) {
     egui::Frame::new()
         .fill(t.danger.tint_bg)
         .stroke(Stroke::new(1.0_f32, t.danger.mark))
@@ -2049,6 +2072,17 @@ fn consent(ui: &mut Ui, t: &Tokens, rows: &[ReplaceRow], word: &str, typed: &mut
             ui.add_space(space::XS);
             for row in rows {
                 plan_line(ui, Icon::MinusCircle, t.danger.mark, &shown(&row.text), Type::Small);
+            }
+            // Where what is there now is kept, when the daemon keeps it.
+            if let Some(path) = safety_copy {
+                ui.add_space(space::XS);
+                plan_line(
+                    ui,
+                    Icon::Archive,
+                    t.text_secondary,
+                    &say::safety_copy(&shown(path)),
+                    Type::Small,
+                );
             }
             ui.add_space(space::M);
             let label = say::type_to_confirm(word);
@@ -2153,7 +2187,8 @@ fn items(ui: &mut Ui, rows: &[PlanItem]) {
         };
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(14.0, 18.0), Sense::hover());
+            let line = ui.spacing().interact_size.y;
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(14.0, line), Sense::hover());
             ui.painter().text(
                 rect.center(),
                 Align2::CENTER_CENTER,
@@ -2282,7 +2317,7 @@ fn containers_plan(
 }
 
 fn wsl_plan(ui: &mut Ui, plan: &WslRestorePlanReply, open: &Open, pressed: &mut Pressed) {
-    heading(ui, say::STEPS);
+    heading(ui, say::WHAT_IS_RESTORED);
     if !plan.distro.is_empty() {
         fact(ui, &say::wsl_holds(&shown(&plan.distro)));
     }
@@ -2318,40 +2353,9 @@ fn wsl_plan(ui: &mut Ui, plan: &WslRestorePlanReply, open: &Open, pressed: &mut 
     if let Some(need) = plan.location_bytes.filter(|_| !plan.location.is_empty()) {
         room(ui, &plan.checks, need, plan.location_free_bytes, &plan.location);
     }
-    if let Some(path) = &plan.safety_copy {
-        let t = theme::tokens(ui.ctx());
-        plan_line(ui, Icon::Archive, t.text_muted, &say::safety_copy(&shown(path)), Type::Small);
-    }
     sentences(ui, &plan.warnings, &plan.notes);
-    // Numbered, because the order is what matters here. The heading is
-    // above the facts; the steps follow them without one of their own.
-    numbered(ui, &plan.steps);
+    steps(ui, &plan.steps);
     checks(ui, &plan.checks, open, pressed);
-}
-
-/// The steps without their heading: for the panel that is headed by it.
-fn numbered(ui: &mut Ui, rows: &[RestoreStepRow]) {
-    if rows.is_empty() {
-        return;
-    }
-    let t = theme::tokens(ui.ctx());
-    ui.add_space(space::M);
-    for (index, step) in rows.iter().enumerate() {
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(18.0, 18.0), Sense::hover());
-            ui.painter().text(
-                rect.right_center(),
-                Align2::RIGHT_CENTER,
-                (index + 1).to_string(),
-                Type::MonoSmall.font(),
-                t.text_muted,
-            );
-            ui.add_space(10.0);
-            widgets::paragraph(ui, shown(&step.text), Type::Small, t.text_secondary);
-        });
-        ui.add_space(space::XS);
-    }
 }
 
 // -- a run ----------------------------------------------------------------------
@@ -2569,7 +2573,13 @@ fn said(ui: &mut Ui, run: &Run) {
     }
     let t = theme::tokens(ui.ctx());
     heading(ui, say::SAID);
+    let mut before: Option<&str> = None;
     for event in &run.events {
+        // The daemon ends a restore with the sentence it has just said
+        // about what was restored.
+        if before.replace(event.message.as_str()) == Some(event.message.as_str()) {
+            continue;
+        }
         let (icon, colour) = match event.severity {
             Severity::Error => (Icon::OctagonX, t.danger.mark),
             Severity::Warning => (Icon::AlertTriangle, t.warning.mark),

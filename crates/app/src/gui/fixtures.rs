@@ -1657,7 +1657,7 @@ pub fn restore_plan_as_new() -> superbackup_core::ipc::protocol::ContainerRestor
             None,
         ),
     ];
-    plan.steps = vec![plan_step("stage", "", &format!("Fetch 1.1 GiB of the backup into {dir}"))];
+    plan.steps = vec![plan_step("stage", "", &format!("Fetch 1.1 GB of the backup into {dir}"))];
     for volume in
         ["proxyman_data-restored", "proxyman_certs-restored", "proxyman_haproxy-run-restored"]
     {
@@ -1729,14 +1729,14 @@ pub fn restore_plan_as_new() -> superbackup_core::ipc::protocol::ContainerRestor
             "space",
             "ok",
             &dir,
-            &format!("1.1 GiB is needed in {dir} to fetch the backup; 412 GiB is free."),
+            &format!("1.1 GB is needed in {dir} to fetch the backup; 412.0 GB is free."),
             &[],
         ),
         plan_check(
             "space",
             "info",
             ENGINE,
-            "About 1.1 GiB is written onto the engine. An engine does not say how much room it \
+            "About 1.1 GB is written onto the engine. An engine does not say how much room it \
              has, so that is not checked.",
             &[],
         ),
@@ -1781,7 +1781,7 @@ pub fn restore_plan_replace() -> superbackup_core::ipc::protocol::ContainerResto
         ),
     ];
     plan.steps = vec![
-        plan_step("stage", "", &format!("Fetch 1.1 GiB of the backup into {dir}")),
+        plan_step("stage", "", &format!("Fetch 1.1 GB of the backup into {dir}")),
         plan_step("stop", "proxyman-dev-1", "Stop proxyman-dev-1, which is being replaced"),
         plan_step(
             "remove_container",
@@ -1828,7 +1828,7 @@ pub fn restore_plan_replace() -> superbackup_core::ipc::protocol::ContainerResto
             "space",
             "ok",
             &dir,
-            &format!("1.1 GiB is needed in {dir} to fetch the backup; 412 GiB is free."),
+            &format!("1.1 GB is needed in {dir} to fetch the backup; 412.0 GB is free."),
             &[],
         ),
     ];
@@ -1896,7 +1896,7 @@ pub fn restore_plan_extract() -> superbackup_core::ipc::protocol::ContainerResto
         plan_item("+", "file", "RESTORE.txt", None, "as recorded", None),
     ];
     plan.steps = vec![
-        plan_step("stage", "", &format!("Fetch 1.1 GiB of the backup into {dir}")),
+        plan_step("stage", "", &format!("Fetch 1.1 GB of the backup into {dir}")),
         plan_step(
             "write_folder",
             "volumes/proxyman_data",
@@ -1923,7 +1923,7 @@ pub fn restore_plan_extract() -> superbackup_core::ipc::protocol::ContainerResto
             "space",
             "ok",
             &dir,
-            &format!("1.1 GiB is needed in {dir} to fetch the backup; 412 GiB is free."),
+            &format!("1.1 GB is needed in {dir} to fetch the backup; 412.0 GB is free."),
             &[],
         ),
     ];
@@ -1962,7 +1962,7 @@ pub fn restore_plan_refused() -> superbackup_core::ipc::protocol::ContainerResto
             "space",
             "ok",
             &dir,
-            &format!("1.1 GiB is needed in {dir} to fetch the backup; 412 GiB is free."),
+            &format!("1.1 GB is needed in {dir} to fetch the backup; 412.0 GB is free."),
             &[],
         ),
     ];
@@ -2019,7 +2019,7 @@ pub fn wsl_restore_plan(replace: bool) -> superbackup_core::ipc::protocol::WslRe
         opens_as: Some("andreas".into()),
         ..Default::default()
     };
-    plan.steps.push(plan_step("stage", "", &format!("Fetch the export file (4.1 GiB) into {dir}")));
+    plan.steps.push(plan_step("stage", "", &format!("Fetch the export file (4.1 GB) into {dir}")));
     if replace {
         let safety = wsl_safety_copy();
         plan.steps.push(plan_step(
@@ -2095,7 +2095,7 @@ pub fn wsl_restore_plan(replace: bool) -> superbackup_core::ipc::protocol::WslRe
         "space",
         "ok",
         &dir,
-        &format!("4.1 GiB is needed in {dir} to fetch the export file; 412 GiB is free."),
+        &format!("4.1 GB is needed in {dir} to fetch the export file; 412.0 GB is free."),
         &[],
     ));
     plan.checks.push(plan_check(
@@ -2103,7 +2103,7 @@ pub fn wsl_restore_plan(replace: bool) -> superbackup_core::ipc::protocol::WslRe
         "ok",
         &location,
         &format!(
-            "Its disk needs about 6.2 GiB in {location}; 412 GiB is free there. The staging copy \
+            "Its disk needs about 6.2 GB in {location}; 412.0 GB is free there. The staging copy \
              is deleted afterwards."
         ),
         &[],
@@ -2138,7 +2138,7 @@ pub fn restore_running_events() -> Vec<Event> {
             .with_field("choice", "as_new"),
             71,
         ),
-        phase("stage", "Fetching 1.1 GiB of the backup", 70),
+        phase("stage", "Fetching 1.1 GB of the backup", 70),
         phase("volumes", "Creating the volume proxyman_data-restored", 22),
         restore_event(
             Event::info(
@@ -2190,7 +2190,7 @@ pub fn restore_done_events() -> Vec<Event> {
             reason: "a port it publishes is in use".into(),
         }],
         warnings: Vec::new(),
-        notes: vec!["proxyman-dev-1 had written 38 MiB outside its volumes. That was never in \
+        notes: vec!["proxyman-dev-1 had written 38.0 MB outside its volumes. That was never in \
                      the backup and does not come back."
             .into()],
     };
