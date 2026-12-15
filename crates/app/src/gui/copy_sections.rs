@@ -1227,11 +1227,345 @@ pub mod backup {
     pub fn snapshots_count(n: usize) -> String {
         count(n, "snapshot", "snapshots")
     }
-    pub const SNAPSHOTS_RESTORE_NOTE: &str = "Restoring is done from a terminal for now: superbackup containers restore-plan, or superbackup wsl restore-plan, shows what would happen before anything is changed. Each snapshot also carries a RESTORE.txt with the commands that put it back by hand.";
+    pub const SNAPSHOTS_RESTORE_NOTE: &str = "Restore… shows what a restore would do before anything is changed. Each snapshot also carries a RESTORE.txt with the commands that put it back by hand.";
     pub fn holds_containers(n: &str, names: &str) -> String {
         match n {
             "1" => format!("1 container: {names}"),
             n => format!("{n} containers: {names}"),
         }
+    }
+}
+
+/// Putting a containers or WSL backup back from the window
+/// (`SECTIONS_SPEC.md` §8 and §9.4; frames S9 and S12).
+///
+/// What a restore would create, remove, start and check is the background
+/// service's answer and is drawn in its words: none of it has a string here.
+/// What is here is the page around it: the choices, the headings, why the
+/// button cannot be pressed, and the names of the steps of a run.
+pub mod restore {
+    // -- the ways in ---------------------------------------------------------
+    pub const RESTORE: &str = "Restore…";
+    pub const NO_JOB: &str = "The job that made this snapshot no longer exists, so it cannot be restored from here";
+
+    // -- the page ------------------------------------------------------------
+    pub const TITLE_CONTAINERS: &str = "Restore containers";
+    pub const TITLE_WSL: &str = "Restore a distribution";
+    pub fn title(job: &str, when: &str) -> String {
+        format!("{job} · {when}")
+    }
+    pub fn title_newest(job: &str) -> String {
+        format!("{job} · newest snapshot")
+    }
+    pub const NOTHING_OPEN: &str = "No restore is open";
+    pub const NOTHING_OPEN_BODY: &str =
+        "A restore starts from a snapshot. Choose one under Snapshots.";
+    pub const TO_SNAPSHOTS: &str = "Go to Snapshots";
+
+    // -- which snapshot --------------------------------------------------------
+    pub const SNAPSHOT: &str = "Snapshot";
+    pub fn snapshot_note(job: &str) -> String {
+        format!("What {job} has stored, newest first.")
+    }
+    pub fn snapshot_line(size: &str, destination: &str) -> String {
+        format!("{size} · {destination}")
+    }
+    pub const NEWEST: &str = "The newest snapshot";
+    pub fn newest_body(job: &str) -> String {
+        format!("Of the job {job}. Which one that is, and when it was taken, is part of what the background service says about this restore.")
+    }
+
+    // -- what to restore: containers (S9) ------------------------------------
+    pub const WHAT: &str = "What to restore";
+    pub const ONLY: &str = "Which containers";
+    pub const ONLY_NOTE: &str = "Untick a container to leave it out of this restore.";
+    pub const ONLY_NONE: &str = "Tick at least one container.";
+    pub const AS_NEW: &str = "As new containers";
+    pub const AS_NEW_BODY: &str = "Creates what is in the snapshot beside what exists, with its own copies of the volumes. A name that is taken gets an ending. Nothing that exists is changed.";
+    pub const REPLACE: &str = "Replace what is there";
+    pub const REPLACE_BODY: &str = "Stops and removes each container of the same name, deletes its volumes, and puts the snapshot in their place. Everything written since the snapshot was taken is lost. Asks you to type a name first.";
+    pub const DESTRUCTIVE: &str = "Destructive";
+    pub const VOLUMES_ONLY: &str = "Volumes only";
+    pub const VOLUMES_ONLY_BODY: &str =
+        "Puts the volumes back, into new volumes or over the ones that exist. No container is created.";
+    pub const VOLUMES_NEW: &str = "Into new volumes";
+    pub const VOLUMES_OVER: &str = "Over the volumes that exist";
+    pub const VOLUMES_OVER_BODY: &str =
+        "Deletes each existing volume of the same name first. Asks you to type a name first.";
+    pub const IMAGES_ONLY: &str = "Images only";
+    pub const IMAGES_ONLY_BODY: &str =
+        "Loads the images the snapshot holds back into the engine. No container or volume is created.";
+    pub const EXTRACT: &str = "Extract files to a folder";
+    pub const EXTRACT_BODY: &str = "Writes the volume contents, the configuration and the compose files to a folder on this PC. Needs no Docker engine.";
+    pub const CONTAINER_SUFFIX: &str = "A container whose name is taken gets the ending";
+    pub const VOLUME_SUFFIX: &str = "A volume whose name is taken gets the ending";
+    pub const START: &str = "Start what was running when it was backed up";
+    pub const START_NOTE: &str = "Unticked, everything is created stopped, for you to look at first.";
+    pub const PULL: &str = "Let the engine download an image that is not in the backup";
+    pub const PORTS: &str = "Publish on other ports";
+    pub const PORTS_NOTE: &str = "A port as the snapshot recorded it, and the port to publish it on instead.";
+    pub const PORT_FROM: &str = "Port in the snapshot";
+    pub const PORT_TO: &str = "Publish it on";
+    pub const PORT_ADD: &str = "Add a port";
+    pub const PORT_REMOVE: &str = "Remove this port";
+    pub const PORT_NOT_NUMBER: &str =
+        "A port is a number from 1 to 65535. A row is left out until both of its ports are.";
+    pub const FOLDER: &str = "Folder";
+    pub const FOLDER_NOTE: &str = "A new folder, or an empty one, given in full.";
+    pub const BROWSE: &str = "Browse…";
+    pub const ENGINE: &str = "Restore onto";
+    pub const ENGINE_SAME: &str = "The engine it was backed up on";
+
+    // -- what to restore: a distribution (S12) -------------------------------
+    pub const WSL_AS_NEW: &str = "As a new distribution";
+    pub const WSL_AS_NEW_BODY: &str = "Imports the snapshot under a name nothing has, in a folder of its own. What is installed now is not touched and keeps running.";
+    pub const WSL_REPLACE: &str = "Replace the distribution";
+    pub const WSL_REPLACE_BODY: &str = "Unregisters the distribution of that name, which deletes its disk, and imports the snapshot in its place. Everything changed inside it since the snapshot was taken is deleted. Asks you to type its name first.";
+    pub const WSL_SAVE: &str = "Save the export file";
+    pub const WSL_SAVE_BODY: &str = "Writes the snapshot's export, a tar file, to this PC, to import by hand or on another PC with wsl --import. Needs no WSL.";
+    pub const NAME: &str = "Name";
+    pub const NAME_NOTE: &str = "Left empty, the background service chooses one.";
+    pub fn name_default(name: &str) -> String {
+        format!("Left empty, it is {name}.")
+    }
+    pub const LOCATION: &str = "Folder for its disk";
+    pub const LOCATION_NOTE: &str = "Left empty, the background service chooses one.";
+    pub fn location_default(location: &str) -> String {
+        format!("Left empty, it is {location}.")
+    }
+    pub const DEFAULT_USER: &str = "Open it as the user it opened as when it was backed up";
+    pub const DEFAULT_USER_NOTE: &str = "An imported distribution opens as root otherwise.";
+    pub const WSL_START: &str = "Start it once when it is imported";
+    pub const WSL_START_NOTE: &str = "To see that it boots.";
+    pub const SAFETY_COPY: &str = "Export what is there now to a file first";
+    pub const SAFETY_COPY_NOTE: &str =
+        "The file stays on this PC. It is not encrypted, and superbackup never deletes it.";
+    pub fn safety_copy_at(path: &str) -> String {
+        format!("It goes to {path}. That file is not encrypted, and superbackup never deletes it.")
+    }
+    pub const SAFETY_COPY_OFF: &str =
+        "Unticked, nothing is kept of what is there now.";
+    pub const FILE: &str = "File to write";
+    pub const FILE_NOTE: &str = "A file that does not exist yet, in a folder that does, given in full.";
+
+    // -- what the background service says -------------------------------------
+    pub const CREATED: &str = "What will be created";
+    pub const CHANGED: &str = "What will be removed and created";
+    pub const STEPS: &str = "What will happen";
+    pub const CHECKS: &str = "Checked before anything is written";
+    pub const PLAN_ASKING: &str = "Asking the background service…";
+    pub const PLAN_NEEDS_FOLDER: &str =
+        "Choose a folder and the background service says what would be written there.";
+    pub const PLAN_NEEDS_FILE: &str =
+        "Choose a file and the background service says what would be written.";
+    pub fn plan_failed(reason: &str) -> String {
+        format!("The background service could not say what this restore would do: {reason}")
+    }
+    pub const PLAN_AGAIN: &str = "Ask again";
+    pub const REFUSED: &str = "This restore cannot be started";
+    pub const LOCKED: &str = "The vault is locked";
+    pub const LOCKED_BODY: &str =
+        "A restore reads the destination, and that needs the vault unlocked.";
+    pub const UNLOCK: &str = "Unlock…";
+    pub const NO_SERVICE: &str = "The background service is not answering";
+    pub const NO_SERVICE_BODY: &str =
+        "It is what restores. What a restore would do is shown when it answers again.";
+    pub fn holds(summary: &str) -> String {
+        format!("Holds {summary}.")
+    }
+    pub fn taken(when: &str, snapshot: &str) -> String {
+        format!("Taken {when}. Snapshot {snapshot}.")
+    }
+    pub fn backed_up_on(engine: &str) -> String {
+        format!("Backed up on {engine}.")
+    }
+    pub fn restoring_to(engine: &str, same: bool) -> String {
+        if same {
+            format!("Restoring onto {engine}, the engine it was backed up on.")
+        } else {
+            format!("Restoring onto {engine}, which is not the engine it was backed up on.")
+        }
+    }
+    pub fn starts(names: &str) -> String {
+        format!("Started when it is done: {names}.")
+    }
+    pub fn left_stopped(names: &str) -> String {
+        format!("Created and left stopped: {names}.")
+    }
+    pub fn engine_bytes(bytes: &str) -> String {
+        format!("Writes {bytes} to the engine.")
+    }
+    pub fn from(name: &str) -> String {
+        format!("from {name}")
+    }
+    pub fn wsl_holds(distro: &str) -> String {
+        format!("Holds the distribution {distro}.")
+    }
+    pub fn wsl_versions(then: &str, now: &str) -> String {
+        format!("Exported with WSL {then}. This PC has WSL {now}.")
+    }
+    pub fn wsl_as(name: &str) -> String {
+        format!("Registered as {name}.")
+    }
+    pub fn wsl_disk(location: &str) -> String {
+        format!("Its disk goes in {location}.")
+    }
+    pub fn wsl_file(location: &str) -> String {
+        format!("Written to {location}.")
+    }
+    pub fn wsl_opens_as(user: &str) -> String {
+        format!("Opens as {user}.")
+    }
+    pub fn wsl_sizes(archive: &str, disk: &str) -> String {
+        format!("The export is {archive}. The disk it was made from held {disk}.")
+    }
+    pub fn wsl_archive(archive: &str) -> String {
+        format!("The export is {archive}.")
+    }
+    pub fn room(need: &str, dir: &str) -> String {
+        format!("Needs {need} of room in {dir}")
+    }
+    pub fn room_free(free: &str) -> String {
+        format!("{free} is free there")
+    }
+    pub fn safety_copy(path: &str) -> String {
+        format!("What is there now is exported to {path} first. That file is not encrypted, and superbackup never deletes it.")
+    }
+
+    // -- consent ---------------------------------------------------------------
+    pub const REMOVES: &str = "This restore removes what is there now";
+    pub const REMOVES_NOTE: &str = "Exactly this, and there is no undo:";
+    /// What is typed when no one name stands for what is removed.
+    pub const CONFIRM_WORD: &str = "replace";
+    pub fn type_to_confirm(word: &str) -> String {
+        format!("Type {word} to confirm")
+    }
+
+    // -- the bar -----------------------------------------------------------------
+    pub const EFFECT_AS_NEW: &str = "This restore only adds. Nothing that exists is changed.";
+    pub const EFFECT_REPLACE: &str = "This restore removes what is listed under the red heading, then puts the snapshot in its place.";
+    pub const EFFECT_VOLUMES: &str = "This restore adds volumes. Nothing that exists is changed.";
+    pub const EFFECT_VOLUMES_OVER: &str = "This restore deletes the volumes listed under the red heading, then puts the snapshot's in their place.";
+    pub const EFFECT_IMAGES: &str =
+        "This restore loads images. No container or volume is created or changed.";
+    pub const EFFECT_EXTRACT: &str =
+        "This restore writes files to a folder. Nothing on any engine is touched.";
+    pub const EFFECT_WSL_AS_NEW: &str =
+        "This restore adds one distribution. What is installed now is not changed.";
+    pub const EFFECT_WSL_REPLACE: &str = "This restore unregisters the distribution named under the red heading and imports the snapshot in its place.";
+    pub const EFFECT_WSL_SAVE: &str = "This writes one file. Nothing in WSL is touched.";
+    pub const CANCEL: &str = "Cancel";
+    pub const GO_AS_NEW: &str = "Restore as new containers";
+    pub const GO_REPLACE: &str = "Replace and restore";
+    pub const GO_VOLUMES: &str = "Restore volumes";
+    pub const GO_VOLUMES_OVER: &str = "Replace volumes";
+    pub const GO_IMAGES: &str = "Load images";
+    pub const GO_EXTRACT: &str = "Extract files";
+    pub const GO_WSL_AS_NEW: &str = "Restore as a new distribution";
+    pub const GO_WSL_REPLACE: &str = "Replace the distribution";
+    pub const GO_WSL_SAVE: &str = "Save the export file";
+    pub const SERVICE_GONE: &str =
+        "The background service is not answering, so nothing can be restored";
+    pub const LOCKED_SHORT: &str = "Unlock the vault to restore";
+    pub const WAITING_FOR_PLAN: &str = "Waiting to hear what this restore would do";
+    pub const NO_PLAN: &str = "The background service has not said what this restore would do";
+    pub const REFUSED_SHORT: &str = "This restore cannot be started: the reason is on the page";
+    pub fn unconfirmed(word: &str) -> String {
+        format!("Type {word} under the red heading to confirm what is removed")
+    }
+    pub const NEEDS_FOLDER: &str = "Choose a folder first";
+    pub const NEEDS_FILE: &str = "Choose the file to write first";
+    pub const NEEDS_CONTAINER: &str = "Tick at least one container first";
+    pub const STARTING: &str = "Starting…";
+    pub const CONFIRMING: &str = "Waiting for the passphrase";
+    pub fn not_started(reason: &str) -> String {
+        format!("The restore was not started: {reason}")
+    }
+
+    // -- while it runs -------------------------------------------------------------
+    pub fn running(job: &str) -> String {
+        format!("Restoring {job}")
+    }
+    pub const RUNNING_NOTE: &str = "The restore goes on if this page is left.";
+    pub const PHASE_STARTING: &str = "Starting";
+    pub const PHASE_STAGE: &str = "Fetching the backup to this PC's disk";
+    pub const PHASE_IMAGES: &str = "Loading images";
+    pub const PHASE_NETWORKS: &str = "Creating networks";
+    pub const PHASE_VOLUMES: &str = "Filling volumes";
+    pub const PHASE_CONTAINERS: &str = "Creating containers";
+    pub const PHASE_START: &str = "Starting what was running";
+    pub const PHASE_IMPORT: &str = "Importing the distribution";
+    pub fn step(words: &str) -> String {
+        format!("Step: {words}")
+    }
+    pub fn copied(done: &str, total: &str) -> String {
+        format!("{done} of {total}")
+    }
+    pub const PROGRESS_A11Y: &str = "How far the restore is";
+    pub const STOP: &str = "Stop";
+    pub const STOPPING: &str = "Stopping…";
+    pub const SAID: &str = "What it has said";
+
+    // -- when it is over -------------------------------------------------------------
+    pub const DONE: &str = "Restored";
+    pub const FAILED: &str = "The restore did not finish";
+    pub const STOPPED: &str = "The restore was stopped";
+    pub const MADE: &str = "Made";
+    pub const REMOVED: &str = "Removed";
+    pub const IMAGES: &str = "Images loaded";
+    pub const STARTED: &str = "Started";
+    pub const NOT_STARTED: &str = "Not started";
+    pub const WARNINGS: &str = "Warnings";
+    pub const NOTES: &str = "Notes";
+    pub const LEFT_MADE: &str = "Still there, made by this restore";
+    pub const LEFT_REMOVED: &str = "Removed, and not put back";
+    pub const UNDONE: &str = "Everything this restore had made was taken away again.";
+    pub const NOT_UNDONE: &str = "What this restore had made was not taken away again.";
+    pub fn thing(kind: &str, name: &str) -> String {
+        format!("{kind} {name}")
+    }
+    pub fn thing_from(kind: &str, name: &str, from: &str) -> String {
+        format!("{kind} {name}, from {from}")
+    }
+    pub fn not_started_row(name: &str, reason: &str) -> String {
+        format!("{name}: {reason}")
+    }
+    pub fn written_to(folder: &str) -> String {
+        format!("Written to {folder}")
+    }
+    pub fn volume_written(name: &str, path: &str, files: &str, bytes: &str) -> String {
+        format!("The volume {name} is in {path}: {files}, {bytes}.")
+    }
+    pub fn files(n: u64) -> String {
+        match n {
+            1 => "1 file".to_string(),
+            n => format!("{n} files"),
+        }
+    }
+    pub fn skipped(n: u64) -> String {
+        match n {
+            1 => "1 link, device or pipe in it was not written.".to_string(),
+            n => format!("{n} links, devices and pipes in it were not written."),
+        }
+    }
+    pub fn unusable(n: u64) -> String {
+        match n {
+            1 => "1 name this PC's file system cannot hold was not written.".to_string(),
+            n => format!("{n} names this PC's file system cannot hold were not written."),
+        }
+    }
+    pub const OTHER_FILES: &str = "Other files";
+    pub const REPLACED: &str = "It replaced the distribution that was there.";
+    pub fn safety_kept(path: &str) -> String {
+        format!("What was there before is in {path}. That file is not encrypted, and superbackup never deletes it.")
+    }
+    pub const STARTED_ONCE: &str = "It was started once.";
+    pub const CLOSE: &str = "Close";
+    pub const AGAIN: &str = "Run it again…";
+    pub fn finished_toast(job: &str) -> String {
+        format!("The restore of {job} finished")
+    }
+    pub fn failed_toast(job: &str) -> String {
+        format!("The restore of {job} did not finish")
     }
 }
