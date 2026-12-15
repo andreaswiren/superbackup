@@ -42,10 +42,11 @@ use superbackup_core::containers::host::{NoHost, Pending};
 use superbackup_core::containers::journal::{Journal, MadeKind};
 use superbackup_core::containers::manifest::Manifest;
 use superbackup_core::containers::plan::{BackupOptions, ImageMode, Selector};
+use superbackup_core::containers::powers::{Descriptions, Shown};
 use superbackup_core::containers::restore::{
     self, extract_to_folder, left_things, look_at_left, outline, remove_left, resolve_only,
     ContainerRestoreOptions, OutlineContext, Presence, RestoreChoice, RestoreError, RestoreNotice,
-    RestorePhase, RestorePlanReply, RestoreRequest, Restored,
+    RestorePhase, RestorePlanReply, RestoreRequest, Restored, SafetyPlace,
 };
 use superbackup_core::engine::{CancelReason, CancelToken};
 
@@ -67,7 +68,17 @@ struct Bench {
     manifest: Manifest,
     /// How many changes the engine had seen when the backup was done.
     mark: usize,
+    /// Where a volume is copied before a replace deletes it.
+    safety: SafetyPlace,
+    /// What the plan the restore is held to said of each container. `None`:
+    /// whatever a plan made from the backup as it is right now says.
+    shown: Option<Shown>,
+    /// How many restores this bench has run: each is at its own time.
+    runs: std::sync::atomic::AtomicUsize,
 }
+
+/// When every restore here says it ran: the files it keeps are named for it.
+const STAMP: &str = "20261201-020007";
 
 impl Drop for Bench {
     fn drop(&mut self) {
@@ -143,6 +154,11 @@ impl Bench {
         // volume of that name.
         fake.state(|s| s.volume_data.clear());
         let mark = fake.changes().len();
+        let safety = SafetyPlace {
+            dir: root.join("volumes-replaced"),
+            stamp: STAMP.to_string(),
+            free: Some(u64::MAX),
+        };
         Bench {
             fake,
             engine,
@@ -152,7 +168,47 @@ impl Bench {
             limits,
             manifest: done.manifest,
             mark,
+            safety,
+            shown: None,
+            runs: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// The backup's descriptions of its containers, read and judged as a
+    /// plan reads them.
+    fn descriptions(&self) -> Descriptions {
+        Descriptions::read(&self.backup(), &self.manifest, None)
+    }
+
+    /// The one container's recorded description, on disk.
+    fn inspect_file(&self) -> PathBuf {
+        let key = &self.manifest.containers[0].key;
+        self.backup().join("containers").join(key).join("inspect.json")
+    }
+
+    /// Change the recorded description of the one container.
+    fn rewrite_inspect(&self, change: impl FnOnce(&mut Value)) {
+        let path = self.inspect_file();
+        let mut document: Value =
+            serde_json::from_slice(&std::fs::read(&path).expect("the description"))
+                .expect("a document");
+        change(&mut document);
+        std::fs::write(&path, serde_json::to_vec_pretty(&document).expect("bytes"))
+            .expect("written back");
+    }
+
+    /// The file the volume is copied to before a replace deletes it.
+    fn safety_file(&self) -> PathBuf {
+        self.safety.dir.join(format!("shop_db-before-restore-{STAMP}.tar"))
+    }
+
+    /// Every file under the folder safety copies go to.
+    fn kept_files(&self) -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(&self.safety.dir) else { return Vec::new() };
+        let mut names: Vec<String> =
+            entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
     }
 
     fn backup(&self) -> PathBuf {
@@ -198,6 +254,13 @@ impl Bench {
         cancel: CancelToken,
     ) -> Result<Restored, RestoreError> {
         let notices = Arc::clone(&self.notices);
+        let shown = self.shown.clone().unwrap_or_else(|| self.descriptions().shown());
+        // The first restore runs at the time the plan was made; a later one
+        // runs later, and keeps its copies under another name.
+        let safety = match self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+            0 => self.safety.clone(),
+            n => SafetyPlace { stamp: format!("{STAMP}-{n}"), ..self.safety.clone() },
+        };
         restore::restore(RestoreRequest {
             engine: &self.engine,
             manifest: &self.manifest,
@@ -215,6 +278,8 @@ impl Bench {
             notify: Arc::new(move |notice| notices.lock().expect("notices").push(notice)),
             limits: self.limits.clone(),
             helper: HelperOptions { image: Some("alpine:3".into()), ..HelperOptions::default() },
+            shown: &shown,
+            safety: Some(&safety),
         })
         .await
     }
@@ -234,6 +299,8 @@ impl Bench {
                 staging_dir: &self.root.join("staging"),
                 staging_free: Some(u64::MAX),
                 folder_exists: &|_| None,
+                descriptions: Some(&self.descriptions()),
+                safety: Some(&self.safety),
             },
         )
     }
@@ -893,6 +960,8 @@ async fn a_plan_for_another_engine_says_so_and_a_full_disk_blocks_it() {
             staging_dir: &bench.root.join("staging"),
             staging_free: Some(1024),
             folder_exists: &|_| None,
+            descriptions: None,
+            safety: None,
         },
     );
     assert!(!plan.same_engine);
@@ -1474,7 +1543,10 @@ async fn the_inspect_document_in_the_backup_is_read_as_data() {
         .expect("w");
     let failed = bench.restore(&as_new(), &[]).await.expect_err("not a document");
     carries_no_secret("the error", &failed.to_string());
-    assert!(failed.to_string().contains("could not be read"), "{failed}");
+    assert!(matches!(failed, RestoreError::Refused(_)), "{failed:?}");
+    assert!(failed.to_string().starts_with("Nothing was changed."), "{failed}");
+    assert!(failed.to_string().contains("is not a document (line 1"), "{failed}");
+    assert_eq!(bench.changes(), Vec::<String>::new(), "found before anything was made");
     bench.assert_nothing_left("a damaged description");
 
     // A document that asks for more than a container: only what a create
@@ -1482,16 +1554,504 @@ async fn the_inspect_document_in_the_backup_is_read_as_data() {
     let mut inspect: Value = serde_json::json!({
         "Id": DB_ID, "Name": "/shop-db-1",
         "Config": {"Image": "postgres:16", "Env": ["A=b"], "Labels": {}},
-        "HostConfig": {"Binds": ["shop_db:/data", "/:/host"], "Privileged": true,
+        "HostConfig": {"Binds": ["shop_db:/data", "/srv/site:/site"], "Privileged": true,
                         "NetworkMode": "shop_default"},
         "NetworkSettings": {"Networks": {"shop_default": {}}}
     });
     inspect["HostConfig"]["Unheard"] = serde_json::json!({"of": true});
     std::fs::write(&path, inspect.to_string()).expect("w");
+    // What the backed-up container was allowed is what the restored one is:
+    // that is what restoring it means, and the plan says each such thing.
+    let plan = bench.plan(&as_new()).await;
+    let said: Vec<&str> =
+        plan.checks.iter().filter(|c| c.code == "privilege").map(|c| c.text.as_str()).collect();
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said[0].contains("is created privileged"), "{said:?}");
+    assert!(said[1].contains("mounts the folder /srv/site"), "{said:?}");
     bench.restore(&as_new(), &[]).await.expect("restored as the document says");
     let created = bench.fake.state(|s| s.created.last().cloned()).expect("created");
     assert!(created["HostConfig"].get("Unheard").is_none(), "{created}");
-    // What the backed-up container was allowed is what the restored one is:
-    // that is what restoring it means, and the plan's bind line says so.
     assert_eq!(created["HostConfig"]["Privileged"], true);
+}
+
+// ---------------------------------------------------------------------------
+// What a container would be allowed
+// ---------------------------------------------------------------------------
+
+/// The `privilege` lines of a plan, as text.
+fn powers_said(plan: &RestorePlanReply) -> Vec<&str> {
+    plan.checks.iter().filter(|c| c.code == "privilege").map(|c| c.text.as_str()).collect()
+}
+
+#[tokio::test]
+async fn the_plan_says_each_thing_a_container_is_allowed_before_anything_is_made() {
+    let bench = Bench::new().await;
+    assert_eq!(powers_said(&bench.plan(&as_new()).await), Vec::<&str>::new(), "an ordinary one");
+
+    bench.rewrite_inspect(|d| {
+        let host = &mut d["HostConfig"];
+        host["Privileged"] = serde_json::json!(true);
+        host["CapAdd"] = serde_json::json!(["SYS_ADMIN"]);
+        host["PidMode"] = serde_json::json!("host");
+        host["SecurityOpt"] = serde_json::json!(["seccomp=unconfined", "no-new-privileges:true"]);
+        host["Binds"] = serde_json::json!([
+            "shop_db:/data",
+            "/srv/site:/site:ro",
+            "/var/run/docker.sock:/var/run/docker.sock"
+        ]);
+    });
+    let before = bench.fake.changes().len();
+    for options in [as_new(), replace()] {
+        let name = if options.choice == RestoreChoice::Replace {
+            "shop-db-1"
+        } else {
+            "shop-db-1-restored"
+        };
+        let plan = bench.plan(&options).await;
+        let rows: Vec<_> = plan.checks.iter().filter(|c| c.code == "privilege").collect();
+        assert!(rows.iter().all(|c| c.level == "warning" && c.target == name), "{rows:?}");
+        let said = powers_said(&plan);
+        assert_eq!(said.len(), 6, "{said:?}");
+        // The engine's own socket first, and in other words than a folder.
+        assert!(said[0].starts_with(&format!("{name} mounts the engine's own socket")), "{said:?}");
+        for (line, part) in [
+            (said[1], "is created privileged"),
+            (said[2], "added capabilities (SYS_ADMIN)"),
+            (said[3], "sees every process"),
+            (said[4], "turned off (seccomp=unconfined)"),
+            (said[5], "mounts the folder /srv/site"),
+        ] {
+            assert!(line.starts_with(name) && line.contains(part), "{line}");
+        }
+        // Said, and not refused: a person's own containers have such things.
+        assert!(!plan.checks.iter().any(|c| c.code == "description"), "{:?}", plan.checks);
+        if options.choice == RestoreChoice::AsNew {
+            assert_eq!(plan.refusal, None);
+        }
+        carries_no_secret("the plan", &serde_json::to_string(&plan).expect("json"));
+    }
+    assert_eq!(bench.fake.changes().len(), before, "a plan changes nothing");
+}
+
+#[tokio::test]
+async fn a_description_that_asks_for_more_than_the_plan_said_is_not_created_nor_is_anything_else() {
+    for options in [as_new(), replace()] {
+        let mut bench = Bench::new().await;
+        let consent = bench.consent(&options).await;
+        // The plan was made, and said nothing out of the ordinary.
+        bench.shown = Some(bench.descriptions().shown());
+        assert!(bench.shown.as_ref().is_some_and(|s| s.values().all(BTreeSet::is_empty)));
+        // What is staged for the restore asks for more.
+        bench.rewrite_inspect(|d| {
+            d["HostConfig"]["Privileged"] = serde_json::json!(true);
+            d["HostConfig"]["Binds"] =
+                serde_json::json!(["shop_db:/data", "/var/run/docker.sock:/var/run/docker.sock"]);
+        });
+        let refused = bench.restore(&options, &consent).await.expect_err("more than was said");
+        let RestoreError::Refused(why) = &refused else { panic!("{refused:?}") };
+        assert!(why.starts_with("Nothing was changed."), "{why}");
+        assert!(why.contains("asks for what the plan for this restore did not say"), "{why}");
+        assert!(why.contains("mounts the engine's own socket"), "{why}");
+        assert!(why.contains("is created privileged"), "{why}");
+        carries_no_secret("the refusal", why);
+        // And nothing was: not the volume, not the network, not a stop.
+        assert_eq!(bench.changes(), Vec::<String>::new(), "{:?}", options.choice);
+        bench.assert_nothing_left("refused");
+        assert!(bench.container("shop-db-1").running);
+        assert_eq!(bench.kept_files(), Vec::<String>::new());
+
+        // One power said and another not: still refused, for the one not said.
+        bench.shown = Some(
+            bench
+                .manifest
+                .containers
+                .iter()
+                .map(|c| (c.identity.clone(), BTreeSet::from(["privileged".to_string()])))
+                .collect(),
+        );
+        let refused = bench.restore(&options, &consent).await.expect_err("one was not said");
+        let why = refused.to_string();
+        assert!(why.contains("the engine's own socket") && !why.contains("privileged"), "{why}");
+        assert_eq!(bench.changes(), Vec::<String>::new());
+
+        // Held to a plan that said all of it, it is made as described.
+        bench.shown = None;
+        bench.restore(&options, &consent).await.expect("as the plan said");
+        let created = bench.fake.state(|s| s.created.last().cloned()).expect("created");
+        assert_eq!(created["HostConfig"]["Privileged"], true);
+    }
+}
+
+#[tokio::test]
+async fn a_description_of_another_container_image_or_volumes_is_refused_and_nothing_is_made() {
+    type Change = fn(&mut Value);
+    let cases: [(&str, Change, &str); 4] = [
+        ("another name", |d| d["Name"] = serde_json::json!("/somebody-else"), "somebody-else"),
+        ("another image", |d| d["Image"] = serde_json::json!("sha256:0000"), "another image"),
+        (
+            "a volume the index does not give it",
+            |d| d["HostConfig"]["Binds"] = serde_json::json!(["shop_db:/data", "payroll:/p"]),
+            "mounts the volume payroll",
+        ),
+        (
+            "without the volume the index gives it",
+            |d| d["HostConfig"]["Binds"] = serde_json::json!([]),
+            "does not mount the volume shop_db",
+        ),
+    ];
+    for (what, change, says) in cases {
+        let bench = Bench::new().await;
+        bench.rewrite_inspect(change);
+
+        // The plan says so, and says a restore would not run.
+        let plan = bench.plan(&as_new()).await;
+        let row = plan
+            .checks
+            .iter()
+            .find(|c| c.code == "description")
+            .unwrap_or_else(|| panic!("{what}: {:?}", plan.checks));
+        assert_eq!(row.level, "blocked", "{what}");
+        assert_eq!(row.target, "shop-db-1-restored", "{what}");
+        assert!(row.text.contains(says), "{what}: {}", row.text);
+        assert_eq!(row.choices[0].option, "choice=volumes_only", "{what}");
+        let refusal = plan.refusal.as_deref().unwrap_or_default();
+        assert!(refusal.starts_with("Nothing was changed.") && refusal.contains(says), "{what}");
+        carries_no_secret(what, &serde_json::to_string(&plan).expect("json"));
+
+        // And a restore asked for anyway does not.
+        for options in [as_new(), replace()] {
+            let consent = bench.consent(&options).await;
+            let refused = bench.restore(&options, &consent).await.expect_err(what);
+            let RestoreError::Refused(why) = &refused else { panic!("{what}: {refused:?}") };
+            assert!(why.starts_with("Nothing was changed.") && why.contains(says), "{what}: {why}");
+            carries_no_secret(what, why);
+            assert_eq!(bench.changes(), Vec::<String>::new(), "{what}");
+            bench.assert_nothing_left(what);
+        }
+
+        // The volumes are still to be had on their own.
+        let volumes = ContainerRestoreOptions {
+            choice: RestoreChoice::VolumesOnly,
+            ..ContainerRestoreOptions::default()
+        };
+        assert_eq!(bench.plan(&volumes).await.refusal, None, "{what}");
+        bench.restore(&volumes, &[]).await.unwrap_or_else(|e| panic!("{what}: {e}"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What is kept of a volume that is deleted
+// ---------------------------------------------------------------------------
+
+/// The requests the engine got since the backup, as `METHOD /path`.
+fn asked_since(bench: &Bench, from: usize) -> Vec<String> {
+    bench.fake.asked().into_iter().skip(from).map(|(m, p)| format!("{m} {p}")).collect()
+}
+
+fn position(lines: &[String], what: &str, has: impl Fn(&str) -> bool) -> usize {
+    lines.iter().position(|l| has(l)).unwrap_or_else(|| panic!("no {what} in {lines:#?}"))
+}
+
+#[tokio::test]
+async fn a_replace_copies_the_volume_to_the_file_the_plan_named_before_anything_is_removed() {
+    let bench = Bench::new().await;
+    // What the volume holds now, which is not what the backup holds.
+    let now = tar_of(&[("PG_VERSION", b"16\n"), ("base/1/rows", b"rows written since\n")]);
+    bench.fake.state(|s| {
+        s.volume_data.insert("shop_db".into(), now.clone());
+    });
+
+    let plan = bench.plan(&replace()).await;
+    let kinds: Vec<&str> = plan.steps.iter().map(|s| s.kind.as_str()).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            "stage",
+            "stop",
+            "safety_copy",
+            "remove_container",
+            "remove_volume",
+            "create_volume",
+            "fill_volume",
+            "create_container"
+        ]
+    );
+    let file = bench.safety_file();
+    assert_eq!(plan.safety_copies.len(), 1);
+    assert_eq!(plan.safety_copies[0].volume, "shop_db");
+    assert_eq!(plan.safety_copies[0].file, file.display().to_string());
+    assert_eq!(plan.safety_copies[0].bytes, Some(50_331_648), "what the engine measured");
+    let step = plan.steps.iter().find(|s| s.kind == "safety_copy").expect("the step");
+    assert_eq!(step.target, "shop_db");
+    assert!(step.text.contains(&file.display().to_string()), "{}", step.text);
+    assert!(step.text.contains("unencrypted"), "{}", step.text);
+    // The room it needs and has, and what the file is.
+    let room = plan
+        .checks
+        .iter()
+        .find(|c| c.code == "space" && c.text.contains("Keeping a copy"))
+        .expect("the room");
+    assert_eq!(room.level, "ok");
+    assert!(room.text.contains("48.0 MB"), "{}", room.text);
+    assert!(
+        plan.notes.iter().any(|n| n.contains("not encrypted")
+            && n.contains("superbackup never deletes it")
+            && n.contains(&bench.safety.dir.display().to_string())),
+        "{:?}",
+        plan.notes
+    );
+    assert!(!file.exists(), "a plan writes nothing");
+
+    let from = bench.fake.asked().len();
+    let consent = bench.consent(&replace()).await;
+    let done = bench.restore(&replace(), &consent).await.expect("the replace");
+
+    // The copy is where the plan said, and is the volume as it was.
+    assert_eq!(std::fs::read(&file).expect("the copy"), now);
+    assert_eq!(bench.kept_files(), vec![format!("shop_db-before-restore-{STAMP}.tar")]);
+    assert_eq!(done.safety_copies.len(), 1);
+    assert_eq!(done.safety_copies[0].file, file.display().to_string());
+    assert_eq!(done.safety_copies[0].bytes, Some(now.len() as u64));
+    // Not the backup's files: those are what the new volume was given.
+    assert_ne!(now, std::fs::read(bench.volume_tar()).expect("the backup's archive"));
+
+    // Stopped, then copied through a helper that was never started, and only
+    // then was anything removed.
+    let asked = asked_since(&bench, from);
+    let stopped =
+        position(&asked, "stop", |l| l.starts_with(&format!("POST /containers/{DB_ID}/stop")));
+    let copied = position(&asked, "copy", |l| {
+        l.starts_with("GET /containers/superbackup-helper") && l.contains("/archive")
+    });
+    let removed = position(&asked, "removal", |l| l == format!("DELETE /containers/{DB_ID}"));
+    let deleted = position(&asked, "deletion", |l| l == "DELETE /volumes/shop_db");
+    assert!(stopped < copied && copied < removed && removed < deleted, "{asked:#?}");
+    assert!(!asked.iter().any(|l| l.contains("superbackup-helper") && l.ends_with("/start")));
+    // The helper that read the volume could not have written to it.
+    let helper = bench.fake.state(|s| {
+        s.created
+            .iter()
+            .find(|c| c["HostConfig"]["Binds"][0] == "shop_db:/superbackup/volume:ro")
+            .cloned()
+    });
+    assert!(helper.is_some(), "the volume was not mounted read-only for the copy");
+    assert_eq!(bench.helpers_left(), Vec::<String>::new(), "the helper was left");
+    assert!(bench.journal.recover().expect("journal").is_empty());
+}
+
+#[tokio::test]
+async fn a_safety_copy_that_fails_or_is_stopped_leaves_the_volume_and_removes_nothing() {
+    for stopped in [false, true] {
+        let what = if stopped { "a copy that was stopped" } else { "a copy that failed" };
+        let bench = Bench::new().await;
+        let consent = bench.consent(&replace()).await;
+        let outcome = if stopped {
+            // Half the archive arrives, and then nothing.
+            bench.fake.state(|s| s.archive_stall = true);
+            let cancel = CancelToken::new();
+            let later = cancel.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                later.cancel(CancelReason::Requested);
+            });
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                bench.restore_with(&replace(), &consent, cancel),
+            )
+            .await
+            .expect("a stopped restore returns")
+        } else {
+            bench.fake.state(|s| s.fail.push(("/archive".into(), 500, "read error".into())));
+            bench.restore(&replace(), &consent).await
+        };
+        let failed = outcome.expect_err(what);
+        match (&failed, stopped) {
+            (RestoreError::Cancelled(left), true) => assert!(left.is_empty(), "{left:?}"),
+            (RestoreError::Failed { message, left }, false) => {
+                assert!(left.is_empty() && left.undone, "{left:?}");
+                assert!(
+                    message.contains("The volume shop_db could not be copied to")
+                        && message.contains("it was not deleted and nothing was removed"),
+                    "{message}"
+                );
+                assert!(message.contains(&bench.safety_file().display().to_string()), "{message}");
+            }
+            other => panic!("{what}: {other:?}"),
+        }
+        bench.fake.state(|s| {
+            s.archive_stall = false;
+            s.fail.clear();
+        });
+
+        // The volume is there, and so is the container it belongs to — the
+        // very one, running again.
+        assert!(bench.fake.state(|s| s.removed_volumes.is_empty()), "{what}: the volume went");
+        let db = bench.container("shop-db-1");
+        assert_eq!(db.id, DB_ID, "{what}: the container was replaced");
+        assert!(db.running, "{what}: what was stopped for the copy was not started again");
+        assert_eq!(removals(&bench.changes()), Vec::<String>::new(), "{what}");
+        assert!(!bench.changes().iter().any(|l| l.contains("/volumes/")), "{what}");
+        // Half a copy is not kept as if it were one.
+        assert_eq!(bench.kept_files(), Vec::<String>::new(), "{what}");
+        bench.assert_nothing_left(what);
+        bench.assert_others_untouched(what);
+    }
+}
+
+#[tokio::test]
+async fn a_safety_copy_never_writes_over_a_file_that_is_there() {
+    let bench = Bench::new().await;
+    let consent = bench.consent(&replace()).await;
+    std::fs::create_dir_all(&bench.safety.dir).expect("the folder");
+    std::fs::write(bench.safety_file(), b"somebody's only copy").expect("a file in the way");
+    let failed = bench.restore(&replace(), &consent).await.expect_err("a file is in the way");
+    assert!(failed.to_string().contains("it was not deleted and nothing was removed"), "{failed}");
+    assert_eq!(std::fs::read(bench.safety_file()).expect("still there"), b"somebody's only copy");
+    assert!(bench.fake.state(|s| s.removed_volumes.is_empty()));
+    assert_eq!(bench.container("shop-db-1").id, DB_ID);
+    bench.assert_nothing_left("a file in the way");
+}
+
+#[tokio::test]
+async fn too_little_room_for_the_copy_is_refused_with_the_numbers_before_anything_is_touched() {
+    let mut bench = Bench::new().await;
+    let consent = bench.consent(&replace()).await;
+    bench.safety.free = Some(1024 * 1024);
+
+    let plan = bench.plan(&replace()).await;
+    let room = plan
+        .checks
+        .iter()
+        .find(|c| c.code == "space" && c.level == "blocked")
+        .unwrap_or_else(|| panic!("{:?}", plan.checks));
+    assert_eq!(room.target, bench.safety.dir.display().to_string());
+    assert!(
+        room.text.contains("the volume shop_db")
+            && room.text.contains("48.0 MB")
+            && room.text.contains("1.0 MB"),
+        "{}",
+        room.text
+    );
+    assert_eq!(room.choices[0].option, "safety_copy=false");
+    assert_eq!(plan.safety_free_bytes, Some(1024 * 1024));
+    let refusal = plan.refusal.as_deref().unwrap_or_default();
+    assert!(
+        refusal.starts_with("Nothing was changed.") && refusal.contains("48.0 MB"),
+        "{refusal}"
+    );
+
+    let refused = bench.restore(&replace(), &consent).await.expect_err("no room");
+    let RestoreError::Refused(why) = &refused else { panic!("{refused:?}") };
+    assert!(
+        why.starts_with("Nothing was changed.")
+            && why.contains("48.0 MB")
+            && why.contains("1.0 MB"),
+        "{why}"
+    );
+    assert_eq!(bench.changes(), Vec::<String>::new());
+    assert!(bench.container("shop-db-1").running);
+    assert_eq!(bench.kept_files(), Vec::<String>::new());
+
+    // Nowhere at all to keep one is refused the same way.
+    let surveyed = backup::survey(&bench.engine, &bench.limits).await.expect("survey");
+    let nowhere = outline(
+        &bench.manifest,
+        &surveyed.state,
+        &replace(),
+        None,
+        &OutlineContext {
+            snapshot: "k0123456789abcdef",
+            engine: &bench.engine,
+            same_engine: None,
+            staging_dir: &bench.root.join("staging"),
+            staging_free: Some(u64::MAX),
+            folder_exists: &|_| None,
+            descriptions: Some(&bench.descriptions()),
+            safety: None,
+        },
+    );
+    assert!(nowhere.refusal.as_deref().is_some_and(|r| r.contains("nowhere on this computer")));
+}
+
+#[tokio::test]
+async fn told_to_keep_no_copy_a_replace_keeps_none_and_the_plan_says_what_that_means() {
+    let bench = Bench::new().await;
+    let options = ContainerRestoreOptions { safety_copy: false, ..replace() };
+    let plan = bench.plan(&options).await;
+    assert!(!plan.steps.iter().any(|s| s.kind == "safety_copy"), "{:?}", plan.steps);
+    assert!(plan.safety_copies.is_empty());
+    assert!(
+        plan.warnings.iter().any(|w| w.contains("No copy is kept of the volume shop_db")
+            && w.contains("this backup is the only copy")),
+        "{:?}",
+        plan.warnings
+    );
+    let item = plan.items.iter().find(|i| i.sign == "-" && i.kind == "volume").expect("the volume");
+    assert_eq!(item.detail, "deleted, with everything in it");
+    assert_eq!(plan.refusal, None);
+
+    let from = bench.fake.asked().len();
+    let consent = bench.consent(&options).await;
+    let done = bench.restore(&options, &consent).await.expect("the replace");
+    assert!(done.safety_copies.is_empty());
+    assert_eq!(bench.kept_files(), Vec::<String>::new());
+    assert!(!bench.safety.dir.exists(), "not even the folder");
+    let asked = asked_since(&bench, from);
+    assert!(
+        !asked.iter().any(|l| l.starts_with("GET /containers/") && l.contains("/archive")),
+        "{asked:#?}"
+    );
+    assert!(asked.iter().any(|l| l == "DELETE /volumes/shop_db"), "{asked:#?}");
+
+    // With a copy, the plan's line for the volume says so instead.
+    let kept = bench.plan(&replace()).await;
+    let item = kept.items.iter().find(|i| i.sign == "-" && i.kind == "volume").expect("the volume");
+    assert_eq!(item.detail, "copied to a file on this computer, then deleted");
+    assert!(kept.warnings.iter().all(|w| !w.contains("No copy is kept")));
+}
+
+#[tokio::test]
+async fn replacing_volumes_on_their_own_keeps_a_copy_too() {
+    let bench = Bench::new().await;
+    // Nothing uses the volume, so it can be replaced on its own.
+    bench.fake.state(|s| s.containers.retain(|c| c.name != "shop-db-1"));
+    let options = ContainerRestoreOptions {
+        choice: RestoreChoice::VolumesOnly,
+        replace_volumes: true,
+        ..ContainerRestoreOptions::default()
+    };
+    let plan = bench.plan(&options).await;
+    let kinds: Vec<&str> = plan.steps.iter().map(|s| s.kind.as_str()).collect();
+    assert_eq!(
+        kinds,
+        vec!["stage", "safety_copy", "remove_volume", "create_volume", "fill_volume"]
+    );
+    let consent = bench.consent(&options).await;
+    let done = bench.restore(&options, &consent).await.expect("volumes replaced");
+    assert_eq!(done.safety_copies.len(), 1);
+    assert_eq!(std::fs::read(bench.safety_file()).expect("the copy"), volume_bytes("shop_db"));
+}
+
+#[tokio::test]
+async fn an_error_after_the_copy_names_the_file_and_so_does_the_result() {
+    let bench = Bench::new().await;
+    let consent = bench.consent(&replace()).await;
+    bench
+        .fake
+        .state(|s| s.fail.push(("create?name=shop-db-1".into(), 500, "no space left".into())));
+    let failed = bench.restore(&replace(), &consent).await.expect_err("the container failed");
+    let file = bench.safety_file().display().to_string();
+    let RestoreError::Failed { left, .. } = &failed else { panic!("{failed:?}") };
+    assert_eq!(left.safety_copies.len(), 1);
+    assert_eq!(left.safety_copies[0].file, file);
+    let said = failed.to_string();
+    assert!(said.contains("already removed the container shop-db-1"), "{said}");
+    assert!(
+        said.contains(&format!("A copy of the volume shop_db is at {file}"))
+            && said.contains("not encrypted")
+            && said.contains("superbackup does not delete it"),
+        "{said}"
+    );
+    assert!(bench.safety_file().is_file(), "the copy outlives the failure");
+    assert_eq!(restore::safety_sentence(&[]), "");
 }

@@ -10,11 +10,15 @@
 //!   snapshot must carry the tag a containers or a WSL backup writes; a
 //!   snapshot of files is refused before anything is fetched.
 //! * **a plan first.** Both the plan and the restore fetch `manifest.json`
-//!   and nothing else, read the engine, and work out what would happen. A
-//!   restore is refused *here*, before a run exists, when its plan has a
-//!   refusal or when it would remove something the request did not name.
-//!   The executor checks again when it runs: the engine may have changed
-//!   while the backup was being fetched.
+//!   and, when containers would be created, each container's recorded
+//!   description; read the engine; and work out what would happen. The
+//!   descriptions are what say whether a container would be made privileged,
+//!   handed the engine's socket, and so on: the plan says each such thing,
+//!   and the restore is held to what its own plan said. A restore is refused
+//!   *here*, before a run exists, when its plan has a refusal or when it
+//!   would remove something the request did not name. The executor checks
+//!   again when it runs: the engine may have changed while the backup was
+//!   being fetched.
 //! * **where.** A private folder under the staging folder, one per run,
 //!   hardened like a backup's and removed when the run ends however it ends.
 //!   Room is checked before anything is fetched.
@@ -35,10 +39,11 @@ use std::sync::Arc;
 use superbackup_core::containers::backup::{self, human, Engine, HelperOptions, Limits};
 use superbackup_core::containers::journal::{MadeKind, WSL_ENDPOINT};
 use superbackup_core::containers::manifest::{Manifest, ManifestError, WslManifest};
+use superbackup_core::containers::powers::{Descriptions, Shown};
 use superbackup_core::containers::restore::{
     self, ContainerRestoreOptions, ExtractContext, ExtractedReply, FolderState, Left, LeftThing,
     OutlineContext, Part, Presence, RestoreChoice, RestoreError, RestoreNotice, RestoreNotify,
-    RestorePlanReply, RestoreRequest, Restored,
+    RestorePlanReply, RestoreRequest, Restored, SafetyPlace,
 };
 use superbackup_core::containers::wsl_restore::{
     self, WslRestoreChoice, WslRestoreContext, WslRestoreOptions, WslRestorePlanReply,
@@ -189,6 +194,49 @@ async fn fetch_manifest(runtime: &Runtime, chosen: &Chosen) -> Result<Vec<u8>> {
     })
 }
 
+/// Fetch the recorded description of every container in the snapshot, read
+/// them, and judge each: what it would let its container do, and whether it
+/// is the container the index says it is.
+///
+/// One more `kopia restore`, of the snapshot's `containers` folder — a few
+/// small files — into a private folder that is removed before this returns.
+/// The descriptions hold every environment value; what comes back holds them
+/// too, and prints none.
+async fn fetch_descriptions(
+    runtime: &Runtime,
+    chosen: &Chosen,
+    manifest: &Manifest,
+    only: Option<&[String]>,
+) -> Result<Descriptions> {
+    let dir =
+        restore_root(runtime).await.join(format!("restore-index-{}", Uuid::new_v4().simple()));
+    let staging = private_folder(dir).await?;
+    let target = staging.dir().join("containers");
+    chosen
+        .driver
+        .restore(&format!("{}/containers", chosen.root), &target, &fetch_options(), &RunContext::new())
+        .await
+        .map_err(|e| {
+            tracing::warn!(command = %e.command, failure = ?e.failure, "fetching descriptions failed");
+            Error::Validation(format!(
+                "The descriptions of this backup's containers could not be fetched from {}: {} \
+                 Nothing was changed.",
+                chosen.destination.name, e.message
+            ))
+        })?;
+    let folder = staging.dir().to_path_buf();
+    let manifest = manifest.clone();
+    let only = only.map(<[String]>::to_vec);
+    let read = tokio::task::spawn_blocking(move || {
+        Descriptions::read(&folder, &manifest, only.as_deref())
+    })
+    .await
+    .map_err(|e| Error::Internal(format!("reading the descriptions did not finish: {e}")));
+    // Gone before anything is said of them, whether or not they were read.
+    drop(staging);
+    read
+}
+
 /// Why a manifest was not usable, without a word of what was in it.
 ///
 /// `NotAManifest` carries the parser's message, and a parser's message can
@@ -266,6 +314,18 @@ struct ContainersLook {
     only: Option<Vec<String>>,
     engine: Option<Engine>,
     plan: RestorePlanReply,
+    /// What the plan said each container would be allowed. The restore
+    /// creates no container that asks for more.
+    shown: Shown,
+    /// Where a volume this deletes is copied first, and under which name.
+    safety: SafetyPlace,
+}
+
+/// Where volumes are copied before a restore deletes them.
+fn safety_place(runtime: &Runtime) -> SafetyPlace {
+    let dir = runtime.paths.data_dir.join("volumes-replaced");
+    let free = free_at(&dir);
+    SafetyPlace::now(dir, free)
 }
 
 async fn look_at_containers(
@@ -281,6 +341,7 @@ async fn look_at_containers(
     let root = restore_root(runtime).await;
     let staging_dir = root.join("restore-(this run)");
     let staging_free = free_at(&root);
+    let safety = safety_place(runtime);
 
     if options.choice == RestoreChoice::Extract {
         let target = options.target.clone().unwrap_or_default();
@@ -296,13 +357,31 @@ async fn look_at_containers(
                 folder_free: free_at(&target),
             },
         );
-        return Ok(ContainersLook { manifest, only, engine: None, plan });
+        return Ok(ContainersLook {
+            manifest,
+            only,
+            engine: None,
+            plan,
+            shown: Shown::new(),
+            safety,
+        });
     }
 
     let engine = engine_of(runtime, chosen.job.as_ref(), engine).await?;
     let survey = backup::survey(&engine, &Limits::default())
         .await
         .map_err(|e| Error::Platform(e.to_string()))?;
+    // Only a restore that creates containers reads how they were made.
+    let creates = matches!(options.choice, RestoreChoice::AsNew | RestoreChoice::Replace)
+        && manifest
+            .containers
+            .iter()
+            .any(|c| only.as_ref().is_none_or(|only| only.contains(&c.identity)));
+    let descriptions = if creates {
+        fetch_descriptions(runtime, chosen, &manifest, only.as_deref()).await?
+    } else {
+        Descriptions::default()
+    };
     let plan = restore::outline(
         &manifest,
         &survey.state,
@@ -315,9 +394,12 @@ async fn look_at_containers(
             staging_dir: &staging_dir,
             staging_free,
             folder_exists: &folder_here,
+            descriptions: Some(&descriptions),
+            safety: Some(&safety),
         },
     );
-    Ok(ContainersLook { manifest, only, engine: Some(engine), plan })
+    let shown = descriptions.shown();
+    Ok(ContainersLook { manifest, only, engine: Some(engine), plan, shown, safety })
 }
 
 pub(super) async fn container_plan(
@@ -735,6 +817,11 @@ fn restored_sentence(done: &Restored, label: &str, onto: &str) -> String {
     for row in &done.not_started {
         text.push_str(&format!(" {} was not started: {}", plain(&row.name), row.reason));
     }
+    let kept = restore::safety_sentence(&done.safety_copies);
+    if !kept.is_empty() {
+        text.push(' ');
+        text.push_str(&kept);
+    }
     text
 }
 
@@ -944,6 +1031,8 @@ async fn engine_run(
         notify: teller.notify(),
         limits: Limits::default(),
         helper: HelperOptions::default(),
+        shown: &look.shown,
+        safety: Some(&look.safety),
     })
     .await?;
     Ok((done, onto))

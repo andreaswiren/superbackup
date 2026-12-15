@@ -1345,6 +1345,9 @@ fn a_restore_takes_what_its_plan_takes_and_one_thing_more() {
     let containers: ContainerRestoreOptions = serde_json::from_str("{}").expect("defaults");
     assert_eq!(containers.choice, RestoreChoice::AsNew);
     assert!(!containers.replaces_existing() && !containers.start && !containers.pull);
+    // A copy of a volume is kept before a replace deletes it unless a request
+    // says not to: one written before the option existed keeps one.
+    assert!(containers.safety_copy);
     let wsl: WslRestoreOptions = serde_json::from_str("{}").expect("defaults");
     assert_eq!(wsl.choice, WslRestoreChoice::AsNew);
     assert!(wsl.name.is_none() && wsl.safety_copy);
@@ -1369,6 +1372,7 @@ fn every_option_of_a_restore_survives_the_wire_inside_its_request() {
         replace_volumes: true,
         pull: true,
         target: Some(std::path::PathBuf::from("/tmp/out")),
+        safety_copy: false,
     };
     let request = Request::ContainersRestore {
         job: Some("shop".into()),
