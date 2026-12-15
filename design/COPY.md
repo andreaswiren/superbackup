@@ -2269,10 +2269,10 @@ service. `sections.list.*` is the list every screen shares;
 `sections.docker.*` and `sections.wsl.*` are the screens. A line with
 several variants lists each, separated by `|`.
 
-Nothing here offers to restore, remove, prune, pull or pause: the
-background service does none of them from the window, and a string for a
-button that is not drawn would be a promise. Backing up is the section
-after this one.
+Nothing here offers to remove, prune, pull or pause: the background
+service does none of them from the window, and a string for a button that
+is not drawn would be a promise. Backing up is the section after this one,
+and restoring the one after that.
 
 #### Sidebar, engine card and status strip: additions
 
@@ -2556,8 +2556,9 @@ run of one, and of the two Snapshots pages. They live in `mod backup` of
 
 Three rules shaped them. What a run would do is the background service's
 answer, so its sentences (a warning, a refusal, what a scheduled WSL run
-does) are drawn as it wrote them and have no key here. Nothing promises a
-restore: the one thing said is that each snapshot carries a `RESTORE.txt`.
+does) are drawn as it wrote them and have no key here. Restoring has its
+own section after this one: what is said here is that `Restore…` shows what
+a restore would do first, and that each snapshot carries a `RESTORE.txt`.
 And the names of how a container is held still (`Stop the container —
 safest`, `Pause the container`, `Copy while it runs — may be inconsistent`)
 are the ones Settings › Containers & WSL already uses, so that one choice
@@ -2785,6 +2786,263 @@ sections.backup.snapshots_reading      = "Reading the destinations…"
 sections.backup.snapshots_failed       = "{destination} could not be read: {reason}"
 sections.backup.snapshots_again        = "Read again"
 sections.backup.snapshots_count        = "1 snapshot" | "{n} snapshots"
-sections.backup.snapshots_restore_note = "Restoring is done from a terminal for now: superbackup containers restore-plan, or superbackup wsl restore-plan, shows what would happen before anything is changed. Each snapshot also carries a RESTORE.txt with the commands that put it back by hand."
+sections.backup.snapshots_restore_note = "Restore… shows what a restore would do before anything is changed. Each snapshot also carries a RESTORE.txt with the commands that put it back by hand."
 sections.backup.holds_containers       = "1 container: {names}" | "{n} containers: {names}"
+```
+
+### Restoring containers and distributions
+
+The strings of the two restore pages (S9 and S12), of a restore while it
+runs and of what it says when it is over. They live in `mod restore` of
+`crates/app/src/gui/copy_sections.rs`; keys are `sections.restore.<name>`.
+A line with several variants lists each, separated by `|`.
+
+Four rules shaped them. What a restore would create, remove, start and
+check is the background service's answer, so every row, step, check,
+warning, note and refusal is drawn as it wrote it and has no key here; so
+is each way past a check, whose words are the service's and become a
+button only where the page has the control they name. What is removed is
+never paraphrased: the red heading lists the service's own rows, and the
+word to type is a name out of its plan, or `replace` where no one name
+stands for the list. The safety copy of a replaced distribution is said
+with its path, that it is not encrypted, and that superbackup never deletes
+it, in the place where the removal is confirmed and again when it is over.
+And nothing is said that is not built: there is no string for an engine's
+free space, a registry check, how long it will take, restoring a Compose
+project under another name, single files out of an export, or making a
+distribution the default.
+
+#### The ways in
+
+```
+sections.restore.restore             = "Restore…"
+sections.restore.no_job              = "The job that made this snapshot no longer exists, so it cannot be restored from here"
+```
+
+#### The page
+
+```
+sections.restore.title_containers    = "Restore containers"
+sections.restore.title_wsl           = "Restore a distribution"
+sections.restore.title               = "{job} · {when}"
+sections.restore.title_newest        = "{job} · newest snapshot"
+sections.restore.nothing_open        = "No restore is open"
+sections.restore.nothing_open_body   = "A restore starts from a snapshot. Choose one under Snapshots."
+sections.restore.to_snapshots        = "Go to Snapshots"
+```
+
+#### Which snapshot
+
+```
+sections.restore.snapshot            = "Snapshot"
+sections.restore.snapshot_note       = "What {job} has stored, newest first."
+sections.restore.snapshot_line       = "{size} · {destination}"
+sections.restore.newest              = "The newest snapshot"
+sections.restore.newest_body         = "Of the job {job}. Which one that is, and when it was taken, is part of what the background service says about this restore."
+```
+
+#### What to restore: containers (S9)
+
+```
+sections.restore.what                = "What to restore"
+sections.restore.only                = "Which containers"
+sections.restore.only_note           = "Untick a container to leave it out of this restore."
+sections.restore.only_none           = "Tick at least one container."
+sections.restore.as_new              = "As new containers"
+sections.restore.as_new_body         = "Creates what is in the snapshot beside what exists, with its own copies of the volumes. A name that is taken gets an ending. Nothing that exists is changed."
+sections.restore.replace             = "Replace what is there"
+sections.restore.replace_body        = "Stops and removes each container of the same name, deletes its volumes, and puts the snapshot in their place. Everything written since the snapshot was taken is lost. Asks you to type a name first."
+sections.restore.destructive         = "Destructive"
+sections.restore.volumes_only        = "Volumes only"
+sections.restore.volumes_only_body   = "Puts the volumes back, into new volumes or over the ones that exist. No container is created."
+sections.restore.volumes_new         = "Into new volumes"
+sections.restore.volumes_over        = "Over the volumes that exist"
+sections.restore.volumes_over_body   = "Deletes each existing volume of the same name first. Asks you to type a name first."
+sections.restore.images_only         = "Images only"
+sections.restore.images_only_body    = "Loads the images the snapshot holds back into the engine. No container or volume is created."
+sections.restore.extract             = "Extract files to a folder"
+sections.restore.extract_body        = "Writes the volume contents, the configuration and the compose files to a folder on this PC. Needs no Docker engine."
+sections.restore.container_suffix    = "A container whose name is taken gets the ending"
+sections.restore.volume_suffix       = "A volume whose name is taken gets the ending"
+sections.restore.start               = "Start what was running when it was backed up"
+sections.restore.start_note          = "Unticked, everything is created stopped, for you to look at first."
+sections.restore.pull                = "Let the engine download an image that is not in the backup"
+sections.restore.ports               = "Publish on other ports"
+sections.restore.ports_note          = "A port as the snapshot recorded it, and the port to publish it on instead."
+sections.restore.port_from           = "Port in the snapshot"
+sections.restore.port_to             = "Publish it on"
+sections.restore.port_add            = "Add a port"
+sections.restore.port_remove         = "Remove this port"
+sections.restore.port_not_number     = "A port is a number from 1 to 65535. A row is left out until both of its ports are."
+sections.restore.folder              = "Folder"
+sections.restore.folder_note         = "A new folder, or an empty one, given in full."
+sections.restore.browse              = "Browse…"
+sections.restore.engine              = "Restore onto"
+sections.restore.engine_same         = "The engine it was backed up on"
+```
+
+#### What to restore: a distribution (S12)
+
+```
+sections.restore.wsl_as_new          = "As a new distribution"
+sections.restore.wsl_as_new_body     = "Imports the snapshot under a name nothing has, in a folder of its own. What is installed now is not touched and keeps running."
+sections.restore.wsl_replace         = "Replace the distribution"
+sections.restore.wsl_replace_body    = "Unregisters the distribution of that name, which deletes its disk, and imports the snapshot in its place. Everything changed inside it since the snapshot was taken is deleted. Asks you to type its name first."
+sections.restore.wsl_save            = "Save the export file"
+sections.restore.wsl_save_body       = "Writes the snapshot's export, a tar file, to this PC, to import by hand or on another PC with wsl --import. Needs no WSL."
+sections.restore.name                = "Name"
+sections.restore.name_note           = "Left empty, the background service chooses one."
+sections.restore.name_default        = "Left empty, it is {name}."
+sections.restore.location            = "Folder for its disk"
+sections.restore.location_note       = "Left empty, the background service chooses one."
+sections.restore.location_default    = "Left empty, it is {location}."
+sections.restore.default_user        = "Open it as the user it opened as when it was backed up"
+sections.restore.default_user_note   = "An imported distribution opens as root otherwise."
+sections.restore.wsl_start           = "Start it once when it is imported"
+sections.restore.wsl_start_note      = "To see that it boots."
+sections.restore.safety_copy         = "Export what is there now to a file first"
+sections.restore.safety_copy_note    = "The file stays on this PC. It is not encrypted, and superbackup never deletes it."
+sections.restore.safety_copy_off     = "Unticked, nothing is kept of what is there now."
+sections.restore.file                = "File to write"
+sections.restore.file_note           = "A file that does not exist yet, in a folder that does, given in full."
+```
+
+#### What the background service says
+
+```
+sections.restore.what_is_restored    = "What is restored"
+sections.restore.created             = "What will be created"
+sections.restore.changed             = "What will be removed and created"
+sections.restore.steps               = "What will happen"
+sections.restore.checks              = "Checked before anything is written"
+sections.restore.plan_asking         = "Asking the background service…"
+sections.restore.plan_needs_folder   = "Choose a folder and the background service says what would be written there."
+sections.restore.plan_needs_file     = "Choose a file and the background service says what would be written."
+sections.restore.plan_failed         = "The background service could not say what this restore would do: {reason}"
+sections.restore.plan_again          = "Ask again"
+sections.restore.refused             = "This restore cannot be started"
+sections.restore.locked              = "The vault is locked"
+sections.restore.locked_body         = "A restore reads the destination, and that needs the vault unlocked."
+sections.restore.unlock              = "Unlock…"
+sections.restore.no_service          = "The background service is not answering"
+sections.restore.no_service_body     = "It is what restores. What a restore would do is shown when it answers again."
+sections.restore.holds               = "Holds {summary}."
+sections.restore.taken               = "Taken {when}. Snapshot {snapshot}."
+sections.restore.backed_up_on        = "Backed up on {engine}."
+sections.restore.restoring_to        = "Restoring onto {engine}, the engine it was backed up on." | "Restoring onto {engine}, which is not the engine it was backed up on."
+sections.restore.starts              = "Started when it is done: {names}."
+sections.restore.left_stopped        = "Created and left stopped: {names}."
+sections.restore.from                = "from {name}"
+sections.restore.wsl_holds           = "Holds the distribution {distro}."
+sections.restore.wsl_versions        = "Exported with WSL {then}. This PC has WSL {now}."
+sections.restore.wsl_as              = "Registered as {name}."
+sections.restore.wsl_disk            = "Its disk goes in {location}."
+sections.restore.wsl_file            = "Written to {location}."
+sections.restore.wsl_opens_as        = "Opens as {user}."
+sections.restore.wsl_sizes           = "The export is {archive}. The disk it was made from held {disk}."
+sections.restore.wsl_archive         = "The export is {archive}."
+sections.restore.room                = "Needs {need} of room in {dir}"
+sections.restore.room_free           = "{free} is free there"
+sections.restore.safety_copy         = "What is there now is exported to {path} first. That file is not encrypted, and superbackup never deletes it."
+```
+
+#### Consent
+
+```
+sections.restore.removes             = "This restore removes what is there now"
+sections.restore.removes_note        = "Exactly this, and there is no undo:"
+sections.restore.confirm_word        = "replace"
+sections.restore.type_to_confirm     = "Type {word} to confirm"
+```
+
+#### The bar
+
+```
+sections.restore.effect_as_new       = "This restore only adds. Nothing that exists is changed."
+sections.restore.effect_replace      = "This restore removes what is there now, then puts the snapshot in its place."
+sections.restore.effect_volumes      = "This restore adds volumes. Nothing that exists is changed."
+sections.restore.effect_volumes_over = "This restore deletes the existing volumes of the same names, then puts the snapshot's in their place."
+sections.restore.effect_images       = "This restore loads images. No container or volume is created or changed."
+sections.restore.effect_extract      = "This restore writes files to a folder. Nothing on any engine is touched."
+sections.restore.effect_wsl_as_new   = "This restore adds one distribution. What is installed now is not changed."
+sections.restore.effect_wsl_replace  = "This restore unregisters the distribution that is there now, then imports the snapshot in its place."
+sections.restore.effect_wsl_save     = "This writes one file. Nothing in WSL is touched."
+sections.restore.cancel              = "Cancel"
+sections.restore.go_as_new           = "Restore as new containers"
+sections.restore.go_replace          = "Replace and restore"
+sections.restore.go_volumes          = "Restore volumes"
+sections.restore.go_volumes_over     = "Replace volumes"
+sections.restore.go_images           = "Load images"
+sections.restore.go_extract          = "Extract files"
+sections.restore.go_wsl_as_new       = "Restore as a new distribution"
+sections.restore.go_wsl_replace      = "Replace and restore"
+sections.restore.go_wsl_save         = "Save the file"
+sections.restore.service_gone        = "The background service is not answering, so nothing can be restored"
+sections.restore.locked_short        = "Unlock the vault to restore"
+sections.restore.waiting_for_plan    = "Waiting to hear what this restore would do"
+sections.restore.no_plan             = "The background service has not said what this restore would do"
+sections.restore.refused_short       = "This restore cannot be started: the reason is on the page"
+sections.restore.unconfirmed         = "Type {word} under the red heading to confirm what is removed"
+sections.restore.needs_folder        = "Choose a folder first"
+sections.restore.needs_file          = "Choose the file to write first"
+sections.restore.needs_container     = "Tick at least one container first"
+sections.restore.starting            = "Starting…"
+sections.restore.confirming          = "Waiting for the passphrase"
+sections.restore.not_started         = "The restore was not started: {reason}"
+```
+
+#### While it runs
+
+```
+sections.restore.running             = "Restoring {job}"
+sections.restore.running_note        = "The restore goes on if this page is left."
+sections.restore.phase_starting      = "Starting"
+sections.restore.phase_stage         = "Fetching the backup to this PC's disk"
+sections.restore.phase_images        = "Loading images"
+sections.restore.phase_networks      = "Creating networks"
+sections.restore.phase_volumes       = "Filling volumes"
+sections.restore.phase_containers    = "Creating containers"
+sections.restore.phase_start         = "Starting what was running"
+sections.restore.phase_import        = "Importing the distribution"
+sections.restore.step                = "Step: {words}"
+sections.restore.copied              = "{done} of {total}"
+sections.restore.progress_a11y       = "How far the restore is"
+sections.restore.stop                = "Stop"
+sections.restore.stopping            = "Stopping…"
+sections.restore.said                = "What it has said"
+```
+
+#### When it is over
+
+```
+sections.restore.done                = "Restored"
+sections.restore.failed              = "The restore did not finish"
+sections.restore.stopped             = "The restore was stopped"
+sections.restore.made                = "Made"
+sections.restore.removed             = "Removed"
+sections.restore.images              = "Images loaded"
+sections.restore.started             = "Started"
+sections.restore.not_started         = "Not started"
+sections.restore.warnings            = "Warnings"
+sections.restore.notes               = "Notes"
+sections.restore.left_made           = "Still there, made by this restore"
+sections.restore.left_removed        = "Removed, and not put back"
+sections.restore.undone              = "Everything this restore had made was taken away again."
+sections.restore.not_undone          = "What this restore had made was not taken away again."
+sections.restore.thing               = "{kind} {name}"
+sections.restore.thing_from          = "{kind} {name}, from {from}"
+sections.restore.not_started_row     = "{name}: {reason}"
+sections.restore.written_to          = "Written to {folder}"
+sections.restore.volume_written      = "The volume {name} is in {path}: {files}, {bytes}."
+sections.restore.files               = "1 file" | "{n} files"
+sections.restore.skipped             = "1 link, device or pipe in it was not written." | "{n} links, devices and pipes in it were not written."
+sections.restore.unusable            = "1 name this PC's file system cannot hold was not written." | "{n} names this PC's file system cannot hold were not written."
+sections.restore.other_files         = "Other files"
+sections.restore.replaced            = "It replaced the distribution that was there."
+sections.restore.safety_kept         = "What was there before is in {path}. That file is not encrypted, and superbackup never deletes it."
+sections.restore.started_once        = "It was started once."
+sections.restore.close               = "Close"
+sections.restore.again               = "Run it again…"
+sections.restore.finished_toast      = "The restore of {job} finished"
+sections.restore.failed_toast        = "The restore of {job} did not finish"
 ```

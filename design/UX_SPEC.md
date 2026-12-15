@@ -2884,9 +2884,10 @@ leads back to the list.
 Left out because the background service does not do it from the window, and
 a control for it would do nothing:
 
-- `Restore…`, the `Never backed up` pill and the `Last backed up` columns;
-  the Backups and Folders tabs of the container and distribution pages.
-  (`Back up…` and both Snapshots screens are built: 19.11.)
+- The `Never backed up` pill and the `Last backed up` columns; the Backups
+  and Folders tabs of the container and distribution pages. (`Back up…` and
+  both Snapshots screens are built: 19.11. `Restore…` is built on the
+  Snapshots rows: 19.12.)
 - `Remove…`, `Remove unused…`, `Pull again`, the image keep-as control,
   Compose `Down…` / `Up` and its files card.
 - WSL `Stop`, `Start`, `Install WSL`; `Start <engine>`.
@@ -2980,9 +2981,10 @@ says it was started again, or when it is started from the window.
 **Snapshots.** Containers › Snapshots and WSL › Snapshots list what jobs of
 that kind have stored: when, the job, the destination, the size, and which
 containers or which distribution it holds. They are read from the
-destinations when the page is opened and on `Read again`. There is no
-Restore button; under the list the page says that each snapshot carries a
-`RESTORE.txt` with the commands that put it back by hand.
+destinations when the page is opened and on `Read again`. Each row ends in
+`Restore…` (19.12); under the list the page says that it shows what a
+restore would do before anything is changed, and that each snapshot carries
+a `RESTORE.txt` with the commands that put it back by hand.
 
 **Drawn in the mockups, not built**, because nothing in the background
 service is behind them: choices per container (images, a database's own
@@ -2990,3 +2992,152 @@ mode), "Add these to an existing job", a folder job filled in from a
 container's host folders, measured copy rates and upload time per
 destination, the `Database` sheet, backing up chosen folders inside a
 distribution, and the per-container progress line of a running job.
+
+### 19.12 Restoring containers and distributions
+
+Frames S9 and S12, with the run and the result that follow them. Gallery
+shots 110 to 119. The strings are `sections.restore.*` in `COPY.md`.
+
+**The way in.** `Restore…` at the end of each row of Containers › Snapshots
+and of WSL › Snapshots. It opens `Restore containers` or `Restore a
+distribution`, a page under Snapshots, on that row's snapshot. A restore
+that has been started and not yet closed is shown instead of a new page,
+whichever row was pressed. A snapshot whose job no longer exists says so in
+a toast and opens nothing.
+
+**The page.** Three columns from a content width of 1120 (a window of about
+1440): the job's snapshots, the choices, and what the background service
+says. Two columns below that, with the snapshots above the choices, and one
+column below 700. A bar is pinned under them: one sentence that says what
+this choice does to what exists, `Cancel`, and the button, named for the
+choice (`Restore as new containers`, `Replace and restore`, `Restore
+volumes`, `Replace volumes`, `Load images`, `Extract files`, `Restore as a
+new distribution`, `Save the file`). A button that cannot be pressed says
+why in the bar, beside it.
+
+**Which snapshot.** The snapshots the Snapshots page listed for the same
+job, newest first, each with when, size and destination. Choosing another
+is another question to the service.
+
+**The choices, containers.** Five cards with a radio each, the destructive
+one marked. Only the chosen card shows its values:
+
+| Choice | Its values |
+|---|---|
+| `As new containers` | the ending for a container whose name is taken, the ending for a volume, `Start what was running when it was backed up`, `Let the engine download an image that is not in the backup`, `Publish on other ports` |
+| `Replace what is there` | start, download, ports |
+| `Volumes only` | `Into new volumes` (with the ending) or `Over the volumes that exist` |
+| `Images only` | download |
+| `Extract files to a folder` | the folder, typed or chosen with `Browse…` |
+
+Above the cards, where there is something to choose: `Which containers`, a
+tick per container the snapshot holds, shown when the snapshot names all of
+them and there are at least two; and `Restore onto`, shown when the service
+knows more than one engine. A value whose control is not on screen is sent
+as its default.
+
+**The choices, a distribution.** `As a new distribution`, `Replace the
+distribution`, `Save the export file`. Importing takes `Name`, `Folder for
+its disk`, `Open it as the user it opened as when it was backed up` and
+`Start it once when it is imported`; replacing adds `Export what is there
+now to a file first`, ticked. An empty name or folder is the service's to
+choose, and the field says what the plan on screen made of it (`Left empty,
+it is Ubuntu-restored.`). The window does not judge a name: it is sent as
+typed and the plan answers. Saving the export takes the file to write.
+
+**What the service says.** The right-hand column is its answer and nothing
+else: what the snapshot holds and when it was taken; the rows of what will
+be created or removed, each with its sign, kind, name, where it comes from,
+detail and size; the steps, numbered, in its words; the checks; its
+warnings and notes; how much room the staging folder needs and has, where
+no check already says so. The window computes none of it. A check is drawn
+by its level alone — `ok`, `info`, `warning`, `destructive`, `blocked`, and
+anything else as `info` — so a check or a step the window has never heard
+of is drawn like the rest. Under a check are the ways past it, in the
+service's words. One that names a control the page has, and would change
+it, is a button that sets that control (a `ports` choice opens a row of the
+port editor with the cursor in it; a `name` choice puts the cursor in
+`Name`). One that names nothing the page has, or what is already so, is
+words.
+
+**When it is asked.** Once when the page opens, and 400 ms after a choice
+that changes the plan. Between a change and its answer the old plan is not
+shown and the button is shut (`Waiting to hear what this restore would
+do`). A choice that still lacks its value — extract without a folder, the
+export without a file, no container ticked — is not asked about; the page
+says what is missing. An open page that nobody touches sends nothing and
+asks for no repaint. A page that is not in front asks nothing.
+
+**A refusal.** A plan with a refusal shows `This restore cannot be started`
+and the service's sentence in a danger box above the plan, and the button
+is shut: `This restore cannot be started: the reason is on the page`.
+
+**Consent for what is removed.** A plan that removes anything puts a danger
+card above everything else in its column: `This restore removes what is
+there now`, `Exactly this, and there is no undo:`, then each row the
+service listed, in its words, and nothing the window added. For a replaced
+distribution whose plan has a safety copy the card then says where it goes:
+`What is there now is exported to <path> first. That file is not encrypted,
+and superbackup never deletes it.` Under them is a field, `Type <word> to
+confirm`. The word is the distribution's name, or the name of the one
+container (or the one thing) the plan removes, or `replace` when no single
+name stands for the list. Until it is typed exactly the button is shut and
+the bar says `Type <word> under the red heading to confirm what is
+removed`. What was typed is cleared the moment the list on screen is no
+longer the one it was typed under — on any change of a choice, before the
+new plan is in. The request carries the key of every row of the plan that
+is on screen, and of no other.
+
+**Starting.** The request is the choices as the plan was asked about them
+and those keys. If the service wants the passphrase for it, the passphrase
+prompt opens (the same one removing a destination uses), the bar says
+`Waiting for the passphrase`, and the same request goes again when it is
+given; closing the prompt sends nothing. A request the service turns down
+is said in the bar (`The restore was not started: <its reason>`), and the
+plan is asked for again, because what the service found is not what the
+page showed.
+
+**No service, or a locked vault.** With no service the column says `The
+background service is not answering` and the button `The background service
+is not answering, so nothing can be restored`; nothing is asked and nothing
+is sent. A locked vault shows the lock screen over the whole window, as
+everywhere.
+
+**While it runs.** The page becomes the run: `Restoring <job>`, `Step: …`
+in plain words for the service's phase (`Fetching the backup to this PC's
+disk`, `Loading images`, `Creating networks`, `Filling volumes`, `Creating
+containers`, `Starting what was running`, `Importing the distribution`; a
+phase the window has no words for is shown in the service's), the service's
+own line, a bar with `<done> of <total>` while bytes are counted, and
+`Stop`, which asks the service once to stop this run. `What it has said`
+lists the run's lines, oldest first. A restore goes on when the page is
+left, and its end is a toast on whatever page is in front. It is not among
+the running jobs of the dashboard.
+
+**When it is over.** `Restored`, the service's sentence, and then what it
+reported and only that: `Made` (each thing, and what it was made from where
+the name differs), `Images loaded`, `Removed`, `Started`, `Not started`
+(each with the service's reason), `Warnings`, `Notes`. An extraction says
+the folder, each volume's folder with its files and size, and what was not
+written. A distribution says the name it is registered under, its disk's
+folder, the user it opens as, whether it replaced one, whether it was
+started once, and where the copy of what was there is, again with `not
+encrypted` and `never deletes`.
+`Close` goes back to Snapshots.
+
+**When it did not finish.** `The restore did not finish`, or `The restore
+was stopped`, with the service's sentence. Then what is left: `Still there,
+made by this restore`, `Removed, and not put back`, and `Everything this
+restore had made was taken away again.` or, where something it made is
+still there, `What this restore had made was not taken away again.` `Run it
+again…` goes back to the choices with a
+new plan, and whatever must be confirmed is confirmed again; it is the
+first button only when the restore had already removed something.
+
+**Drawn in the mockups, not built**, because nothing in the background
+service is behind them (`CONTAINERS.md` §8.13 and §8.14): a Compose project
+restored `as a new project`, the engine's free space, the registry check,
+how long a restore will take, the fastest destination, single files out of
+a distribution's export, `Make it the default distribution`, the check that
+the disk's folder is on NTFS, `Restore…` on the container and distribution
+pages, and the `R` key.

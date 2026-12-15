@@ -317,9 +317,7 @@ Nothing yet.
   **Containers › Snapshots and WSL › Snapshots** list what these jobs have
   stored: when, which job, where, how large, and which containers or which
   distribution each holds. The vault has to be unlocked, because the list is
-  read from the destinations. There is no Restore button: restoring is
-  done from a terminal in this version, and the page says with which
-  commands.
+  read from the destinations. Each row ends in `Restore…`.
 
   Left out, because the background service has nothing behind them: choices
   per container in the window, adding to an existing job, a folder job
@@ -327,7 +325,8 @@ Nothing yet.
   backing up chosen folders inside a distribution.
 
 - **A containers or WSL backup can be put back, from the command line.**
-  The window does not offer this yet.
+  The window does the same from its Snapshots pages: the entry after this
+  one.
 
   ```
   superbackup containers restore-plan shop      # what a restore would do; changes nothing
@@ -394,6 +393,54 @@ Nothing yet.
   with `..`, or lies beneath a link the archive itself makes. `--extract`
   writes ordinary files and folders only — no links, no devices, nothing
   outside the folder, nothing over an existing file.
+
+- **A containers or WSL backup can be put back from the window.**
+  `Restore…` at the end of each row of Containers › Snapshots and WSL ›
+  Snapshots opens a page for that snapshot: the job's snapshots on the left,
+  the ways of restoring in the middle, and on the right what the background
+  service says this restore would do.
+
+  **The plan is the service's, and it comes first.** Containers can be
+  restored as new containers beside what is there, in place of what is
+  there, as volumes only, as images only, or written out as files to a
+  folder; a distribution as a new one, in place of one, or saved as its
+  export file. For each, the page shows the same plan the command line
+  prints — what will be created and removed, the steps, what was checked,
+  what is in the way — in the service's own words. The window works none of
+  it out. Under a check are the ways past it, and where the page has the
+  control one of them names, it is a button that sets it: `Publish it on
+  another port` opens the port row, `Replace what is there instead` changes
+  the choice. The plan is asked for when the page opens and again shortly
+  after a choice changes; a page left open asks nothing.
+
+  **What a restore removes has to be typed.** A plan that removes anything
+  lists exactly those things under a red heading, as the service named
+  them, and the button stays shut until the name it asks for — the
+  distribution, the container, or the word `replace` — is typed. Change a
+  choice and it has to be typed again, under the new list. The request
+  names each listed thing and no other, and the service still refuses one
+  that would remove something it does not name. A plan the service refuses
+  shows its reason and cannot be started. When a distribution is replaced
+  the page says where what is there now is exported first, that the file is
+  not encrypted, and that superbackup never deletes it. The service may ask
+  for the passphrase before it starts a restore, as it does before a
+  destination is removed.
+
+  **While it runs** the page shows the step in plain words, the bytes
+  copied so far, each line the service writes, and `Stop`. It goes on if
+  you leave the page, and a notice says when it has ended. Afterwards: what was made,
+  removed and started, what was created but not started and why, warnings
+  and notes — or, when it did not finish, what is still there, what was
+  removed and not put back, and whether what it had made was taken away
+  again.
+
+  Left out, because the background service has nothing behind them:
+  restoring a Compose project under another project name, the engine's free
+  space, a check that a registry can be reached, how long a restore will
+  take, single files out of a distribution's export, making the restored
+  distribution the default, and a check of the disk folder's file system.
+  `Restore…` is on the Snapshots rows only, not yet on a container's or a
+  distribution's own page.
 
 - **Starting a job begins with one question.** `New job`, `Ctrl+N` and every
   other way of starting one open a page that asks what you want to back up:
@@ -587,9 +634,11 @@ Nothing yet.
   backup adds to a repository were measured for the design, with Kopia
   directly, and have not been measured through a job.
 - **Restoring containers and distributions: what has and has not been
-  tried.** It is in this version from the command line only; the window
-  shows no restore for these backups yet. **None of it has been run against
-  a real Docker engine or a real `wsl.exe`.** Every step — fetching, loading
+  tried.** It is in this version from the command line and from the window.
+  **None of it has been run against a real Docker engine or a real
+  `wsl.exe`**, and the window's restore pages have been run against a
+  stand-in for the background service only: the first restore started from
+  the window against your own engine is yours. Every step — fetching, loading
   an image, creating a network, a volume and a container, filling a volume,
   replacing, starting, cancelling, a failure at each step, the journal and
   what `doctor --fix` removes — is tested against stand-ins for the engine
