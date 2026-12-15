@@ -784,7 +784,7 @@ fn description_checks(descriptions: &Descriptions, identity: &str, name: &str) -
                 powers::DESCRIPTION_CODE,
                 "blocked",
                 name,
-                format!("{name} cannot be recreated from this backup: {why}."),
+                format!("{name} cannot be created from this backup: {why}."),
             );
             row.choices
                 .push(choice("choice=volumes_only", "Restore the volumes without the containers"));
