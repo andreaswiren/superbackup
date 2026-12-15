@@ -14,7 +14,7 @@ rather than mangling it.
 
 Nothing yet.
 
-## [0.12.0] - not yet released
+## [0.12.0] - 2026-12-15
 
 ### Added
 
