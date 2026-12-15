@@ -178,7 +178,7 @@ fn of_the_parser(said: &str) -> String {
 
     let expected = || {
         said.rsplit_once(", expected ")
-            .map(|(_, expected)| expected)
+            .map(|(_, expected)| expected.strip_prefix("one of ").unwrap_or(expected))
             .filter(|expected| is_plain(expected))
     };
     if let Some(found) = said.strip_prefix("invalid type: ") {
@@ -439,6 +439,10 @@ mod tests {
         assert_eq!(
             of_the_parser("invalid value: integer `70000`, expected u16"),
             "it holds a value that is not u16"
+        );
+        assert_eq!(
+            of_the_parser("unknown variant `x`, expected one of `a`, `b`, `c`"),
+            "it holds a word that is not one of the choices there are (`a`, `b`, `c`)"
         );
     }
 }

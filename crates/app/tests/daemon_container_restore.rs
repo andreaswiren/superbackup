@@ -812,6 +812,22 @@ async fn the_plan_says_what_a_container_from_this_backup_would_be_allowed() {
     no_secret("the restore's events", &format!("{events:?}"));
     let last = events.iter().find(|e| e.kind.starts_with("restore.f")).expect("an end");
     assert_eq!(last.kind, "restore.finished", "{}", last.message);
+    // The run's own record says what it was held to, before anything is made.
+    let kinds: Vec<&str> = events.iter().map(|e| e.kind.as_str()).collect();
+    let at = |kind: &str| kinds.iter().position(|k| *k == kind).unwrap_or(usize::MAX);
+    let allows: Vec<&Event> =
+        events.iter().filter(|e| e.kind == "containers.restore_allows").collect();
+    assert_eq!(allows.len(), 2, "{kinds:?}");
+    // Each is the plan's sentence, whole.
+    assert_eq!(allows[0].message, powers[0].text);
+    assert_eq!(allows[1].message, powers[1].text);
+    assert!(allows[0].message.ends_with("can do anything on the computer it runs on."));
+    for event in &allows {
+        assert_eq!(event.fields["name"], "shop-db-1-restored");
+    }
+    assert!(at("restore.started") < at("containers.restore_allows"), "{kinds:?}");
+    assert!(at("containers.restore_allows") < at("restore.phase"), "{kinds:?}");
+    assert!(at("containers.restore_allows") < at("containers.restore_made"), "{kinds:?}");
     let run = started.run_id.to_string();
     let made = engine
         .state(|s| s.created.clone())

@@ -39,7 +39,7 @@ use std::sync::Arc;
 use superbackup_core::containers::backup::{self, human, Engine, HelperOptions, Limits};
 use superbackup_core::containers::journal::{MadeKind, WSL_ENDPOINT};
 use superbackup_core::containers::manifest::{Manifest, ManifestError, WslManifest};
-use superbackup_core::containers::powers::{Descriptions, Shown};
+use superbackup_core::containers::powers::{self, Descriptions, Shown};
 use superbackup_core::containers::restore::{
     self, ContainerRestoreOptions, ExtractContext, ExtractedReply, FolderState, Left, LeftThing,
     OutlineContext, Part, Presence, RestoreChoice, RestoreError, RestoreNotice, RestoreNotify,
@@ -74,6 +74,10 @@ pub const RESTORE_FINISHED: &str = "restore.finished";
 pub const RESTORE_FAILED: &str = "restore.failed";
 /// What a containers restore made: `fields.result` is a `Restored`.
 pub const CONTAINERS_RESTORED: &str = "containers.restored";
+/// Something a container this restore creates is allowed that an ordinary
+/// container is not: one `privilege` check of the plan the run is held to,
+/// said as the run begins. `fields.name` is the container.
+pub const RESTORE_ALLOWS: &str = "containers.restore_allows";
 /// What a WSL restore did: `fields.result` is a `WslRestored`.
 pub const WSL_RESTORED: &str = "wsl.restored";
 /// What a restore that did not finish left on the engine, by name and id:
@@ -889,6 +893,18 @@ pub(super) async fn start_containers(
         .with_field("choice", options.choice.as_str())
         .with_field("snapshot", chosen.snapshot.clone()),
     );
+    // What the containers this run creates are allowed, as the plan it is
+    // held to said it. The request carries no word that anybody read these,
+    // so the record of the run says them itself, before anything is made.
+    for check in look.plan.checks.iter().filter(|c| c.code == powers::CHECK_CODE) {
+        // The whole sentence: it is the plan's own, built from fixed words
+        // and from names already cut to length.
+        let said: String = check.text.chars().filter(|c| !c.is_control()).collect();
+        teller.log(
+            Event::warn(RESTORE_ALLOWS, superbackup_core::redact::scrub(&said))
+                .with_field("name", plain(&check.target)),
+        );
+    }
 
     let cancel = CancelToken::new();
     let live = runtime.containers.begin_restore(run_id, cancel.clone());
